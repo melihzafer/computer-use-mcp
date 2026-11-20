@@ -11,6 +11,10 @@ import {
 	type Toolset,
 } from '../../core/types.js';
 import {
+	COMPAT_ENV,
+	compatModeFromEnv,
+	isV1Alias,
+	parseCompatMode,
 	registerConsolidatedV2,
 	recordHandlers,
 	V1_ALIASES,
@@ -32,7 +36,10 @@ import defaultExport from './consolidated.js';
  * - `registerConsolidatedV2` registers the five v2 tools with their
  *   catalog metadata and strict flat schemas, and every call routes
  *   onto the captured v1 handler with the exact forwarded arguments —
- *   the v2 layer is pure routing, with the rejections that fail closed.
+ *   the v2 layer is pure routing, with the rejections that fail closed;
+ * - M8.5: `COMPUTER_USE_COMPAT=off|none|0` suppresses the seven aliases at
+ *   the recording seam (handlers still captured, catalog never mutated),
+ *   while `v1` (the 2.0.x default) keeps them.
  */
 
 // ─── Fixtures ───────────────────────────────────────────────────────────────────
@@ -129,6 +136,45 @@ describe('V1_ALIASES', () => {
 	});
 });
 
+// ─── COMPUTER_USE_COMPAT (M8.5) ────────────────────────────────────────────────
+
+describe('COMPAT_ENV', () => {
+	it('is the documented env var name', () => {
+		expect(COMPAT_ENV).toBe('COMPUTER_USE_COMPAT');
+	});
+
+	it('defaults to v1 when unset, blank or any other value', () => {
+		for (const raw of [undefined, '', '   ', 'v1', 'V1', 'banana']) {
+			expect(parseCompatMode(raw), String(raw)).toBe('v1');
+		}
+	});
+
+	it('maps off/none/0 (trimmed, case-insensitive) to off', () => {
+		for (const raw of ['off', 'OFF', ' Off ', 'none', 'NONE', ' None ', '0', ' 0 ']) {
+			expect(parseCompatMode(raw), raw).toBe('off');
+		}
+	});
+
+	it('reads the mode from an injected env, defaulting to process.env', () => {
+		expect(compatModeFromEnv({})).toBe('v1');
+		expect(compatModeFromEnv({[COMPAT_ENV]: 'v1'})).toBe('v1');
+		expect(compatModeFromEnv({[COMPAT_ENV]: 'off'})).toBe('off');
+		expect(compatModeFromEnv({[COMPAT_ENV]: 'none'})).toBe('off');
+		expect(compatModeFromEnv({[COMPAT_ENV]: '0'})).toBe('off');
+		expect(compatModeFromEnv()).toBe(parseCompatMode(process.env[COMPAT_ENV]));
+	});
+
+	it('isV1Alias recognises exactly the seven aliases', () => {
+		for (const alias of Object.keys(V1_ALIASES)) {
+			expect(isV1Alias(alias), alias).toBe(true);
+		}
+
+		for (const name of ['computer', 'window', 'app', 'clipboard', 'system', 'batch', 'snapshot', 'ocr']) {
+			expect(isV1Alias(name), name).toBe(false);
+		}
+	});
+});
+
 // ─── visibleV1Aliases ──────────────────────────────────────────────────────────
 
 describe('visibleV1Aliases', () => {
@@ -145,6 +191,14 @@ describe('visibleV1Aliases', () => {
 	it('shows none when no alias toolset is enabled', () => {
 		expect(visibleV1Aliases(makePolicy({toolsets: ['perception']}), 'win32')).toEqual([]);
 		expect(visibleV1Aliases(makePolicy({toolsets: []}), 'win32')).toEqual([]);
+	});
+
+	it('shows none in off compat mode, regardless of policy or platform', () => {
+		for (const platform of ['win32', 'darwin', 'linux'] as const satisfies readonly Platform[]) {
+			expect(visibleV1Aliases(LEGACY_DEFAULT_POLICY, platform, 'off')).toEqual([]);
+		}
+
+		expect(visibleV1Aliases(makePolicy({toolsets: ['core']}), 'win32', 'off')).toEqual([]);
 	});
 
 	it('is the module default export', () => {
@@ -198,6 +252,45 @@ describe('recordHandlers', () => {
 		recording.registerTool('system_info', {}, first as never);
 		recording.registerTool('system_info', {}, second as never);
 		expect(recording.handlers.get('system_info')).toBe(second as unknown as CatalogToolHandler);
+	});
+
+	it('suppresses alias registration in off mode but still captures the handler', () => {
+		const {registrar, calls} = makeFakeRegistrar();
+		const recording = recordHandlers(registrar, 'off');
+		const handler = () => ({content: []});
+
+		const returned = recording.registerTool('list_windows', {}, handler as never);
+
+		// No downstream registration — the alias is hidden from tools/list.
+		expect(calls).toEqual([]);
+		// But the capture happened first, so the v2 window adapter still routes.
+		expect(recording.handlers.get('list_windows')).toBe(handler as unknown as CatalogToolHandler);
+		// An inert handle comes back; registerAll never reads it.
+		expect(returned).toHaveProperty('enabled', true);
+	});
+
+	it('forwards non-alias names normally in off mode', () => {
+		const {registrar, calls} = makeFakeRegistrar();
+		const recording = recordHandlers(registrar, 'off');
+		const first = () => ({content: []});
+		const second = () => ({content: []});
+
+		recording.registerTool('clipboard_read', {}, first as never);
+		recording.registerTool('computer', {}, second as never);
+
+		expect(calls.map((call) => call.name)).toEqual(['computer']);
+		expect(recording.handlers.has('clipboard_read')).toBe(true);
+		expect(recording.handlers.has('computer')).toBe(true);
+	});
+
+	it('still forwards every alias in the default v1 mode', () => {
+		const {registrar, calls} = makeFakeRegistrar();
+		const recording = recordHandlers(registrar);
+		for (const alias of Object.keys(V1_ALIASES)) {
+			recording.registerTool(alias, {}, (() => ({content: []})) as never);
+		}
+
+		expect(calls.map((call) => call.name)).toEqual(Object.keys(V1_ALIASES));
 	});
 });
 

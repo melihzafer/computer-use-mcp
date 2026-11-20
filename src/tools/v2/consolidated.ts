@@ -25,6 +25,13 @@
  * the same visibility rule the registration proxy applies, and
  * `registerAll` logs the count at startup ("registered N v1 aliases") so
  * operators can see the compatibility surface is on.
+ *
+ * M8.5 adds the `COMPUTER_USE_COMPAT` off switch. In 2.0.x the default mode
+ * is `v1` (aliases on — behaviour parity with M7.3). `off` / `none` / `0`
+ * hides the seven aliases from tools/list: {@link recordHandlers} still
+ * CAPTURES their handlers (every v2 adapter routes through them) but skips
+ * the downstream registration for alias names only. The catalog is never
+ * mutated — hiding is purely a registration-time filter.
  */
 
 import type {RegisteredTool, ToolCallback} from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -67,6 +74,44 @@ export const V1_ALIASES = {
 /** One v1 alias name (a key of {@link V1_ALIASES}). */
 export type V1AliasName = keyof typeof V1_ALIASES;
 
+// ─── Compatibility mode (M8.5) ─────────────────────────────────────────────────
+
+/** Env var selecting the v1 alias compatibility surface. */
+export const COMPAT_ENV = 'COMPUTER_USE_COMPAT';
+
+/** Resolved compatibility mode: `v1` keeps the aliases, `off` hides them. */
+export type CompatMode = 'v1' | 'off';
+
+/** Spellings of {@link COMPAT_ENV} that hide the v1 alias surface. */
+const COMPAT_OFF_VALUES: ReadonlySet<string> = new Set(['off', 'none', '0']);
+
+/**
+ * Parse `COMPUTER_USE_COMPAT`:
+ * - `off` / `none` / `0` (trimmed, case-insensitive) → `off` (aliases hidden);
+ * - unset, blank, `v1`, or any other value → `v1` (the 2.0.x default —
+ *   aliases stay registered, behaviour parity with M7.3).
+ */
+export function parseCompatMode(raw: string | undefined): CompatMode {
+	if (raw === undefined) {
+		return 'v1';
+	}
+
+	return COMPAT_OFF_VALUES.has(raw.trim().toLowerCase()) ? 'off' : 'v1';
+}
+
+/** Read the compatibility mode from `env` (defaults to `process.env`). */
+export function compatModeFromEnv(env: NodeJS.ProcessEnv = process.env): CompatMode {
+	return parseCompatMode(env[COMPAT_ENV]);
+}
+
+/** The alias names as a set — the registration filter reads this only. */
+const ALIAS_NAMES: ReadonlySet<string> = new Set<string>(Object.keys(V1_ALIASES));
+
+/** Is `name` one of the seven deprecated v1 aliases? */
+export function isV1Alias(name: string): boolean {
+	return ALIAS_NAMES.has(name);
+}
+
 /** name → catalog entry, built once from the frozen catalog. */
 const ENTRY_BY_NAME: ReadonlyMap<string, ToolCatalogEntry> = new Map(TOOL_CATALOG.map((entry) => [entry.name as string, entry]));
 
@@ -75,8 +120,15 @@ const ENTRY_BY_NAME: ReadonlyMap<string, ToolCatalogEntry> = new Map(TOOL_CATALO
  * the same visibility rule the registration proxy applies (platform declared
  * + `isToolEnabled`), restricted to the alias set. `registerAll` logs this
  * count at startup; tests pin it against the proxy's own decisions.
+ *
+ * M8.5: an `off` compatibility mode suppresses the whole alias set, so the
+ * count the startup log reports matches what was really registered.
  */
-export function visibleV1Aliases(policy: PolicyConfig, platform: Platform): readonly V1AliasName[] {
+export function visibleV1Aliases(policy: PolicyConfig, platform: Platform, mode: CompatMode = 'v1'): readonly V1AliasName[] {
+	if (mode === 'off') {
+		return [];
+	}
+
 	return Object.keys(V1_ALIASES).filter((alias): alias is V1AliasName => {
 		const entry = ENTRY_BY_NAME.get(alias);
 		return entry !== undefined
@@ -100,14 +152,32 @@ export default visibleV1Aliases;
 export type RecordingRegistrar = ToolRegistrar & {handlers: ReadonlyMap<string, CatalogToolHandler>};
 
 /**
+ * Inert stand-in for the SDK's `RegisteredTool`. A suppressed alias has no
+ * downstream handle; nothing in `registerAll` reads it (same reasoning as
+ * `serverProxy.ts`'s INERT_HANDLE).
+ */
+const SUPPRESSED_HANDLE: RegisteredTool = {
+	handler: () => ({content: []}),
+	enabled: true,
+	enable: () => undefined,
+	disable: () => undefined,
+	update: () => undefined,
+	remove: () => undefined,
+};
+
+/**
  * Wrap `registrar` in a recording proxy: every `registerTool` call is
  * forwarded untouched (the policy-aware proxy downstream still owns
  * visibility, catalog metadata and the M6 guards) while the handler is
  * stored by name FIRST — the capture happens before any policy filtering,
  * so the v2 adapters can always reach the v1 handlers even when the v1
  * alias itself is not visible under the effective policy.
+ *
+ * M8.5: in `off` mode the downstream call is skipped for the seven alias
+ * names ONLY. Capture still happens first, so the v2 adapters keep working;
+ * the catalog is untouched and every non-alias tool registers normally.
  */
-export function recordHandlers(registrar: ToolRegistrar): RecordingRegistrar {
+export function recordHandlers(registrar: ToolRegistrar, mode: CompatMode = 'v1'): RecordingRegistrar {
 	const handlers = new Map<string, CatalogToolHandler>();
 	const recording: ToolRegistrar = {
 		registerTool<OutputArgs extends ZodRawShapeCompat | AnySchema, InputArgs extends undefined | ZodRawShapeCompat | AnySchema = undefined>(
@@ -125,7 +195,14 @@ export function recordHandlers(registrar: ToolRegistrar): RecordingRegistrar {
 			// The SDK callback and the catalog handler contract agree at
 			// runtime (parsed args + request extra); the cast mirrors the
 			// single seam cast in serverProxy.ts, in the other direction.
+			// Capture FIRST — before the compat filter and before any policy
+			// filtering downstream.
 			handlers.set(name, handler as unknown as CatalogToolHandler);
+
+			if (mode === 'off' && isV1Alias(name)) {
+				return SUPPRESSED_HANDLE;
+			}
+
 			return registrar.registerTool(name, config, handler);
 		},
 	};

@@ -1,5 +1,5 @@
 import {
-	describe, expect, it, vi,
+	afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
 import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {LEGACY_DEFAULT_POLICY} from '../core/serverProxy.js';
@@ -8,6 +8,7 @@ import {
 	TOOL_NAMES, type Platform, type PolicyConfig, type Toolset,
 } from '../core/types.js';
 import {registerAll} from './index.js';
+import {COMPAT_ENV, V1_ALIASES} from './v2/consolidated.js';
 
 /**
  * M2.5 / WS2.5 assembly expectations for `registerAll`:
@@ -87,7 +88,7 @@ describe('registerAll without a policy (legacy default)', () => {
 			// (list_windows, manage_window, open_application,
 			// clipboard_read, clipboard_write, system_info,
 			// computer_batch).
-			expect(stderr).toHaveBeenCalledWith('computer-use-mcp: registered 7 v1 aliases');
+			expect(stderr).toHaveBeenCalledWith('computer-use-mcp: registered 7 v1 aliases (compat=v1)');
 		} finally {
 			stderr.mockRestore();
 		}
@@ -183,5 +184,105 @@ describe('registerAll with an explicit policy', () => {
 		expect(LEGACY_DEFAULT_POLICY.enableShell).toBe(true);
 		expect(LEGACY_DEFAULT_POLICY.enableFs).toBe(true);
 		expect(LEGACY_DEFAULT_POLICY.enableBrowserEval).toBe(true);
+	});
+});
+
+// ─── M8.5: COMPUTER_USE_COMPAT ──────────────────────────────────────────────────
+
+describe('registerAll v1 alias compatibility', () => {
+	let savedCompat: string | undefined;
+
+	beforeEach(() => {
+		savedCompat = process.env[COMPAT_ENV];
+		delete process.env[COMPAT_ENV];
+	});
+
+	afterEach(() => {
+		if (savedCompat === undefined) {
+			delete process.env[COMPAT_ENV];
+		} else {
+			process.env[COMPAT_ENV] = savedCompat;
+		}
+	});
+
+	it('keeps all seven aliases by default (the 2.0.x v1 mode)', () => {
+		const {server, names} = makeFakeServer();
+		registerAll(server, {platform: 'win32'});
+
+		for (const alias of Object.keys(V1_ALIASES)) {
+			expect(names, alias).toContain(alias);
+		}
+
+		expect(names).toHaveLength(42);
+		expect(names).toEqual([...TOOL_NAMES]);
+	});
+
+	it('hides exactly the seven aliases when compat is off, keeping the other 35 tools', () => {
+		process.env[COMPAT_ENV] = 'off';
+		const {server, names} = makeFakeServer();
+		registerAll(server, {platform: 'win32'});
+
+		for (const alias of Object.keys(V1_ALIASES)) {
+			expect(names, alias).not.toContain(alias);
+		}
+
+		// 42 committed tools minus the seven aliases — the five v2 tools
+		// AND every non-aliased v1 tool stay registered.
+		expect(names).toHaveLength(35);
+		expect(names).toEqual(TOOL_NAMES.filter((name) => !(name in V1_ALIASES)));
+		for (const v2 of ['window', 'app', 'clipboard', 'system', 'batch']) {
+			expect(names).toContain(v2);
+		}
+
+		expect(names).toContain('computer');
+		expect(names).toContain('snapshot');
+	});
+
+	it('treats off/none/0 (trimmed, case-insensitive) as hidden', () => {
+		for (const value of ['off', 'OFF', ' Off ', 'none', 'NONE', ' 0 ']) {
+			process.env[COMPAT_ENV] = value;
+			const {server, names} = makeFakeServer();
+			registerAll(server, {platform: 'win32'});
+			expect(names, value).not.toContain('list_windows');
+			expect(names, value).toHaveLength(35);
+		}
+	});
+
+	it('treats v1 explicitly (and blank) as the default', () => {
+		for (const value of ['v1', 'V1', '']) {
+			process.env[COMPAT_ENV] = value;
+			const {server, names} = makeFakeServer();
+			registerAll(server, {platform: 'win32'});
+			expect(names, value).toContain('list_windows');
+			expect(names, value).toHaveLength(42);
+		}
+	});
+
+	it('logs both the alias count and the compat mode to stderr', () => {
+		const {server} = makeFakeServer();
+		const stderr = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+		try {
+			registerAll(server, {platform: 'win32'});
+			expect(stderr).toHaveBeenCalledWith('computer-use-mcp: registered 7 v1 aliases (compat=v1)');
+
+			process.env[COMPAT_ENV] = 'off';
+			const {server: offServer} = makeFakeServer();
+			registerAll(offServer, {platform: 'win32'});
+			expect(stderr).toHaveBeenCalledWith('computer-use-mcp: registered 0 v1 aliases (compat=off)');
+		} finally {
+			stderr.mockRestore();
+		}
+	});
+
+	it('never mutates the catalog or the alias map when aliases are hidden', () => {
+		const catalogBefore = JSON.stringify(TOOL_CATALOG);
+		const aliasesBefore = JSON.stringify(V1_ALIASES);
+		process.env[COMPAT_ENV] = 'off';
+		const {server} = makeFakeServer();
+		registerAll(server, {platform: 'win32'});
+
+		expect(JSON.stringify(TOOL_CATALOG)).toBe(catalogBefore);
+		expect(JSON.stringify(V1_ALIASES)).toBe(aliasesBefore);
 	});
 });

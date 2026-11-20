@@ -26,7 +26,12 @@ import {registerBrowser} from './browser.js';
 import {registerSnapshot} from './snapshot.js';
 import {registerAct} from './act.js';
 import {registerWait} from './wait.js';
-import {registerConsolidatedV2, recordHandlers, visibleV1Aliases} from './v2/consolidated.js';
+import {
+	compatModeFromEnv,
+	registerConsolidatedV2,
+	recordHandlers,
+	visibleV1Aliases,
+} from './v2/consolidated.js';
 
 /**
  * Registration options for {@link registerAll}.
@@ -42,6 +47,11 @@ import {registerConsolidatedV2, recordHandlers, visibleV1Aliases} from './v2/con
  *   (all 42 catalogued tools, platform permitting), NOT the loader's
  *   core-only standard default. The explicit-policy test in
  *   `tools/index.test.ts` documents the filtered surface.
+ * - `COMPUTER_USE_COMPAT`: M8.5 off switch. `v1` (the 2.0.x default)
+ *   registers the seven deprecated v1 aliases; `off` / `none` / `0`
+ *   hides them from tools/list while the five v2 tools always stay.
+ *   Handlers are still captured for the v2 adapters either way, and the
+ *   catalog is never mutated.
  */
 export type RegisterAllOptions = {
 	policy?: PolicyConfig | undefined;
@@ -55,12 +65,17 @@ export function registerAll(server: McpServer, options?: RegisterAllOptions): vo
 
 	const registrar: ToolRegistrar = createPolicyAwareServer(server, {policy, platform});
 
+	// M8.5: read COMPUTER_USE_COMPAT once per registration. `v1` (the 2.0.x
+	// default) keeps the aliases; `off`/`none`/`0` hides them at the single
+	// recording seam below (handlers are still captured for v2 routing).
+	const compat = compatModeFromEnv();
+
 	// M7.2 handler capture: the v1 modules register through a recording
 	// proxy that forwards every call to the policy-aware proxy untouched
 	// (platform/toolset/flag visibility, catalog metadata and the M6
 	// guards all stay downstream) while storing the handler by name —
 	// before any filtering, so the v2 adapters can always reach them.
-	const recording = recordHandlers(registrar);
+	const recording = recordHandlers(registrar, compat);
 
 	// Registration bridge: the tool modules are typed against the SDK's
 	// McpServer, and the recording proxy implements exactly the
@@ -104,9 +119,11 @@ export function registerAll(server: McpServer, options?: RegisterAllOptions): vo
 	// M6 confirm broker and the optional rate limiter apply unchanged.
 	registerConsolidatedV2(registrar, recording.handlers);
 
-	// M7.3: the v1 alias count at startup — the operator-visible sign
-	// that the compatibility surface is on. The count mirrors what the
-	// proxy actually registered for the alias set under this policy on
-	// this platform (stderr, not stdout: stdio transport owns stdout).
-	console.error(`computer-use-mcp: registered ${visibleV1Aliases(policy, platform).length} v1 aliases`);
+	// M7.3 / M8.5: the v1 alias count at startup — the operator-visible
+	// sign of which compatibility surface is on. The count mirrors what the
+	// proxy actually registered for the alias set under this policy, on
+	// this platform and in this compat mode (stderr, not stdout: stdio
+	// transport owns stdout).
+	const aliasCount = visibleV1Aliases(policy, platform, compat).length;
+	console.error(`computer-use-mcp: registered ${aliasCount} v1 aliases (compat=${compat})`);
 }
