@@ -12,6 +12,7 @@ import {PassThrough} from 'node:stream';
 import {
 	DEFAULT_CAPTURE_TIMEOUT_MS,
 	DEFAULT_REQUEST_TIMEOUT_MS,
+	DEFAULT_UIA_ACTION_TIMEOUT_MS,
 	KILL_SETTLE_TIMEOUT_MS,
 	MAX_RESPAWNS_PER_WINDOW,
 	SIDECAR_PATH_ENV_VAR,
@@ -23,6 +24,7 @@ import {
 	type SidecarFailureKind,
 	type SidecarSpawn,
 	type SidecarSpawnOptions,
+	type SidecarUiaQuery,
 } from './sidecarClient.js';
 
 type ParsedRequest = {id: number; method: string; params: unknown};
@@ -884,8 +886,10 @@ describe('windowAtPoint', () => {
 
 // ─── perception method wrappers (M5a) ──────────────────────────────────────────
 
+// Real C# sidecar element shape (UiaElementInfo serialisation): runtimeId is
+// the raw UIA int[] — e.g. [42,1234] here, [42,2363836] live — never a scalar.
 const ELEMENT = {
-	runtimeId: 42,
+	runtimeId: [42, 1234],
 	name: 'Save',
 	controlType: 'ControlType.Button',
 	localizedControlType: 'button',
@@ -980,6 +984,37 @@ describe('uia.snapshot', () => {
 		);
 		expect(badHwnd.message).toContain('hwnd');
 
+		// runtimeId must be the sidecar's real shape: a non-empty integer array.
+		// A scalar (the old wrong assumption), an empty array or a fractional /
+		// non-numeric entry is a protocol error — never a silent fallback.
+		const badRuntimeIdScalar = await expectSidecarError(
+			roundTrip(harness, 'uia.snapshot', {}, {elements: [{...ELEMENT, runtimeId: 42}], hwnd: 1}, async () => client.uiaSnapshot()),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badRuntimeIdScalar.message).toContain('runtimeId');
+
+		const badRuntimeIdEmpty = await expectSidecarError(
+			roundTrip(harness, 'uia.snapshot', {}, {elements: [{...ELEMENT, runtimeId: []}], hwnd: 1}, async () => client.uiaSnapshot()),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badRuntimeIdEmpty.message).toContain('runtimeId');
+
+		const badRuntimeIdEntry = await expectSidecarError(
+			roundTrip(harness, 'uia.snapshot', {}, {elements: [{...ELEMENT, runtimeId: [42, 'x']}], hwnd: 1}, async () => client.uiaSnapshot()),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badRuntimeIdEntry.message).toContain('integer');
+
+		const badRuntimeIdFractional = await expectSidecarError(
+			roundTrip(harness, 'uia.snapshot', {}, {elements: [{...ELEMENT, runtimeId: [42, 1.5]}], hwnd: 1}, async () => client.uiaSnapshot()),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badRuntimeIdFractional.message).toContain('integer');
+
 		const badTruncated = await expectSidecarError(
 			roundTrip(harness, 'uia.snapshot', {}, {elements: [ELEMENT], hwnd: 1, truncated: 'yes'}, async () => client.uiaSnapshot()),
 			'protocol',
@@ -999,16 +1034,28 @@ describe('uia.waitFor', () => {
 	it('maps the query/timeoutMs params and a found result', async () => {
 		const {client, harness} = createClient();
 		await primeClient(harness, client);
-		const result = await roundTrip(harness, 'uia.waitFor', {query: 'save', timeoutMs: 1_500}, {
+		// Native protocol requires a query OBJECT: a bare string would be
+		// dropped by Rpc.GetDict. The string shorthand means an exact name.
+		const result = await roundTrip(harness, 'uia.waitFor', {query: {name: 'save'}, timeoutMs: 1_500}, {
 			found: true, matchName: 'Save', hwnd: 77,
 		}, async () => client.uiaWaitFor('save', 1_500));
 		expect(result).toEqual({found: true, matchName: 'Save', hwnd: 77});
 	});
 
+	it('passes a structured query object through unchanged', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const structured: SidecarUiaQuery = {nameContains: 'sav', controlType: 'Button'};
+		const result = await roundTrip(harness, 'uia.waitFor', {query: structured, timeoutMs: 2_000}, {
+			found: true, matchName: 'Save', hwnd: 9,
+		}, async () => client.uiaWaitFor(structured, 2_000));
+		expect(result).toEqual({found: true, matchName: 'Save', hwnd: 9});
+	});
+
 	it('normalizes an absent matchName/hwnd to null on a not-found result', async () => {
 		const {client, harness} = createClient();
 		await primeClient(harness, client);
-		const result = await roundTrip(harness, 'uia.waitFor', {query: 'zzz', timeoutMs: 0}, {found: false}, async () => client.uiaWaitFor('zzz', 0));
+		const result = await roundTrip(harness, 'uia.waitFor', {query: {name: 'zzz'}, timeoutMs: 0}, {found: false}, async () => client.uiaWaitFor('zzz', 0));
 		expect(result).toEqual({found: false, matchName: null, hwnd: null});
 	});
 
@@ -1016,14 +1063,14 @@ describe('uia.waitFor', () => {
 		const {client, harness} = createClient();
 		await primeClient(harness, client);
 		const badFound = await expectSidecarError(
-			roundTrip(harness, 'uia.waitFor', {query: 'q', timeoutMs: 10}, {matchName: 'x'}, async () => client.uiaWaitFor('q', 10)),
+			roundTrip(harness, 'uia.waitFor', {query: {name: 'q'}, timeoutMs: 10}, {matchName: 'x'}, async () => client.uiaWaitFor('q', 10)),
 			'protocol',
 			'BACKEND_UNAVAILABLE',
 		);
 		expect(badFound.message).toContain('found');
 
 		await expectSidecarError(
-			roundTrip(harness, 'uia.waitFor', {query: 'q', timeoutMs: 10}, {found: false, matchName: 7}, async () => client.uiaWaitFor('q', 10)),
+			roundTrip(harness, 'uia.waitFor', {query: {name: 'q'}, timeoutMs: 10}, {found: false, matchName: 7}, async () => client.uiaWaitFor('q', 10)),
 			'protocol',
 			'BACKEND_UNAVAILABLE',
 		);
@@ -1067,6 +1114,258 @@ describe('uia.focused', () => {
 			'BACKEND_UNAVAILABLE',
 		);
 		expect(badElement.message).toContain('element');
+
+		const badRuntimeIdScalar = await expectSidecarError(
+			roundTrip(harness, 'uia.focused', {}, {element: {...ELEMENT, runtimeId: 42}}, async () => client.uiaFocused()),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badRuntimeIdScalar.message).toContain('runtimeId');
+
+		const badRuntimeIdEmpty = await expectSidecarError(
+			roundTrip(harness, 'uia.focused', {}, {element: {...ELEMENT, runtimeId: []}}, async () => client.uiaFocused()),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badRuntimeIdEmpty.message).toContain('runtimeId');
+	});
+});
+
+// ─── UIA act method wrappers (M5b) ──────────────────────────────────────────────
+
+const RID = [42, 4242];
+
+describe('uia.invoke', () => {
+	it('maps the exact protocol line for every pattern and validates the result', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		expect(await roundTrip(harness, 'uia.invoke', {runtimeId: RID, pattern: 'Invoke'}, {invoked: true, pattern: 'Invoke'}, async () => client.uiaInvoke(RID, 'Invoke'))).toEqual({invoked: true, pattern: 'Invoke'});
+		expect(await roundTrip(harness, 'uia.invoke', {runtimeId: RID, pattern: 'Select'}, {invoked: true, pattern: 'Select'}, async () => client.uiaInvoke(RID, 'Select'))).toEqual({invoked: true, pattern: 'Select'});
+		expect(await roundTrip(harness, 'uia.invoke', {runtimeId: RID, pattern: 'Toggle'}, {invoked: true, pattern: 'Toggle'}, async () => client.uiaInvoke(RID, 'Toggle'))).toEqual({invoked: true, pattern: 'Toggle'});
+	});
+
+	it('carries expand for ExpandCollapse in both directions', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		expect(await roundTrip(harness, 'uia.invoke', {runtimeId: RID, pattern: 'ExpandCollapse', expand: false}, {invoked: true, pattern: 'ExpandCollapse', expand: false}, async () => client.uiaInvoke(RID, 'ExpandCollapse', {expand: false}))).toEqual({invoked: true, pattern: 'ExpandCollapse', expand: false});
+		expect(await roundTrip(harness, 'uia.invoke', {runtimeId: RID, pattern: 'ExpandCollapse', expand: true}, {invoked: true, pattern: 'ExpandCollapse', expand: true}, async () => client.uiaInvoke(RID, 'ExpandCollapse', {expand: true}))).toEqual({invoked: true, pattern: 'ExpandCollapse', expand: true});
+	});
+
+	it('passes sidecar failures through verbatim (pattern unavailable)', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const proc = harness.processes[0];
+		if (proc === undefined) {
+			throw new Error('no sidecar process was spawned');
+		}
+
+		const invoke = client.uiaInvoke(RID, 'Invoke');
+		await until(() => proc.requests.length >= 1, 'the invoke request line');
+		const request = proc.requests.at(-1);
+		if (request === undefined) {
+			throw new Error('the invoke request line is missing');
+		}
+
+		proc.respondError(request.id, 'PATTERN_UNAVAILABLE', 'the element does not support the Invoke pattern');
+		const error = await expectSidecarError(invoke, 'remote', 'PATTERN_UNAVAILABLE');
+		expect(error.message).toBe('the element does not support the Invoke pattern');
+	});
+
+	it('deadlines the act call so a hung target cannot wedge the tool', async () => {
+		const {client, harness, clock} = createClient();
+		const invoke = client.uiaInvoke(RID, 'Toggle');
+		const first = await waitForProcess(harness, 0);
+		await until(() => first.requests.length === 1, 'the invoke request line');
+
+		let settled = false;
+		void invoke.then(() => {
+			settled = true;
+		}, () => {
+			settled = true;
+		});
+		clock.advance(DEFAULT_UIA_ACTION_TIMEOUT_MS - 1);
+		expect(settled).toBe(false);
+		clock.advance(1);
+		const error = await expectSidecarError(invoke, 'timeout', 'BACKEND_UNAVAILABLE');
+		expect(error.message).toContain('uia.invoke');
+		expect(error.message).toContain(`${DEFAULT_UIA_ACTION_TIMEOUT_MS} ms`);
+	});
+
+	it('rejects malformed invoke results as protocol errors', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const badInvoked = await expectSidecarError(
+			roundTrip(harness, 'uia.invoke', {runtimeId: RID, pattern: 'Invoke'}, {pattern: 'Invoke'}, async () => client.uiaInvoke(RID, 'Invoke')),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badInvoked.message).toContain('invoked');
+
+		const badPattern = await expectSidecarError(
+			roundTrip(harness, 'uia.invoke', {runtimeId: RID, pattern: 'Invoke'}, {invoked: true, pattern: 'Warp'}, async () => client.uiaInvoke(RID, 'Invoke')),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badPattern.message).toContain('pattern');
+
+		const badExpand = await expectSidecarError(
+			roundTrip(harness, 'uia.invoke', {runtimeId: RID, pattern: 'ExpandCollapse', expand: true}, {invoked: true, pattern: 'ExpandCollapse'}, async () => client.uiaInvoke(RID, 'ExpandCollapse', {expand: true})),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badExpand.message).toContain('expand');
+	});
+});
+
+describe('uia.setValue', () => {
+	it('maps the exact protocol line and reports the read-back value', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const result = await roundTrip(harness, 'uia.setValue', {runtimeId: RID, value: 'hello world'}, {value: 'hello world'}, async () => client.uiaSetValue(RID, 'hello world'));
+		expect(result).toEqual({value: 'hello world'});
+	});
+
+	it('passes sidecar failures through verbatim (element not found)', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const proc = harness.processes[0];
+		if (proc === undefined) {
+			throw new Error('no sidecar process was spawned');
+		}
+
+		const setValue = client.uiaSetValue(RID, 'typed');
+		await until(() => proc.requests.length >= 1, 'the setValue request line');
+		const request = proc.requests.at(-1);
+		if (request === undefined) {
+			throw new Error('the setValue request line is missing');
+		}
+
+		proc.respondError(request.id, 'ELEMENT_NOT_FOUND', 'no live element with runtime id 42,4242 (the window may have closed or rebuilt)');
+		const error = await expectSidecarError(setValue, 'remote', 'ELEMENT_NOT_FOUND');
+		expect(error.message).toContain('42,4242');
+	});
+
+	it('rejects malformed setValue results as protocol errors', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const badValue = await expectSidecarError(
+			roundTrip(harness, 'uia.setValue', {runtimeId: RID, value: 'x'}, {value: 7}, async () => client.uiaSetValue(RID, 'x')),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badValue.message).toContain('value');
+
+		await expectSidecarError(
+			roundTrip(harness, 'uia.setValue', {runtimeId: RID, value: 'x'}, {value: 'x'.repeat(5_000)}, async () => client.uiaSetValue(RID, 'x')),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+	});
+});
+
+describe('uia.getProperty', () => {
+	it('maps the exact protocol line and decodes every property type', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		expect(await roundTrip(harness, 'uia.getProperty', {runtimeId: RID, property: 'name'}, {property: 'name', value: 'Save'}, async () => client.uiaGetProperty(RID, 'name'))).toEqual({property: 'name', value: 'Save'});
+		expect(await roundTrip(harness, 'uia.getProperty', {runtimeId: RID, property: 'automationId'}, {property: 'automationId', value: 'btnSave'}, async () => client.uiaGetProperty(RID, 'automationId'))).toEqual({property: 'automationId', value: 'btnSave'});
+		expect(await roundTrip(harness, 'uia.getProperty', {runtimeId: RID, property: 'controlType'}, {property: 'controlType', value: 'Button'}, async () => client.uiaGetProperty(RID, 'controlType'))).toEqual({property: 'controlType', value: 'Button'});
+		expect(await roundTrip(harness, 'uia.getProperty', {runtimeId: RID, property: 'enabled'}, {property: 'enabled', value: true}, async () => client.uiaGetProperty(RID, 'enabled'))).toEqual({property: 'enabled', value: true});
+		const bounds = {
+			x: 1, y: 2, width: 3, height: 4,
+		};
+		expect(await roundTrip(harness, 'uia.getProperty', {runtimeId: RID, property: 'bounds'}, {property: 'bounds', value: bounds}, async () => client.uiaGetProperty(RID, 'bounds'))).toEqual({property: 'bounds', value: bounds});
+		expect(await roundTrip(harness, 'uia.getProperty', {runtimeId: RID, property: 'bounds'}, {property: 'bounds', value: null}, async () => client.uiaGetProperty(RID, 'bounds'))).toEqual({property: 'bounds', value: null});
+		expect(await roundTrip(harness, 'uia.getProperty', {runtimeId: RID, property: 'value'}, {property: 'value', value: ''}, async () => client.uiaGetProperty(RID, 'value'))).toEqual({property: 'value', value: ''});
+		expect(await roundTrip(harness, 'uia.getProperty', {runtimeId: RID, property: 'value'}, {property: 'value', value: null}, async () => client.uiaGetProperty(RID, 'value'))).toEqual({property: 'value', value: null});
+	});
+
+	it('rejects a result that does not echo the requested property', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const mismatch = await expectSidecarError(
+			roundTrip(harness, 'uia.getProperty', {runtimeId: RID, property: 'enabled'}, {property: 'name', value: 'Save'}, async () => client.uiaGetProperty(RID, 'enabled')),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(mismatch.message).toContain('enabled');
+	});
+
+	it('rejects malformed values per property as protocol errors', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const badName = await expectSidecarError(
+			roundTrip(harness, 'uia.getProperty', {runtimeId: RID, property: 'name'}, {property: 'name', value: 7}, async () => client.uiaGetProperty(RID, 'name')),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badName.message).toContain('name');
+
+		const badValue = await expectSidecarError(
+			roundTrip(harness, 'uia.getProperty', {runtimeId: RID, property: 'value'}, {property: 'value', value: 7}, async () => client.uiaGetProperty(RID, 'value')),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badValue.message).toContain('value');
+
+		const badEnabled = await expectSidecarError(
+			roundTrip(harness, 'uia.getProperty', {runtimeId: RID, property: 'enabled'}, {property: 'enabled', value: 'yes'}, async () => client.uiaGetProperty(RID, 'enabled')),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badEnabled.message).toContain('enabled');
+
+		const badBounds = await expectSidecarError(
+			roundTrip(harness, 'uia.getProperty', {runtimeId: RID, property: 'bounds'}, {property: 'bounds', value: {x: 0, y: 0}}, async () => client.uiaGetProperty(RID, 'bounds')),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badBounds.message).toContain('bounds');
+
+		await expectSidecarError(
+			roundTrip(harness, 'uia.getProperty', {runtimeId: RID, property: 'name'}, {property: 'name', value: 'x'.repeat(5_000)}, async () => client.uiaGetProperty(RID, 'name')),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+	});
+});
+
+describe('uia.focus', () => {
+	it('maps the exact protocol line and echoes the focused runtime id', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const result = await roundTrip(harness, 'uia.focus', {runtimeId: RID}, {runtimeId: RID}, async () => client.uiaFocus(RID));
+		expect(result).toEqual({runtimeId: RID});
+	});
+
+	it('rejects malformed focus results as protocol errors', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const missing = await expectSidecarError(
+			roundTrip(harness, 'uia.focus', {runtimeId: RID}, {}, async () => client.uiaFocus(RID)),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(missing.message).toContain('runtimeId');
+
+		await expectSidecarError(
+			roundTrip(harness, 'uia.focus', {runtimeId: RID}, {runtimeId: '42'}, async () => client.uiaFocus(RID)),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+
+		await expectSidecarError(
+			roundTrip(harness, 'uia.focus', {runtimeId: RID}, {runtimeId: []}, async () => client.uiaFocus(RID)),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+
+		const badEntry = await expectSidecarError(
+			roundTrip(harness, 'uia.focus', {runtimeId: RID}, {runtimeId: [42, 'x']}, async () => client.uiaFocus(RID)),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badEntry.message).toContain('integer');
 	});
 });
 

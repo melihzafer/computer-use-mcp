@@ -1,4 +1,4 @@
-# win-sidecar — native Windows sidecar (M4.1 / WS4.1, M5a UIA+OCR)
+# win-sidecar — native Windows sidecar (M4.1 / WS4.1, M5a UIA+OCR, M5b UIA act)
 
 `sidecar.exe` is a small native Windows helper for the computer-use MCP
 server. The host spawns it lazily and talks NDJSON over stdin/stdout:
@@ -11,7 +11,8 @@ server. The host spawns it lazily and talks NDJSON over stdin/stdout:
 It gives the host per-monitor-DPI-aware display enumeration, screen capture
 (PNG/base64), SendInput mouse+keyboard, window list/focus/close, global
 hotkeys with push events, UI Automation tree snapshots / waitFor / focused
-element, and Windows OCR — the things that are slow or unreliable from the
+element plus UIA act calls (invoke / setValue / getProperty / focus), and
+Windows OCR — the things that are slow or unreliable from the
 Node layer. Deliberately dependency-free: built with the **in-box .NET
 Framework C# 5 compiler**, strict C# 5, x64 only, no SDK/MSBuild/NuGet.
 
@@ -27,7 +28,7 @@ Framework C# 5 compiler**, strict C# 5, x64 only, no SDK/MSBuild/NuGet.
 | `Input.cs`    | `SendInput` mouse/keyboard + shared virtual-key table                |
 | `Windows.cs`  | `EnumWindows`, focus, `PostMessage(WM_CLOSE)`                        |
 | `Hotkey.cs`   | `RegisterHotKey` on a message-loop thread + hotkey events           |
-| `Uia.cs`      | UIA snapshots / waitFor / focused on timed MTA workers               |
+| `Uia.cs`      | UIA snapshots / waitFor / focused + act (invoke/setValue/getProperty/focus) on timed MTA workers |
 | `Ocr.cs`      | `Windows.Media.Ocr` over a base64 PNG, engines cached per language  |
 | `build.ps1`   | the build script                                                      |
 
@@ -106,6 +107,10 @@ All output is pure ASCII: non-ASCII characters in titles etc. are JSON-escaped
 | `uia.snapshot`     | `hwnd?`, `maxElements?`, `controlTypes?`, `query?`, `timeoutMs?` | `{root,elements,count,matched,truncated,elapsedMs}` |
 | `uia.waitFor`      | `query`, `timeoutMs?`, `hwnd?`          | `{found,matchName,hwnd}`                                   |
 | `uia.focused`      | `timeoutMs?`                             | `{found,element}`                                          |
+| `uia.invoke`       | `runtimeId`, `pattern`, `expand?`, `timeoutMs?` | `{invoked:true,pattern,expand?}`                    |
+| `uia.setValue`     | `runtimeId`, `value`, `timeoutMs?`      | `{value}` (read back)                                      |
+| `uia.getProperty`  | `runtimeId`, `property`, `timeoutMs?`   | `{property,value}`                                         |
+| `uia.focus`        | `runtimeId`, `timeoutMs?`                | `{runtimeId}` of the focused element                       |
 | `ocr.recognize`    | `pngBase64`, `language?`, `timeoutMs?`   | `{text,language_used,available_languages,lines}`           |
 
 Notes per method:
@@ -168,6 +173,26 @@ Notes per method:
   `timeoutMs` + 2 s returns `UIA_TIMEOUT`.
 - **`uia.focused`** — the focused element as one snapshot-shaped record under
   `element` (same fields as snapshot elements).
+- **`uia.invoke`** (M5b) — drives one element: `pattern` is `Invoke`
+  (buttons, links, menu items), `Select` (list/tree items), `Toggle`
+  (checkboxes) or `ExpandCollapse` (trees, combo boxes; `"expand":false`
+  collapses). `runtimeId` is the array from a `uia.snapshot`/`uia.focused`
+  element record; the sidecar resolves it from the desktop root and caches
+  the element for 5 s so an act right after a snapshot is fast. Any failure
+  (including `PATTERN_UNAVAILABLE`) drops the cache entry; a stale cached
+  element is re-resolved once before `ELEMENT_NOT_FOUND`, and an elevated
+  target answers `UIPI_BLOCKED`. ExpandCollapse results also echo `expand`.
+- **`uia.setValue`** (M5b) — `ValuePattern.SetValue(value)` then a read-back:
+  the result `value` is what the element reports *after* the set, since
+  elements may coerce or refuse input. Same runtimeId/cache/error semantics
+  as invoke; a missing Value pattern is `PATTERN_UNAVAILABLE`.
+- **`uia.getProperty`** (M5b) — one live property of one element:
+  `name`/`automationId`/`controlType` → string, `enabled` → boolean,
+  `bounds` → `{x,y,width,height}` physical pixels or null, `value` → the
+  ValuePattern value (null when the element has no Value support). Read-only.
+- **`uia.focus`** (M5b) — `SetFocus` on the element; the result `runtimeId`
+  is the element that actually holds focus afterwards (focus can be refused
+  silently, so verify by comparing ids).
 - **`ocr.recognize`** — `pngBase64` (raw base64, or a `data:` URL whose
   payload is stripped); `language` is a BCP-47 tag (default: the user
   profile's first language with an installed engine), engines are cached per
@@ -202,9 +227,11 @@ Key names (lowercase): `a`–`z`, `0`–`9`, `f1`–`f24`, `space` `enter`
 | `DISPLAY_NOT_FOUND`           | unknown `displayId`, or no primary display                      |
 | `REGION_OUT_OF_BOUNDS`        | capture region misses the display                              |
 | `CAPTURE_FAILED`              | GetDC/BitBlt/etc. failed; message includes `GetLastError`     |
-| `UIPI_BLOCKED`                | SendInput returned 0 (elevated foreground window); with `GetLastError` |
+| `UIPI_BLOCKED`                | SendInput returned 0 (elevated foreground window or UIA act target); with `GetLastError` |
 | `SENDINPUT_PARTIAL`           | SendInput delivered fewer events than requested                |
 | `WINDOW_NOT_FOUND`            | hwnd is not a window                                           |
+| `ELEMENT_NOT_FOUND`           | no live element with that runtimeId (M5b act methods)          |
+| `PATTERN_UNAVAILABLE`         | the element does not support the requested pattern (M5b)       |
 | `FOCUS_FAILED`                | SetForegroundWindow failed (foreground permission)             |
 | `POST_FAILED`                 | PostMessage(WM_CLOSE) failed                                   |
 | `HOTKEY_ALREADY_REGISTERED`   | combination owned by another process                            |
@@ -266,9 +293,12 @@ Consequences:
   the usual Windows foreground-permission rules (it can fail; reported).
 - `windows.close` is graceful only — apps may cancel it.
 - `type` injects characters; it does not drive IME composition.
-- `uia.*` reads the **control view** (not raw text runs) and is read-only.
-  UIA property values come from the target process, so a frozen app stalls
-  its snapshot until `timeoutMs`; elevated apps may return partial data.
+- `uia.*` walks the **control view** (not raw text runs). The reads
+  (snapshot/waitFor/focused/getProperty) are read-only; the act methods
+  (`invoke`, `setValue`, `focus`) change UI state through UIA patterns, and
+  elevated targets refuse them with `UIPI_BLOCKED`. UIA property values come
+  from the target process, so a frozen app stalls any `uia.*` call until its
+  `timeoutMs`; elevated apps may return partial data.
 - `ocr.recognize` needs Windows 10+ and only recognizes the installed
   languages (`available_languages` reports them). Word boxes are physical
   pixels in the image's own coordinate space.
@@ -284,4 +314,8 @@ Consequences:
 {"id":3,"ok":true,"result":{"root":{"hwnd":2363836,"title":"…","name":"…","pid":36536},"elements":[{"runtimeId":[42,2363836],"name":"…","controlType":"Window","localizedControlType":"window","automationId":"","bounds":{"x":1920,"y":0,"width":1920,"height":1080},"enabled":true,"hwnd":2363836},…],"count":50,"matched":85,"truncated":true,"elapsedMs":184}}
 > {"id":4,"method":"ocr.recognize","params":{"pngBase64":"…"}}
 {"id":4,"ok":true,"result":{"text":"Hello 42","language_used":"en-US","available_languages":["bg","en-US"],"lines":[{"text":"Hello 42","x":25,"y":32,"width":244,"height":47,"words":[{"text":"Hello","x":25,"y":32,"width":153,"height":47},{"text":"42","x":201,"y":32,"width":68,"height":46}]}]}}
+> {"id":5,"method":"uia.getProperty","params":{"runtimeId":[42,4261858,4,2],"property":"name"}}
+{"id":5,"ok":true,"result":{"property":"name","value":"Windows PowerShell"}}
+> {"id":6,"method":"uia.invoke","params":{"runtimeId":[42,4261858,4,2],"pattern":"Invoke"}}
+{"id":6,"ok":false,"error":{"code":"PATTERN_UNAVAILABLE","message":"the element does not support the Invoke pattern"}}
 ```

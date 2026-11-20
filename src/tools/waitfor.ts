@@ -148,7 +148,9 @@ function roundToTenth(seconds: number): number {
 /**
  * M5a: element_exists/text_present koşulunu önce sidecar'ın sunucu taraflı
  * uia.waitFor'ı ile bekler — tek gidiş-dönüşe bütün bütçe verilir, yoklama
- * başına powershell spawn'ı yok.
+ * başına powershell spawn'ı yok. Sorgu, M1'in büyük/küçük harf duyarsız
+ * alt dizi semantics'ini korur: perceptionClient onu yerel sorgunun
+ * nameContains alanına çevirir (düz string {name}, yani tam eşleşme olurdu).
  *
  * - found → poller'ın 'matched' şekli (detail = MatchName).
  * - bulunamadı → error'suz 'deadline': "koşul sağlanmadı", hata değil.

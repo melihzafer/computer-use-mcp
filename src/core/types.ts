@@ -19,7 +19,7 @@
 // ─── Tool identity ─────────────────────────────────────────────────────────────
 
 /**
- * The 34 tool names registered by `registerAll` in `src/tools/index.ts`, in
+ * The 37 tool names registered by `registerAll` in `src/tools/index.ts`, in
  * registration order. The catalog (WS2.1) and the v1 alias layer (WS7.3)
  * cover exactly these names — no more, no fewer.
  */
@@ -57,16 +57,19 @@ export type ToolName =
 	| 'browser_snapshot'
 	| 'browser_click'
 	| 'browser_type'
-	| 'browser_eval';
+	| 'browser_eval'
+	| 'snapshot'
+	| 'act'
+	| 'wait';
 
 /**
  * Toolset selector for `COMPUTER_USE_TOOLSETS` / `PolicyConfig.toolsets`.
  *
- * - `core` — the default 9-tool surface (plus its v1 aliases).
+ * - `core` — the default 14-tool surface (plus its v1 aliases).
  * - Capability groups, one per opt-in toolset: `perception`, `browser`,
  *   `workflow`, `process`, `shell`, `fs`, `web`, `registry`, `notify`,
  *   `vdesktop`.
- * - `all` — every toolset, i.e. today's full 34-tool surface.
+ * - `all` — every toolset, i.e. today's full 37-tool surface.
  */
 export type Toolset =
 	| 'core'
@@ -170,7 +173,7 @@ export type McpToolAnnotations = {
  * tables, registration-time filtering and `scripts/gen-catalog.mjs`.
  */
 export type ToolCatalogEntry = {
-	/** Registered MCP tool id; one of the 34 known names. */
+	/** Registered MCP tool id; one of the 37 known names. */
 	name: ToolName;
 	/** Short human title shown in tools/list (the MCP `title` field). */
 	title: string;
@@ -406,7 +409,7 @@ export type JsonObject = Record<string, JsonValue>;
 export type AssertNever<T extends never> = T;
 
 /**
- * The 34 registered tool names, in `registerAll` order — the committed
+ * The 37 registered tool names, in `registerAll` order — the committed
  * order of tools/list. `satisfies` rejects any entry that is not a
  * `ToolName`; `MissingToolNames` fails compilation if a `ToolName` is
  * missing here. Keep in sync with `ToolName`.
@@ -446,6 +449,9 @@ export const TOOL_NAMES = [
 	'browser_click',
 	'browser_type',
 	'browser_eval',
+	'snapshot',
+	'act',
+	'wait',
 ] as const satisfies readonly ToolName[];
 
 /**
@@ -457,7 +463,7 @@ export type MissingToolNames = AssertNever<Exclude<ToolName, (typeof TOOL_NAMES)
 
 /**
  * The toolset enabled when the policy selects none
- * (`COMPUTER_USE_TOOLSETS` unset): the 9-tool `core` surface. Frozen —
+ * (`COMPUTER_USE_TOOLSETS` unset): the 14-tool `core` surface. Frozen —
  * changing it is a breaking change, not a refactor.
  */
 export const DEFAULT_TOOLSET: Toolset = 'core';

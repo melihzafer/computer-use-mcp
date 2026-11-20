@@ -213,6 +213,18 @@
     {
       "name": "browser_eval",
       "description": "Execute arbitrary JavaScript in the current browser page and return the result; hard-gated, disabled by default."
+    },
+    {
+      "name": "snapshot",
+      "description": "Take a compact, ref-addressable snapshot of the foreground window: one line per element (e.g. \"- button 'Save' [e12] disabled\"), a stable snapshot_id, secret fields redacted to [secret], untrusted text sanitised, an optional since diff against an earlier snapshot_id, and a truncation footer when lines are dropped. Refs cover the FULL enumeration even when listing is capped. Then drive elements by ref with the act tool. Windows sidecar only: no screenshot or PowerShell fallback."
+    },
+    {
+      "name": "act",
+      "description": "Drive one UI element by its ref from a snapshot (act {ref: \"e12\", action: \"click\"}). The ref is re-verified against the live window before anything runs — a stale ref returns STALE_REF, so take a fresh snapshot and re-select. Actions: click (coordinate click at the element bounds center), invoke/select/toggle (UIA pattern first, coordinate/keyboard fallback preserved in the result), set_value (Value pattern with a verified readback — fails if the element coerces or refuses), focus (verified), type (focus + keyboard, with a click-and-verify fallback). Sidecar-only; no screenshot fallback."
+    },
+    {
+      "name": "wait",
+      "description": "Wait until a UI condition holds — cheaper and more reliable than sleeping between actions. Conditions: exists (a snapshot ref re-matches a live element; resolves against the LATEST snapshot), name (an element name containing value appears; waited server-side), value (an element value containing value appears; polled). Returns {found, snapshot_id? when found via a ref, hint? when not found}. A stale or unknown ref is not an error here, just found:false — take a fresh snapshot. Backend failures are reported as BACKEND_UNAVAILABLE errors, distinct from a condition not being met."
     }
   ],
   "compatibility": {

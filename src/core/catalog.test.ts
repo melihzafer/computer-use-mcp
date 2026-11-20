@@ -48,7 +48,7 @@ const VALID_TIERS = new Set<string>([
 	'recording',
 ]);
 
-/** The M2.1 toolset mapping, duplicated from the spec (34 tools). */
+/** The M2.1 + M5b toolset mapping, duplicated from the spec (37 tools). */
 const EXPECTED_TOOLSETS: Readonly<Record<ToolName, CatalogToolset>> = {
 	computer: 'core',
 	list_windows: 'core',
@@ -61,6 +61,9 @@ const EXPECTED_TOOLSETS: Readonly<Record<ToolName, CatalogToolset>> = {
 	list_displays: 'core',
 	fill_form: 'core',
 	multi_select: 'core',
+	snapshot: 'core',
+	act: 'core',
+	wait: 'core',
 	list_ui_elements: 'perception',
 	ocr: 'perception',
 	desktop_state: 'perception',
@@ -88,8 +91,8 @@ const EXPECTED_TOOLSETS: Readonly<Record<ToolName, CatalogToolset>> = {
 
 /**
  * Tools whose implementation is Windows-only (UIA, Windows OCR, registry,
- * virtual desktops, PowerShell, recording). Everything else is
- * cross-platform per the M2.1 mapping.
+ * virtual desktops, PowerShell, recording, the M5b sidecar trio).
+ * Everything else is cross-platform per the M2.1 mapping.
  */
 const WINDOWS_ONLY_TOOLS: readonly ToolName[] = [
 	'list_ui_elements',
@@ -102,6 +105,9 @@ const WINDOWS_ONLY_TOOLS: readonly ToolName[] = [
 	'virtual_desktop',
 	'run_powershell',
 	'registry_read',
+	'snapshot',
+	'act',
+	'wait',
 ];
 
 const WINDOWS_ONLY_PLATFORMS: readonly string[] = ['win32'];
@@ -166,9 +172,12 @@ const EXPECTED_ACTION_KEYS: Readonly<Record<ToolName, readonly string[]>> = {
 	browser_click: ['*'],
 	browser_type: ['*'],
 	browser_eval: ['*'],
+	snapshot: ['*'],
+	act: ['click', 'type', 'set_value', 'invoke', 'select', 'toggle', 'focus'],
+	wait: ['*'],
 };
 
-/** The exact fenced set from the M2.1 spec (catalog order). */
+/** The exact fenced set from the M2.1 spec plus the M5b snapshot (catalog order). */
 const EXPECTED_UNTRUSTED_TOOLS: readonly ToolName[] = [
 	'clipboard_read',
 	'list_ui_elements',
@@ -176,11 +185,12 @@ const EXPECTED_UNTRUSTED_TOOLS: readonly ToolName[] = [
 	'file_system',
 	'web_scrape',
 	'browser_snapshot',
+	'snapshot',
 ];
 
 describe('TOOL_CATALOG (M2.1)', () => {
-	it('lists 34 entries in registerAll order', () => {
-		expect(TOOL_CATALOG).toHaveLength(34);
+	it('lists 37 entries in registerAll order', () => {
+		expect(TOOL_CATALOG).toHaveLength(37);
 		expect(TOOL_CATALOG.map((entry) => entry.name)).toEqual([...TOOL_NAMES]);
 	});
 
@@ -204,21 +214,21 @@ describe('TOOL_CATALOG (M2.1)', () => {
 		}
 	});
 
-	it('the core toolset is exactly the 11 default tools', () => {
+	it('the core toolset is exactly the 14 default tools', () => {
 		const coreNames = TOOL_CATALOG.filter((entry) => entry.toolset === 'core').map((entry) => entry.name);
 		const expectedCore = TOOL_NAMES.filter((name) => EXPECTED_TOOLSETS[name] === 'core');
-		expect(coreNames).toHaveLength(11);
+		expect(coreNames).toHaveLength(14);
 		expect(coreNames).toEqual(expectedCore);
 	});
 
-	it('toolset counts cover all 34 tools', () => {
+	it('toolset counts cover all 37 tools', () => {
 		const counts = new Map<string, number>();
 		for (const entry of TOOL_CATALOG) {
 			counts.set(entry.toolset, (counts.get(entry.toolset) ?? 0) + 1);
 		}
 
 		expect(Object.fromEntries(counts)).toEqual({
-			core: 11,
+			core: 14,
 			perception: 5,
 			workflow: 5,
 			browser: 6,
@@ -254,7 +264,7 @@ describe('TOOL_CATALOG (M2.1)', () => {
 		}
 	});
 
-	it('untrustedOutput marks exactly the six fenced tools', () => {
+	it('untrustedOutput marks exactly the seven fenced tools', () => {
 		const untrusted = TOOL_CATALOG.filter((entry) => entry.untrustedOutput).map((entry) => entry.name);
 		expect(untrusted).toEqual(EXPECTED_UNTRUSTED_TOOLS);
 	});

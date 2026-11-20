@@ -3,7 +3,7 @@ import type {ToolName} from './types.js';
 import {DEFAULT_TOOLSET, TOOL_NAMES} from './types.js';
 
 /**
- * The 34 names in registerAll order. Duplicated here on purpose: this file
+ * The 37 names in registerAll order. Duplicated here on purpose: this file
  * drifts loudly (order, count, spelling) if src/core/types.ts changes
  * without the catalog following.
  */
@@ -42,10 +42,13 @@ const EXPECTED_NAMES: readonly ToolName[] = [
 	'browser_click',
 	'browser_type',
 	'browser_eval',
+	'snapshot',
+	'act',
+	'wait',
 ];
 
 describe('TOOL_NAMES (frozen)', () => {
-	it('lists the 34 registered tools in registration order', () => {
+	it('lists the 37 registered tools in registration order', () => {
 		expect([...TOOL_NAMES]).toEqual(EXPECTED_NAMES);
 	});
 
@@ -55,7 +58,7 @@ describe('TOOL_NAMES (frozen)', () => {
 
 	it('is a readonly tuple of ToolName', () => {
 		const names: readonly ToolName[] = TOOL_NAMES;
-		expect(names).toHaveLength(34);
+		expect(names).toHaveLength(37);
 	});
 });
 

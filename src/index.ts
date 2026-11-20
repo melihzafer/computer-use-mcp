@@ -22,7 +22,7 @@ export type CreateServerOptions = {
 	/**
 	 * Explicit effective policy. Supplied: the policy-aware proxy filters
 	 * the registered tools (platform, toolsets, enable flags). Absent:
-	 * registration keeps the M2 legacy surface (all 34 catalogued tools,
+	 * registration keeps the legacy surface (all 37 catalogued tools,
 	 * platform permitting) instead of the loader's core-only standard
 	 * default — the e2e tools/list expectation pins that surface — while
 	 * the loaded policy is still resolved and exposed through the
@@ -77,7 +77,7 @@ function registerStatusResources(server: McpServer, loaded: PolicyLoadResult, re
 	server.registerResource('policy', POLICY_URI, {
 		title: 'Effective policy',
 		description: 'The effective policy resolved from the policy file, the legacy COMPUTER_USE_* environment variables and the built-in defaults, plus the fatal loader errors that explain any fallback. '
-			+ 'Registration filtering applies only when an explicit policy is passed to createServer; the default keeps the legacy 34-tool M2 surface.',
+			+ 'Registration filtering applies only when an explicit policy is passed to createServer; the default keeps the legacy 37-tool surface.',
 		mimeType: 'application/json',
 	}, async () => ({
 		contents: [{
@@ -106,7 +106,7 @@ function registerStatusResources(server: McpServer, loaded: PolicyLoadResult, re
  * - an explicit `options.policy` governs registration through the
  *   policy-aware proxy (tools denied by platform/toolset/flags are absent
  *   from tools/list);
- * - without one, registration keeps the M2 legacy surface (all 34
+ * - without one, registration keeps the legacy surface (all 37
  *   catalogued tools) via `registerAll`'s legacy default, and the loader's
  *   effective policy is still resolved for the resources below;
  * - `instructions` routes the model (src/instructions.ts);

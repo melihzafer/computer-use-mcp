@@ -10,7 +10,7 @@
  */
 export const SERVER_INSTRUCTIONS = `You control a desktop through computer-use-mcp. Routing guide:
 
-Start: call system_info once (OS, displays, active window, policy). See the screen with computer get_screenshot. For element coordinates on Windows prefer list_ui_elements or annotated_screenshot; read on-screen text with ocr.
+Start: call system_info once (OS, displays, active window, policy). See the screen with computer get_screenshot. On Windows drive elements refs-first: snapshot the foreground window, act on refs (act {ref: "e12", action: "click"}), await UI changes with wait — a stale ref says so, so take a fresh snapshot and re-select. For raw element coordinates fall back to list_ui_elements or annotated_screenshot; read on-screen text with ocr.
 
 Launch apps with open_application (name, path, or http(s):// URL) — never hunt for desktop icons. Focus the right window first: list_windows, then manage_window.
 

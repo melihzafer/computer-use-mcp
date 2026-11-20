@@ -70,6 +70,13 @@ export const DEFAULT_UIA_SNAPSHOT_TIMEOUT_MS = 15_000;
 /** Per-request deadline for `uia.focused`: a single element lookup. */
 export const DEFAULT_UIA_FOCUSED_TIMEOUT_MS = 5_000;
 
+/**
+ * Per-request deadline for the UIA act methods (`uia.invoke`, `uia.setValue`,
+ * `uia.getProperty`, `uia.focus`): a pattern call into the target app's UIA
+ * provider outlives simple echoes but must never wedge a tool call.
+ */
+export const DEFAULT_UIA_ACTION_TIMEOUT_MS = 10_000;
+
 /** Per-request deadline for `ocr.recognize` (M1 parity: 20 s). */
 export const DEFAULT_OCR_RECOGNIZE_TIMEOUT_MS = 20_000;
 
@@ -174,8 +181,13 @@ export type SidecarRect = {x: number; y: number; width: number; height: number};
 
 /** One UIA element row from `uia.snapshot` / `uia.focused`; `bounds` are physical screen pixels. */
 export type SidecarUiaElement = {
-	/** UIA RuntimeId (flattened by the sidecar to a number; 0 when unknown). */
-	runtimeId: number;
+	/**
+	 * UIA RuntimeId exactly as the sidecar reports it: a non-empty array of
+	 * integers, e.g. `[42,2363836]`. The same array is what the act methods
+	 * (`uia.invoke`, `uia.setValue`, `uia.getProperty`, `uia.focus`) take
+	 * back to address the element.
+	 */
+	runtimeId: number[];
 	/** Element name ('' when UIA reported none). */
 	name: string;
 	/** Programmatic control type, e.g. 'ControlType.Button' or 'Button'. */
@@ -189,6 +201,25 @@ export type SidecarUiaElement = {
 	enabled: boolean;
 	/** Owning top-level window's Win32 hwnd. */
 	hwnd: number;
+};
+
+/**
+ * Structured element query for `uia.waitFor`, exactly the shape the native
+ * side's `ParseQuery` accepts (Uia.cs): at least one field, unknown fields
+ * rejected. `name` matches exactly; `nameContains` is the case-insensitive
+ * substring; `controlType` is a ControlType name ('Button') or numeric id.
+ */
+export type SidecarUiaQuery = {
+	/** Exact element-name match. */
+	name?: string;
+	/** Case-insensitive element-name substring. */
+	nameContains?: string;
+	/** Exact AutomationId match. */
+	automationId?: string;
+	/** Exact ClassName match. */
+	className?: string;
+	/** ControlType name (e.g. 'Button') or numeric ControlType id. */
+	controlType?: string | number;
 };
 
 /** Options accepted by {@link SidecarClient.uiaSnapshot}. */
@@ -225,6 +256,40 @@ export type SidecarUiaWaitForResult = {
 export type SidecarUiaFocusedResult = {
 	element: SidecarUiaElement;
 };
+
+/** UIA act patterns accepted by {@link SidecarClient.uiaInvoke}. */
+export type SidecarUiaPattern = 'Invoke' | 'Select' | 'Toggle' | 'ExpandCollapse';
+
+/** Single properties readable through {@link SidecarClient.uiaGetProperty}. */
+export type SidecarUiaPropertyName = 'name' | 'value' | 'automationId' | 'controlType' | 'bounds' | 'enabled';
+
+/**
+ * Typed `uia.invoke` result: `invoked:true` once the sidecar performed the
+ * pattern call. ExpandCollapse answers also carry the direction used.
+ */
+export type SidecarUiaInvokeResult =
+	| {invoked: true; pattern: Exclude<SidecarUiaPattern, 'ExpandCollapse'>}
+	| {invoked: true; pattern: 'ExpandCollapse'; expand: boolean};
+
+/** Typed `uia.setValue` result: the value the element reports after the set. */
+export type SidecarUiaSetValueResult = {value: string};
+
+/**
+ * Typed `uia.getProperty` result, discriminated by `property`: strings for
+ * name/automationId/controlType, the Value-pattern content (null without
+ * Value support) for value, a physical-pixel rect or null for bounds, a
+ * boolean for enabled.
+ */
+export type SidecarUiaGetPropertyResult =
+	| {property: 'name'; value: string}
+	| {property: 'value'; value: string | null}
+	| {property: 'automationId'; value: string}
+	| {property: 'controlType'; value: string}
+	| {property: 'bounds'; value: SidecarRect | null}
+	| {property: 'enabled'; value: boolean};
+
+/** Typed `uia.focus` result: the runtime id array of the element that now holds focus. */
+export type SidecarUiaFocusResult = {runtimeId: number[]};
 
 /** One OCR word; coordinates are pixels of the PNG passed to `ocr.recognize`. */
 export type SidecarOcrWord = {
@@ -663,13 +728,18 @@ export class SidecarClient extends EventEmitter {
 	}
 
 	/**
-	 * Wait server-side until an element whose name contains `query` exists in
-	 * the focused window (`uia.waitFor`, M5a). `found:false` after the budget
-	 * is a normal answer; the request deadline adds {@link UIA_WAIT_FOR_SLACK_MS}
-	 * on top of the wait budget so a punctual answer is never cut off.
+	 * Wait server-side until an element matching `query` exists (`uia.waitFor`,
+	 * M5a). The native protocol requires a query OBJECT — a bare string is
+	 * not accepted — so a string is sent as the exact-name shorthand
+	 * `{name: query}`; a {@link SidecarUiaQuery} object goes through
+	 * unchanged (`{nameContains}` for the M1 substring semantics, etc.).
+	 * `found:false` after the budget is a normal answer; the request deadline
+	 * adds {@link UIA_WAIT_FOR_SLACK_MS} on top of the wait budget so a
+	 * punctual answer is never cut off.
 	 */
-	async uiaWaitFor(query: string, timeoutMs: number): Promise<SidecarUiaWaitForResult> {
-		return this.toUiaWaitFor(await this.request('uia.waitFor', {query, timeoutMs}, {
+	async uiaWaitFor(query: string | SidecarUiaQuery, timeoutMs: number): Promise<SidecarUiaWaitForResult> {
+		const nativeQuery: SidecarUiaQuery = typeof query === 'string' ? {name: query} : query;
+		return this.toUiaWaitFor(await this.request('uia.waitFor', {query: nativeQuery, timeoutMs}, {
 			timeoutMs: Math.max(DEFAULT_REQUEST_TIMEOUT_MS, timeoutMs + UIA_WAIT_FOR_SLACK_MS),
 		}));
 	}
@@ -677,6 +747,52 @@ export class SidecarClient extends EventEmitter {
 	/** The focused UIA element (`uia.focused`, M5a). */
 	async uiaFocused(): Promise<SidecarUiaFocusedResult> {
 		return this.toUiaFocused(await this.request('uia.focused', {}, {timeoutMs: DEFAULT_UIA_FOCUSED_TIMEOUT_MS}));
+	}
+
+	/**
+	 * Drive one UIA element by pattern (`uia.invoke`, M5b): `Invoke` for
+	 * buttons/links/menu items, `Select` for list/tree items, `Toggle` for
+	 * checkboxes, `ExpandCollapse` for trees/combo boxes (`expand:false`
+	 * collapses, default expands). The sidecar resolves `runtimeId` (the
+	 * array a `uia.snapshot`/`uia.focused` element record carries) and keeps
+	 * the element cached briefly, so an act right after a snapshot is fast.
+	 */
+	async uiaInvoke(runtimeId: readonly number[], pattern: SidecarUiaPattern, options: {expand?: boolean} = {}): Promise<SidecarUiaInvokeResult> {
+		const params: Record<string, unknown> = {runtimeId, pattern};
+		if (options.expand !== undefined) {
+			params.expand = options.expand;
+		}
+
+		return this.toUiaInvoke(await this.request('uia.invoke', params, {timeoutMs: DEFAULT_UIA_ACTION_TIMEOUT_MS}));
+	}
+
+	/**
+	 * Set the text of one UIA element through the Value pattern
+	 * (`uia.setValue`, M5b) and read back what the element reports — targets
+	 * may coerce or refuse input, so the returned `value` is the post-state,
+	 * not an echo of the argument.
+	 */
+	async uiaSetValue(runtimeId: readonly number[], value: string): Promise<SidecarUiaSetValueResult> {
+		return this.toUiaSetValue(await this.request('uia.setValue', {runtimeId, value}, {timeoutMs: DEFAULT_UIA_ACTION_TIMEOUT_MS}));
+	}
+
+	/**
+	 * Read one live property of one UIA element (`uia.getProperty`, M5b):
+	 * name/automationId/controlType are strings, enabled is a boolean,
+	 * bounds is a physical-pixel rect or null, and value is the Value-pattern
+	 * content (null when the element has no Value support).
+	 */
+	async uiaGetProperty(runtimeId: readonly number[], property: SidecarUiaPropertyName): Promise<SidecarUiaGetPropertyResult> {
+		return this.toUiaGetProperty(property, await this.request('uia.getProperty', {runtimeId, property}, {timeoutMs: DEFAULT_UIA_ACTION_TIMEOUT_MS}));
+	}
+
+	/**
+	 * Set keyboard focus to one UIA element (`uia.focus`, M5b). The returned
+	 * `runtimeId` is the element that actually holds focus afterwards — the
+	 * OS can refuse a focus change silently, so compare ids to verify.
+	 */
+	async uiaFocus(runtimeId: readonly number[]): Promise<SidecarUiaFocusResult> {
+		return this.toUiaFocus(await this.request('uia.focus', {runtimeId}, {timeoutMs: DEFAULT_UIA_ACTION_TIMEOUT_MS}));
 	}
 
 	/**
@@ -1196,6 +1312,31 @@ export class SidecarClient extends EventEmitter {
 		return value;
 	}
 
+	/**
+	 * Validate one `runtimeId` value: the non-empty integer array the C#
+	 * sidecar reports for every UIA element (e.g. `[42,2363836]`) and
+	 * requires back on every act method (`RequireRuntimeId` rejects the same
+	 * shapes on its input). A non-array, an empty array or a non-integer
+	 * entry in a response can only be a malformed message — a protocol
+	 * error, never a fallback.
+	 */
+	private toRuntimeIdArray(method: string, value: unknown): number[] {
+		if (!Array.isArray(value) || value.length === 0) {
+			throw this.protocolError(method, 'a runtimeId must be a non-empty array of integers');
+		}
+
+		const runtimeId: number[] = [];
+		for (const entry of value) {
+			if (typeof entry !== 'number' || !Number.isInteger(entry)) {
+				throw this.protocolError(method, 'a runtimeId entry must be an integer');
+			}
+
+			runtimeId.push(entry);
+		}
+
+		return runtimeId;
+	}
+
 	/** Map and validate one UIA element record (shared by snapshot and focused). */
 	private toUiaElement(method: string, raw: unknown): SidecarUiaElement {
 		if (!isRecord(raw)) {
@@ -1203,8 +1344,9 @@ export class SidecarClient extends EventEmitter {
 		}
 
 		const {runtimeId, name, controlType, localizedControlType, automationId, bounds, enabled, hwnd} = raw;
-		if (!isFiniteNumber(runtimeId) || !isFiniteNumber(hwnd)) {
-			throw this.protocolError(method, 'an element record needs numeric runtimeId and hwnd fields');
+		const validatedRuntimeId = this.toRuntimeIdArray(method, runtimeId);
+		if (!isFiniteNumber(hwnd)) {
+			throw this.protocolError(method, 'an element record needs a numeric hwnd field');
 		}
 
 		if (!isRecord(bounds) || !isFiniteNumber(bounds.x) || !isFiniteNumber(bounds.y)
@@ -1217,7 +1359,7 @@ export class SidecarClient extends EventEmitter {
 		}
 
 		return {
-			runtimeId,
+			runtimeId: validatedRuntimeId,
 			name: this.uiaText(method, 'name', name),
 			controlType: this.uiaText(method, 'controlType', controlType),
 			localizedControlType: this.uiaText(method, 'localizedControlType', localizedControlType),
@@ -1287,6 +1429,104 @@ export class SidecarClient extends EventEmitter {
 		}
 
 		return {element: this.toUiaElement('uia.focused', raw.element)};
+	}
+
+	/** Map and validate a `uia.invoke` result. */
+	private toUiaInvoke(raw: unknown): SidecarUiaInvokeResult {
+		if (!isRecord(raw) || raw.invoked !== true) {
+			throw this.protocolError('uia.invoke', 'expected a record with invoked:true');
+		}
+
+		const {pattern} = raw;
+		if (pattern !== 'Invoke' && pattern !== 'Select' && pattern !== 'Toggle' && pattern !== 'ExpandCollapse') {
+			throw this.protocolError('uia.invoke', 'the pattern must be Invoke, Select, Toggle or ExpandCollapse');
+		}
+
+		if (pattern === 'ExpandCollapse') {
+			if (typeof raw.expand !== 'boolean') {
+				throw this.protocolError('uia.invoke', 'an ExpandCollapse result must carry a boolean "expand"');
+			}
+
+			return {invoked: true, pattern, expand: raw.expand};
+		}
+
+		return {invoked: true, pattern};
+	}
+
+	/** Map and validate a `uia.setValue` result (the read-back value). */
+	private toUiaSetValue(raw: unknown): SidecarUiaSetValueResult {
+		if (!isRecord(raw)) {
+			throw this.protocolError('uia.setValue', 'expected a record with a string "value"');
+		}
+
+		const {value} = raw;
+		if (typeof value !== 'string') {
+			throw this.protocolError('uia.setValue', 'the read-back "value" must be a string');
+		}
+
+		if (value.length > MAX_UIA_TEXT_LENGTH) {
+			throw this.protocolError('uia.setValue', `the read-back value exceeds ${MAX_UIA_TEXT_LENGTH} characters`);
+		}
+
+		return {value};
+	}
+
+	/** Map and validate a `uia.getProperty` result against the requested property. */
+	private toUiaGetProperty(property: SidecarUiaPropertyName, raw: unknown): SidecarUiaGetPropertyResult {
+		if (!isRecord(raw) || raw.property !== property) {
+			throw this.protocolError('uia.getProperty', `expected a record echoing the requested "${property}" property`);
+		}
+
+		const {value} = raw;
+		if (property === 'name' || property === 'automationId' || property === 'controlType') {
+			return {property, value: this.uiaText('uia.getProperty', property, value)};
+		}
+
+		if (property === 'value') {
+			if (value !== null && typeof value !== 'string') {
+				throw this.protocolError('uia.getProperty', 'the "value" value must be a string or null');
+			}
+
+			if (value !== null && value.length > MAX_UIA_TEXT_LENGTH) {
+				throw this.protocolError('uia.getProperty', `the "value" value exceeds ${MAX_UIA_TEXT_LENGTH} characters`);
+			}
+
+			return {property, value};
+		}
+
+		if (property === 'enabled') {
+			if (typeof value !== 'boolean') {
+				throw this.protocolError('uia.getProperty', 'the "enabled" value must be a boolean');
+			}
+
+			return {property, value};
+		}
+
+		// property === 'bounds'
+		if (value === null) {
+			return {property, value: null};
+		}
+
+		if (!isRecord(value) || !isFiniteNumber(value.x) || !isFiniteNumber(value.y)
+			|| !isFiniteNumber(value.width) || !isFiniteNumber(value.height)) {
+			throw this.protocolError('uia.getProperty', 'the "bounds" value must be {x, y, width, height} numbers or null');
+		}
+
+		return {
+			property,
+			value: {
+				x: value.x, y: value.y, width: value.width, height: value.height,
+			},
+		};
+	}
+
+	/** Map and validate a `uia.focus` result (the focused element's runtime id). */
+	private toUiaFocus(raw: unknown): SidecarUiaFocusResult {
+		if (!isRecord(raw)) {
+			throw this.protocolError('uia.focus', 'expected a record with a runtimeId array');
+		}
+
+		return {runtimeId: this.toRuntimeIdArray('uia.focus', raw.runtimeId)};
 	}
 
 	/** Map and validate an `ocr.recognize` result; boxes are pixels of the submitted PNG. */

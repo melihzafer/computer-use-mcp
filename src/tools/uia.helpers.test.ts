@@ -886,8 +886,9 @@ describe('toProcessedElement — frame form (M3.6 canonical)', () => {
 
 // ─── sidecarElementToRaw / sidecarElementsToRaw (M5a schema mapping) ─────────
 
+// Real sidecar shape: runtimeId is the raw UIA int[] (e.g. [42,1234]).
 const SIDECAR_ELEMENT: SidecarUiaElement = {
-	runtimeId: 42,
+	runtimeId: [42, 1234],
 	name: 'OK',
 	controlType: 'ControlType.Button',
 	localizedControlType: 'button',
@@ -900,7 +901,7 @@ const SIDECAR_ELEMENT: SidecarUiaElement = {
 };
 
 describe('sidecarElementToRaw', () => {
-	it('maps a validated sidecar element onto the exact M1 row shape', () => {
+	it('maps a validated sidecar element onto the M1 row shape, carrying the runtimeId array', () => {
 		expect(sidecarElementToRaw(SIDECAR_ELEMENT)).toEqual({
 			Name: 'OK',
 			ControlType: 'ControlType.Button',
@@ -910,7 +911,15 @@ describe('sidecarElementToRaw', () => {
 			},
 			IsEnabled: false,
 			AutomationId: 'btnOk',
+			RuntimeId: [42, 1234],
 		});
+	});
+
+	it('carries the runtimeId array without losing identity (copied, never aliased)', () => {
+		const element: SidecarUiaElement = {...SIDECAR_ELEMENT, runtimeId: [42, 1234]};
+		const raw = sidecarElementToRaw(element);
+		element.runtimeId.push(9_999);
+		expect(raw.RuntimeId).toEqual([42, 1234]);
 	});
 
 	it('maps empty strings (normalized sidecar nulls) without inventing values', () => {
@@ -936,8 +945,11 @@ describe('sidecarElementToRaw', () => {
 		const frame = physicalScreenshotFrame({
 			logicalWidth: 1920, logicalHeight: 1080, dpiScale: 1.5, apiScale: 1, capturedAt: 0,
 		});
-		expect(sidecarElementToRaw(SIDECAR_ELEMENT)).toEqual(handWritten);
-		expect(toProcessedElement(sidecarElementToRaw(SIDECAR_ELEMENT), frame))
+		const mapped = sidecarElementToRaw(SIDECAR_ELEMENT);
+		// M1 satırı RuntimeId taşımaz; eşlenen satırın tek fazlalığı kimlik taşımasıdır.
+		expect({...mapped, RuntimeId: undefined}).toEqual(handWritten);
+		expect(mapped.RuntimeId).toEqual([42, 1234]);
+		expect(toProcessedElement(mapped, frame))
 			.toEqual(toProcessedElement(handWritten, frame));
 	});
 
@@ -948,13 +960,19 @@ describe('sidecarElementToRaw', () => {
 		expect(filterElements([sidecarElementToRaw(SIDECAR_ELEMENT)], {controlTypes: ['button']})).toHaveLength(1);
 		expect(filterElements([bare], {controlTypes: ['button']})).toHaveLength(1);
 	});
+
+	it('keeps the carried runtimeId through the shared filter tail', () => {
+		const filtered = filterElements([sidecarElementToRaw(SIDECAR_ELEMENT)], {controlTypes: ['button']});
+		expect(filtered).toHaveLength(1);
+		expect(filtered[0]?.RuntimeId).toEqual([42, 1234]);
+	});
 });
 
 describe('sidecarElementsToRaw', () => {
-	it('maps every element preserving order and length', () => {
+	it('maps every element preserving order, length and per-element identity', () => {
 		const second: SidecarUiaElement = {
 			...SIDECAR_ELEMENT,
-			runtimeId: 43,
+			runtimeId: [43, 1234],
 			name: 'Cancel',
 			bounds: {
 				x: 200, y: 200, width: 80, height: 30,
@@ -964,6 +982,8 @@ describe('sidecarElementsToRaw', () => {
 		expect(raw).toHaveLength(2);
 		expect(raw[0]?.Name).toBe('OK');
 		expect(raw[1]?.Name).toBe('Cancel');
+		expect(raw[0]?.RuntimeId).toEqual([42, 1234]);
+		expect(raw[1]?.RuntimeId).toEqual([43, 1234]);
 	});
 
 	it('returns an empty array for an empty snapshot', () => {

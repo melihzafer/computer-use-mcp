@@ -81,6 +81,10 @@ namespace WinSidecar
             if (method == "uia.snapshot") { return Uia.Snapshot(p); }
             if (method == "uia.waitFor") { return Uia.WaitFor(p); }
             if (method == "uia.focused") { return Uia.Focused(p); }
+            if (method == "uia.invoke") { return Uia.Invoke(p); }
+            if (method == "uia.setValue") { return Uia.SetValue(p); }
+            if (method == "uia.getProperty") { return Uia.GetProperty(p); }
+            if (method == "uia.focus") { return Uia.FocusElement(p); }
             if (method == "ocr.recognize") { return Ocr.Recognize(p); }
             if (method == "hotkey.register") { return Hotkeys.Register(p); }
             if (method == "hotkey.unregister") { return Hotkeys.Unregister(p); }

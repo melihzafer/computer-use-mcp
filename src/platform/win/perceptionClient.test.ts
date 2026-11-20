@@ -18,6 +18,7 @@ import {
 	type SidecarOcrResult,
 	type SidecarUiaElement,
 	type SidecarUiaFocusedResult,
+	type SidecarUiaQuery,
 	type SidecarUiaSnapshotOptions,
 	type SidecarUiaSnapshotResult,
 	type SidecarUiaWaitForResult,
@@ -50,8 +51,9 @@ const DISPLAY_SECONDARY: SidecarDisplayInfo = {
 
 const WINDOW: SidecarWindowInfo = {id: 4242, title: 'Untitled - Notepad', process: 'notepad.exe'};
 
+// Real sidecar shape: runtimeId is the raw UIA int[] (e.g. [42,1234]).
 const ELEMENT: SidecarUiaElement = {
-	runtimeId: 42,
+	runtimeId: [42, 1234],
 	name: 'Save',
 	controlType: 'ControlType.Button',
 	localizedControlType: 'button',
@@ -105,7 +107,7 @@ class FakePerceptionSidecar implements PerceptionSidecarClient {
 		return this.step('uia.snapshot', [options], () => this.snapshot);
 	}
 
-	async uiaWaitFor(query: string, timeoutMs: number): Promise<SidecarUiaWaitForResult> {
+	async uiaWaitFor(query: string | SidecarUiaQuery, timeoutMs: number): Promise<SidecarUiaWaitForResult> {
 		return this.step('uia.waitFor', [query, timeoutMs], () => this.waitFor);
 	}
 
@@ -324,11 +326,12 @@ describe('tryWindowSnapshot — failures', () => {
 // ─── tryUiaWaitFor ─────────────────────────────────────────────────────────────
 
 describe('tryUiaWaitFor', () => {
-	it('passes query and the whole budget through and resolves a found result', async () => {
+	it('maps the M1 substring onto the native nameContains field and resolves a found result', async () => {
 		const {client, fake} = createPerception({fake: {waitFor: WAIT_FOR_FOUND}});
 		const attempt = await client.tryUiaWaitFor({query: 'save', timeoutMs: 7_500});
 		expect(attempt).toEqual({ok: true, value: WAIT_FOR_FOUND});
-		expect(call(fake, 'uia.waitFor')?.args).toEqual(['save', 7_500]);
+		// M1 semantics: alt dizi → nameContains (düz string {name} = tam eşleşme olurdu).
+		expect(call(fake, 'uia.waitFor')?.args).toEqual([{nameContains: 'save'}, 7_500]);
 	});
 
 	it('resolves a not-found result as a value, never an error', async () => {

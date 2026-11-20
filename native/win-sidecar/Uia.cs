@@ -8,6 +8,15 @@
 // AutomationElementMode.Full; control view) is active during FindAll and all
 // per-element data is read from the cache afterwards. The sidecar's own
 // process and its console window are excluded from the element list.
+//
+// Act methods (M5b): invoke / select / toggle / expand-collapse, setValue,
+// getProperty and focus. Each takes a UIA runtime id (the array shape the
+// element records above carry), resolves the element from the desktop root
+// via FindFirst on RuntimeIdProperty and caches the resolved element for a
+// few seconds so an act sequence right after a snapshot is fast. Any failure
+// invalidates the cached entry; a stale cached element is re-resolved once
+// before ELEMENT_NOT_FOUND, and access-denied from an elevated target maps
+// to UIPI_BLOCKED.
 
 using System;
 using System.Collections.Generic;
@@ -29,6 +38,9 @@ namespace WinSidecar
         private const int DefaultMaxElements = 200;
         private const int WaitGraceMs = 2000; // join slack beyond the poll deadline
         private const int PollIntervalMs = 250;
+        private const int DefaultActionTimeoutMs = 10000; // uia.invoke/setValue/getProperty/focus
+        private const int ElementCacheTtlMs = 5000; // act methods: cached element lifetime
+        private const int MaxCachedElements = 256; // crude bound; entries live for seconds
 
         private static readonly int OwnPid = Process.GetCurrentProcess().Id;
         private static readonly object TypeMapLock = new object();
@@ -98,6 +110,80 @@ namespace WinSidecar
             Dictionary<string, object> result = new Dictionary<string, object>();
             RunOnMta("uia.focused", "UIA_TIMEOUT", "UIA_ERROR", timeoutMs,
                 delegate { DoFocused(result); });
+            return result;
+        }
+
+        // ---- act methods (M5b) -------------------------------------------------
+        // Every act method resolves the element by runtime id first (5 s
+        // element cache) and never runs longer than its joined worker budget,
+        // so a frozen target answers UIA_TIMEOUT instead of wedging stdin.
+
+        // invoke {runtimeId, pattern:'Invoke'|'Select'|'Toggle'|'ExpandCollapse',
+        //         expand?, timeoutMs?} -> {invoked:true, pattern, expand?}
+        public static Dictionary<string, object> Invoke(Dictionary<string, object> p)
+        {
+            int[] rid = RequireRuntimeId(p);
+            string pattern = Rpc.RequireString(p, "pattern");
+            bool expand = true;
+            if (pattern == "ExpandCollapse")
+            {
+                expand = Rpc.GetBool(p, "expand", true);
+            }
+            else if (pattern != "Invoke" && pattern != "Select" && pattern != "Toggle")
+            {
+                throw new SidecarException("INVALID_PARAMS",
+                    "unknown pattern \"" + pattern + "\" (expected Invoke, Select, Toggle or ExpandCollapse)");
+            }
+            int timeoutMs = ClampTimeout(Rpc.GetInt(p, "timeoutMs", DefaultActionTimeoutMs), 1000, 60000);
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            RunOnMta("uia.invoke", "UIA_TIMEOUT", "UIA_ERROR", timeoutMs,
+                delegate { DoInvoke(rid, pattern, expand, result); });
+            return result;
+        }
+
+        // setValue {runtimeId, value, timeoutMs?} -> {value} read back via ValuePattern
+        public static Dictionary<string, object> SetValue(Dictionary<string, object> p)
+        {
+            int[] rid = RequireRuntimeId(p);
+            string value = Rpc.RequireString(p, "value");
+            int timeoutMs = ClampTimeout(Rpc.GetInt(p, "timeoutMs", DefaultActionTimeoutMs), 1000, 60000);
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            RunOnMta("uia.setValue", "UIA_TIMEOUT", "UIA_ERROR", timeoutMs,
+                delegate { DoSetValue(rid, value, result); });
+            return result;
+        }
+
+        // getProperty {runtimeId, property, timeoutMs?} -> {property, value} with
+        // value typed per property: string (name/automationId/controlType),
+        // string|null (value: null when the element has no Value support),
+        // bounds rect|null, boolean (enabled).
+        public static Dictionary<string, object> GetProperty(Dictionary<string, object> p)
+        {
+            int[] rid = RequireRuntimeId(p);
+            string property = Rpc.RequireString(p, "property");
+            if (property != "name" && property != "value" && property != "automationId"
+                && property != "controlType" && property != "bounds" && property != "enabled")
+            {
+                throw new SidecarException("INVALID_PARAMS",
+                    "unknown property \"" + property + "\" (expected name, value, automationId, controlType, bounds or enabled)");
+            }
+            int timeoutMs = ClampTimeout(Rpc.GetInt(p, "timeoutMs", DefaultActionTimeoutMs), 1000, 60000);
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            RunOnMta("uia.getProperty", "UIA_TIMEOUT", "UIA_ERROR", timeoutMs,
+                delegate { DoGetProperty(rid, property, result); });
+            return result;
+        }
+
+        // focus {runtimeId, timeoutMs?} -> {runtimeId} of the element that
+        // holds focus afterwards (SetFocus can be refused silently, so the
+        // caller verifies by comparing ids).
+        public static Dictionary<string, object> FocusElement(Dictionary<string, object> p)
+        {
+            int[] rid = RequireRuntimeId(p);
+            int timeoutMs = ClampTimeout(Rpc.GetInt(p, "timeoutMs", DefaultActionTimeoutMs), 1000, 60000);
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            RunOnMta("uia.focus", "UIA_TIMEOUT", "UIA_ERROR", timeoutMs,
+                delegate { DoFocusElement(rid, result); });
             return result;
         }
 
@@ -229,6 +315,378 @@ namespace WinSidecar
             }
             result["found"] = true;
             result["element"] = ElementJson(f, f.Current);
+        }
+
+        // ---- act implementation (M5b) -------------------------------------------
+
+        private static void DoInvoke(int[] rid, string pattern, bool expand, Dictionary<string, object> result)
+        {
+            WithResolvedElement(rid, "invoke", delegate(AutomationElement el)
+            {
+                if (pattern == "Invoke")
+                {
+                    InvokePattern ip = (InvokePattern)CurrentPattern(el, InvokePattern.Pattern, pattern);
+                    ip.Invoke();
+                }
+                else if (pattern == "Select")
+                {
+                    SelectionItemPattern sp = (SelectionItemPattern)CurrentPattern(el, SelectionItemPattern.Pattern, pattern);
+                    sp.Select();
+                }
+                else if (pattern == "Toggle")
+                {
+                    TogglePattern tp = (TogglePattern)CurrentPattern(el, TogglePattern.Pattern, pattern);
+                    tp.Toggle();
+                }
+                else
+                {
+                    ExpandCollapsePattern ecp =
+                        (ExpandCollapsePattern)CurrentPattern(el, ExpandCollapsePattern.Pattern, pattern);
+                    if (expand)
+                    {
+                        ecp.Expand();
+                    }
+                    else
+                    {
+                        ecp.Collapse();
+                    }
+                }
+            });
+            result["invoked"] = true;
+            result["pattern"] = pattern;
+            if (pattern == "ExpandCollapse")
+            {
+                result["expand"] = expand;
+            }
+        }
+
+        private static void DoSetValue(int[] rid, string value, Dictionary<string, object> result)
+        {
+            WithResolvedElement(rid, "setValue", delegate(AutomationElement el)
+            {
+                ValuePattern vp = (ValuePattern)CurrentPattern(el, ValuePattern.Pattern, "Value");
+                vp.SetValue(value);
+                // Read back what the element reports: targets may coerce or
+                // refuse the input, and the honest post-state is the answer.
+                string current = vp.Current.Value;
+                result["value"] = current == null ? "" : current;
+            });
+        }
+
+        private static void DoGetProperty(int[] rid, string property, Dictionary<string, object> result)
+        {
+            WithResolvedElement(rid, "getProperty", delegate(AutomationElement el)
+            {
+                object value;
+                if (property == "name")
+                {
+                    string n = el.Current.Name;
+                    value = n == null ? "" : n;
+                }
+                else if (property == "automationId")
+                {
+                    string a = el.Current.AutomationId;
+                    value = a == null ? "" : a;
+                }
+                else if (property == "controlType")
+                {
+                    value = TypeNameById(el.Current.ControlType.Id);
+                }
+                else if (property == "enabled")
+                {
+                    value = el.Current.IsEnabled;
+                }
+                else if (property == "bounds")
+                {
+                    value = BoundsJson(el.Current.BoundingRectangle);
+                }
+                else
+                {
+                    value = ValueOfElement(el); // 'value': null when unsupported
+                }
+                result["property"] = property;
+                result["value"] = value;
+            });
+        }
+
+        private static void DoFocusElement(int[] rid, Dictionary<string, object> result)
+        {
+            WithResolvedElement(rid, "focus", delegate(AutomationElement el) { el.SetFocus(); });
+            int[] nowRid = null;
+            try
+            {
+                AutomationElement f = AutomationElement.FocusedElement;
+                if (f != null)
+                {
+                    nowRid = f.GetRuntimeId();
+                }
+            }
+            catch (Exception) { }
+            result["runtimeId"] = nowRid == null || nowRid.Length == 0 ? rid : nowRid;
+        }
+
+        // runtimeId: number[] (the UIA runtime id of a uia.snapshot /
+        // uia.focused element record). JavaScriptSerializer hands arrays back
+        // as ArrayList, so enumerate any IEnumerable except strings.
+        private static int[] RequireRuntimeId(Dictionary<string, object> p)
+        {
+            object v = Rpc.GetField(p, "runtimeId", null);
+            if (v == null)
+            {
+                throw new SidecarException("INVALID_PARAMS", "missing required parameter \"runtimeId\"");
+            }
+            System.Collections.IEnumerable en = v as System.Collections.IEnumerable;
+            if (en == null || v is string)
+            {
+                throw new SidecarException("INVALID_PARAMS", "\"runtimeId\" must be an array of numbers");
+            }
+            List<int> ids = new List<int>();
+            foreach (object item in en)
+            {
+                if (item == null)
+                {
+                    throw new SidecarException("INVALID_PARAMS", "\"runtimeId\" entries must be numbers");
+                }
+                int id;
+                try
+                {
+                    id = Convert.ToInt32(item, CultureInfo.InvariantCulture);
+                }
+                catch (Exception)
+                {
+                    throw new SidecarException("INVALID_PARAMS",
+                        "\"runtimeId\" entries must be 32-bit integers, got " + item);
+                }
+                ids.Add(id);
+            }
+            if (ids.Count == 0)
+            {
+                throw new SidecarException("INVALID_PARAMS", "\"runtimeId\" must not be empty");
+            }
+            return ids.ToArray();
+        }
+
+        // One desktop-wide FindFirst by runtime id. Runtime ids stay valid
+        // only while the element lives, so a miss is ELEMENT_NOT_FOUND.
+        private static AutomationElement FindByRuntimeId(int[] rid)
+        {
+            Condition cond = new PropertyCondition(AutomationElement.RuntimeIdProperty, rid);
+            AutomationElement el = AutomationElement.RootElement.FindFirst(TreeScope.Subtree, cond);
+            if (el == null)
+            {
+                throw new SidecarException("ELEMENT_NOT_FOUND",
+                    "no live element with runtime id " + RidKey(rid) + " (the window may have closed or rebuilt)");
+            }
+            return el;
+        }
+
+        // Runs act on the runtimeId-resolved element: the element cache
+        // first, one desktop FindFirst on a miss. A stale cached element
+        // (ElementNotAvailableException) is invalidated and re-resolved
+        // exactly once before failing; every other failure invalidates the
+        // entry and maps through MapActionError.
+        private static void WithResolvedElement(int[] rid, string what, Action<AutomationElement> act)
+        {
+            AutomationElement el = TakeCached(rid);
+            bool fromCache = el != null;
+            try
+            {
+                if (!fromCache)
+                {
+                    el = FindByRuntimeId(rid);
+                    PutCached(rid, el);
+                }
+                act(el);
+                return;
+            }
+            catch (Exception first)
+            {
+                InvalidateCached(rid);
+                if (!fromCache || !(first is ElementNotAvailableException))
+                {
+                    throw MapActionError(rid, what, first);
+                }
+                Rpc.Log("uia." + what + ": cached element stale (ElementNotAvailableException); "
+                    + "re-resolving runtime id " + RidKey(rid));
+            }
+
+            // The cached element was stale: resolve once more and retry the act.
+            AutomationElement fresh = FindByRuntimeId(rid);
+            PutCached(rid, fresh);
+            try
+            {
+                act(fresh);
+            }
+            catch (Exception second)
+            {
+                InvalidateCached(rid);
+                throw MapActionError(rid, what, second);
+            }
+        }
+
+        // Maps an act failure onto the protocol: UIPI_BLOCKED when the target
+        // refused the cross-integrity call, ELEMENT_NOT_FOUND when the element
+        // vanished, SidecarExceptions verbatim, everything else raw (RunOnMta
+        // wraps it as UIA_ERROR with the exact CLR type and message).
+        private static Exception MapActionError(int[] rid, string what, Exception ex)
+        {
+            if (ex is SidecarException)
+            {
+                return ex;
+            }
+            if (IsAccessDenied(ex))
+            {
+                return new SidecarException("UIPI_BLOCKED",
+                    "the target process refused the UIA call (UIPI / elevated window): "
+                    + ex.GetType().Name + ": " + ex.Message);
+            }
+            if (ex is ElementNotAvailableException)
+            {
+                return new SidecarException("ELEMENT_NOT_FOUND",
+                    "runtime id " + RidKey(rid) + " disappeared during " + what);
+            }
+            return ex;
+        }
+
+        // E_ACCESSDENIED is the HRESULT UIPI surfaces when a normal-IL
+        // process drives an elevated one through UIA.
+        private static bool IsAccessDenied(Exception ex)
+        {
+            if (ex is UnauthorizedAccessException)
+            {
+                return true;
+            }
+            COMException com = ex as COMException;
+            return com != null && com.ErrorCode == unchecked((int)0x80070005);
+        }
+
+        // The element's current pattern object, or PATTERN_UNAVAILABLE naming it.
+        private static object CurrentPattern(AutomationElement el, AutomationPattern wanted, string patternName)
+        {
+            object obj;
+            if (!el.TryGetCurrentPattern(wanted, out obj) || obj == null)
+            {
+                throw new SidecarException("PATTERN_UNAVAILABLE",
+                    "the element does not support the " + patternName + " pattern");
+            }
+            return obj;
+        }
+
+        // The element's ValuePattern value, or null when it has no Value
+        // support (reported as JSON null, never an error). Availability
+        // failures bubble up so WithResolvedElement can re-resolve.
+        private static object ValueOfElement(AutomationElement el)
+        {
+            object obj;
+            if (el.TryGetCurrentPattern(ValuePattern.Pattern, out obj) && obj != null)
+            {
+                ValuePattern vp = (ValuePattern)obj;
+                string v = vp.Current.Value;
+                if (v != null)
+                {
+                    return v;
+                }
+            }
+            try
+            {
+                object raw = el.GetCurrentPropertyValue(ValuePattern.ValueProperty);
+                return raw == null ? null : Convert.ToString(raw, CultureInfo.InvariantCulture);
+            }
+            catch (ElementNotAvailableException)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private static Dictionary<string, object> BoundsJson(System.Windows.Rect rect)
+        {
+            if (rect.IsEmpty)
+            {
+                return null;
+            }
+            Dictionary<string, object> b = new Dictionary<string, object>();
+            b["x"] = (int)Math.Round(rect.X);
+            b["y"] = (int)Math.Round(rect.Y);
+            b["width"] = (int)Math.Round(rect.Width);
+            b["height"] = (int)Math.Round(rect.Height);
+            return b;
+        }
+
+        // ---- element cache --------------------------------------------------------
+
+        // Resolved elements are kept for ElementCacheTtlMs keyed by their
+        // runtime id, so a snapshot -> act sequence does not pay a second
+        // desktop-wide FindFirst per step; entries die with their element.
+        private sealed class CacheEntry
+        {
+            public AutomationElement Element;
+            public DateTime ExpiresAtUtc;
+        }
+
+        private static readonly object ElementCacheLock = new object();
+        private static readonly Dictionary<string, CacheEntry> ElementCache = new Dictionary<string, CacheEntry>();
+
+        private static string RidKey(int[] rid)
+        {
+            StringBuilder sb = new StringBuilder(rid.Length * 6);
+            for (int i = 0; i < rid.Length; i++)
+            {
+                if (i > 0)
+                {
+                    sb.Append(',');
+                }
+                sb.Append(rid[i].ToString(CultureInfo.InvariantCulture));
+            }
+            return sb.ToString();
+        }
+
+        private static AutomationElement TakeCached(int[] rid)
+        {
+            string key = RidKey(rid);
+            lock (ElementCacheLock)
+            {
+                CacheEntry e;
+                if (ElementCache.TryGetValue(key, out e))
+                {
+                    if (e.ExpiresAtUtc > DateTime.UtcNow)
+                    {
+                        return e.Element;
+                    }
+                    ElementCache.Remove(key);
+                }
+                return null;
+            }
+        }
+
+        private static void PutCached(int[] rid, AutomationElement el)
+        {
+            if (el == null)
+            {
+                return;
+            }
+            lock (ElementCacheLock)
+            {
+                if (ElementCache.Count >= MaxCachedElements)
+                {
+                    ElementCache.Clear(); // crude bound; entries live for seconds anyway
+                }
+                CacheEntry e = new CacheEntry();
+                e.Element = el;
+                e.ExpiresAtUtc = DateTime.UtcNow.AddMilliseconds(ElementCacheTtlMs);
+                ElementCache[RidKey(rid)] = e;
+            }
+        }
+
+        private static void InvalidateCached(int[] rid)
+        {
+            lock (ElementCacheLock)
+            {
+                ElementCache.Remove(RidKey(rid));
+            }
         }
 
         // ---- waitFor -------------------------------------------------------------

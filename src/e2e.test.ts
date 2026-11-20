@@ -220,6 +220,9 @@ describe.each([
 				'browser_click',
 				'browser_type',
 				'browser_eval',
+				'snapshot',
+				'act',
+				'wait',
 			]);
 			expect(result.tools[0]).toMatchObject({
 				name: 'computer',

@@ -38,7 +38,11 @@ export type PhysicalRect = {
 	Height: number;
 };
 
-/** One element row emitted by the PowerShell script, before conversion. */
+/**
+ * One element row emitted by the PowerShell script, before conversion.
+ * Sidecar-mapped rows (M5a) use the same shape and additionally carry the
+ * element's `RuntimeId` so identity survives the mapping.
+ */
 export type RawUiaElement = {
 	Name?: string | null | undefined;
 	ControlType?: string | null | undefined;
@@ -46,6 +50,8 @@ export type RawUiaElement = {
 	BoundingRectangle?: PhysicalRect | null | undefined;
 	IsEnabled?: boolean | null | undefined;
 	AutomationId?: string | null | undefined;
+	/** UIA RuntimeId (the sidecar's non-empty int[]) — never set by M1 script rows. */
+	RuntimeId?: number[] | undefined;
 };
 
 /**
@@ -678,6 +684,10 @@ export function toProcessedElement(
  * sidecar client already normalizes UIA's routine nulls to ''; whatever
  * prefix form the sidecar's controlType carries ('ControlType.Button' or
  * 'Button') survives, because every consumer strips the prefix itself.
+ * The element's `runtimeId` — the non-empty int[] the real C# sidecar
+ * emits — is carried over (copied, never aliased) so the row keeps the
+ * element's identity for act-method addressing; M1 script rows simply
+ * never set the field.
  */
 export function sidecarElementToRaw(element: SidecarUiaElement): RawUiaElement {
 	return {
@@ -692,6 +702,8 @@ export function sidecarElementToRaw(element: SidecarUiaElement): RawUiaElement {
 		},
 		IsEnabled: element.enabled,
 		AutomationId: element.automationId,
+		// Kimlik aynen taşınır: kopya dizi, kaynak sonradan değişse bile satır kararlı.
+		RuntimeId: [...element.runtimeId],
 	};
 }
 

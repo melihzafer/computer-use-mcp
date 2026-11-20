@@ -11,10 +11,10 @@ import {registerAll} from './index.js';
  * M2.5 / WS2.5 assembly expectations for `registerAll`:
  *
  * - without `options.policy` the LEGACY default preserves the M2 surface:
- *   all 34 catalogued tools, in the committed order — NOT the loader's
+ *   all 37 catalogued tools, in the committed order — NOT the loader's
  *   core-only standard default (the e2e tools/list expectation pins this
  *   surface, so the default must not shrink it);
- * - an EXPLICIT policy filters: core-only keeps the 11 core tools, and the
+ * - an EXPLICIT policy filters: core-only keeps the 14 core tools, and the
  *   flag-gated tools (run_powershell / file_system / browser_eval) stay
  *   absent until their enable flags are set.
  *
@@ -59,13 +59,13 @@ function makeFakeServer(): {server: McpServer; names: string[]} {
 // ─── The legacy default keeps the M2 surface ────────────────────────────────────
 
 describe('registerAll without a policy (legacy default)', () => {
-	it('registers all 34 tools in TOOL_NAMES order', () => {
+	it('registers all 37 tools in TOOL_NAMES order', () => {
 		const {server, names} = makeFakeServer();
 
 		registerAll(server, {platform: 'win32'});
 
 		// M2 behaviour-parity: the unrestricted legacy policy keeps the
-		// full 34-tool surface the e2e tools/list test commits to.
+		// full 37-tool surface the e2e tools/list test commits to.
 		expect(names).toEqual([...TOOL_NAMES]);
 	});
 
@@ -77,7 +77,7 @@ describe('registerAll without a policy (legacy default)', () => {
 		// The no-options path (what createServer's default and the e2e
 		// drive) applies the legacy policy on process.platform: every
 		// catalogued tool declaring the current platform registers. On
-		// win32 that is exactly the committed 34-tool surface.
+		// win32 that is exactly the committed 37-tool surface.
 		const expected = TOOL_CATALOG
 			.filter((entry) => entry.platforms.includes(process.platform as Platform))
 			.map((entry) => entry.name);
@@ -88,7 +88,7 @@ describe('registerAll without a policy (legacy default)', () => {
 // ─── Explicit policies filter ───────────────────────────────────────────────────
 
 describe('registerAll with an explicit policy', () => {
-	it('filters to the 11 core tools under a core-only standard policy', () => {
+	it('filters to the 14 core tools under a core-only standard policy', () => {
 		const {server, names} = makeFakeServer();
 
 		registerAll(server, {policy: makePolicy({toolsets: ['core']}), platform: 'win32'});
@@ -105,6 +105,9 @@ describe('registerAll with an explicit policy', () => {
 			'list_displays',
 			'fill_form',
 			'multi_select',
+			'snapshot',
+			'act',
+			'wait',
 		]);
 	});
 
@@ -130,6 +133,10 @@ describe('registerAll with an explicit policy', () => {
 
 		expect(names).not.toContain('ocr');
 		expect(names).not.toContain('list_ui_elements');
+		// The M5b sidecar trio is win32-only core: dropped off-Windows.
+		expect(names).not.toContain('snapshot');
+		expect(names).not.toContain('act');
+		expect(names).not.toContain('wait');
 		// Everywhere-platform core tools survive the filter.
 		expect(names).toContain('computer');
 		expect(names).toContain('list_displays');

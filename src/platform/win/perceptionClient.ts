@@ -243,12 +243,17 @@ export class PerceptionClient {
 
 	/**
 	 * Wait server-side for an element whose name contains `query`
-	 * (`uia.waitFor`). The whole budget is handed to the sidecar, so a
-	 * punctual match costs one round-trip instead of a poll per interval.
+	 * (`uia.waitFor`). The input keeps the M1 script's semantics — a
+	 * case-insensitive name SUBSTRING — and maps it onto the native query's
+	 * `nameContains` field, so the sidecar wait and the PowerShell fallback
+	 * path match the same elements (an exact `{name}` query would silently
+	 * change what wait_for matches). The whole budget is handed to the
+	 * sidecar, so a punctual match costs one round-trip instead of a poll
+	 * per interval.
 	 */
 	async tryUiaWaitFor(input: UiaWaitForInput): Promise<SidecarAttempt<SidecarUiaWaitForResult>> {
 		try {
-			return {ok: true, value: await this.createClient().uiaWaitFor(input.query, input.timeoutMs)};
+			return {ok: true, value: await this.createClient().uiaWaitFor({nameContains: input.query}, input.timeoutMs)};
 		} catch (error) {
 			return attemptFailure(error);
 		}

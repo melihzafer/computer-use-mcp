@@ -23,6 +23,9 @@ import {registerRegistry} from './registry.js';
 import {registerFileSystem} from './fs.js';
 import {registerWebScrape} from './web.js';
 import {registerBrowser} from './browser.js';
+import {registerSnapshot} from './snapshot.js';
+import {registerAct} from './act.js';
+import {registerWait} from './wait.js';
 
 /**
  * Registration options for {@link registerAll}.
@@ -31,8 +34,8 @@ import {registerBrowser} from './browser.js';
  *   toolset membership, the run_powershell / file_system / browser_eval
  *   enable flags and the platform all apply (`registerCataloguedTool`).
  * - `policy` absent: the LEGACY default applies — the unrestricted
- *   {@link LEGACY_DEFAULT_POLICY} keeps the M2 behaviour-parity surface
- *   (all 34 catalogued tools, platform permitting), NOT the loader's
+ *   {@link LEGACY_DEFAULT_POLICY} keeps the behaviour-parity surface
+ *   (all 37 catalogued tools, platform permitting), NOT the loader's
  *   core-only standard default. The explicit-policy test in
  *   `tools/index.test.ts` documents the filtered surface.
  */
@@ -76,4 +79,10 @@ export function registerAll(server: McpServer, options?: RegisterAllOptions): vo
 	registerFileSystem(target);
 	registerWebScrape(target);
 	registerBrowser(target);
+	// M5b refs-first trio, after registerBrowser — the committed order is
+	// TOOL_NAMES: …browser_eval, snapshot, act, wait. Win32-only per the
+	// catalog; the policy-aware proxy skips them elsewhere.
+	registerSnapshot(target);
+	registerAct(target);
+	registerWait(target);
 }

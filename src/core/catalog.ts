@@ -1,5 +1,5 @@
 /**
- * Static catalog of the 34 tools `registerAll` registers (M2.1 / WS2.1).
+ * Static catalog of the 37 tools `registerAll` registers (M2.1 / WS2.1).
  *
  * One `ToolCatalogEntry` per `ToolName`, in `registerAll` order: the single
  * source of truth for tools/list metadata, README tables, registration-time
@@ -9,8 +9,10 @@
  *
  * Field rules (frozen definitions in `src/core/types.ts`):
  *
- * - `toolset` — the group that enables the tool. `core` (11 tools) is the
- *   default surface; the other ten toolsets are opt-in.
+ * - `toolset` — the group that enables the tool. `core` (14 tools) is the
+ *   default surface; the other ten toolsets are opt-in. The M5b refs-first
+ *   trio (snapshot/act/wait) is core: it is the preferred Windows
+ *   interaction loop, not an opt-in capability.
  * - `platforms` — where the tool works; WS2.2 skips tools not declared for
  *   the current platform. UIA / Windows-OCR / registry / virtual-desktop /
  *   PowerShell / recording tools are `win32`-only; the rest have real
@@ -28,8 +30,8 @@
  *   'read'.
  * - `untrustedOutput` — the tool can return untrusted text (screen text,
  *   clipboard, scraped pages, browser DOM, file contents) that the M6
- *   pipeline fences. Exactly six tools; see the note at the bottom of this
- *   file for deliberate exclusions.
+ *   pipeline fences. Exactly seven tools; see the note at the bottom of
+ *   this file for deliberate exclusions.
  */
 
 import type {Platform, ToolCatalogEntry} from './types.js';
@@ -576,14 +578,71 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
 		actionTiers: {'*': 'browser'},
 		untrustedOutput: false,
 	},
+	{
+		name: 'snapshot',
+		title: 'Snapshot',
+		description: 'Take a compact, ref-addressable snapshot of the foreground window: one line per element (e.g. "- button \'Save\' [e12] disabled"), a stable snapshot_id, secret fields redacted to [secret], untrusted text sanitised, an optional since diff against an earlier snapshot_id, and a truncation footer when lines are dropped. Refs cover the FULL enumeration even when listing is capped. Then drive elements by ref with the act tool. Windows sidecar only: no screenshot or PowerShell fallback.',
+		toolset: 'core',
+		platforms: WINDOWS_ONLY,
+		// M5b refs-first loop: core because it is the preferred Windows
+		// interaction path, win32-only because the sidecar is Windows.
+		// Element names/values are screen content authored by whoever
+		// controls the focused app — fenced as untrusted text like
+		// list_ui_elements/ocr. The renderer sanitises; the fence keeps it.
+		annotations: {
+			readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false,
+		},
+		actionTiers: {'*': 'read'},
+		untrustedOutput: true,
+	},
+	{
+		name: 'act',
+		title: 'Act',
+		description: 'Drive one UI element by its ref from a snapshot (act {ref: "e12", action: "click"}). The ref is re-verified against the live window before anything runs — a stale ref returns STALE_REF, so take a fresh snapshot and re-select. Actions: click (coordinate click at the element bounds center), invoke/select/toggle (UIA pattern first, coordinate/keyboard fallback preserved in the result), set_value (Value pattern with a verified readback — fails if the element coerces or refuses), focus (verified), type (focus + keyboard, with a click-and-verify fallback). Sidecar-only; no screenshot fallback.',
+		toolset: 'core',
+		platforms: WINDOWS_ONLY,
+		// Synthetic input / value mutation — 'write' on the frozen effect
+		// ladder, exactly like the computer tool's click/type. No act
+		// action is tiered 'destructive': M6 confirmation is decided per
+		// tool:action, and none of the seven actions is irreversible.
+		annotations: {
+			readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false,
+		},
+		actionTiers: {
+			click: 'write',
+			type: 'write',
+			set_value: 'write',
+			invoke: 'write',
+			select: 'write',
+			toggle: 'write',
+			focus: 'write',
+		},
+		untrustedOutput: false,
+	},
+	{
+		name: 'wait',
+		title: 'Wait',
+		description: 'Wait until a UI condition holds — cheaper and more reliable than sleeping between actions. Conditions: exists (a snapshot ref re-matches a live element; resolves against the LATEST snapshot), name (an element name containing value appears; waited server-side), value (an element value containing value appears; polled). Returns {found, snapshot_id? when found via a ref, hint? when not found}. A stale or unknown ref is not an error here, just found:false — take a fresh snapshot. Backend failures are reported as BACKEND_UNAVAILABLE errors, distinct from a condition not being met.',
+		toolset: 'core',
+		platforms: WINDOWS_ONLY,
+		// Pure observation: polling reads the UI and changes nothing, so
+		// the '*' rung covers every condition (the tool logs the condition
+		// as its action, same convention as wait_for's per-condition keys).
+		annotations: {
+			readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false,
+		},
+		actionTiers: {'*': 'read'},
+		untrustedOutput: false,
+	},
 ];
 
-// Untrusted-output judgment, for the record: the fenced set is exactly the
-// six tools named in the M2.1 spec — clipboard_read, list_ui_elements, ocr,
-// file_system, web_scrape, browser_snapshot. Deliberately NOT fenced:
-// run_powershell/browser_eval stdout (both are hard-gated capabilities whose
-// output is the user's own machine/page), list_windows/desktop_state window
-// titles and browser_tabs titles/URLs (short structured metadata, not
-// free-form text), the annotated_screenshot legend (travels inside an
-// image), and macro_list (macros this server itself wrote). Extending the
-// set later is a spec change, not a bug fix.
+// Untrusted-output judgment, for the record: the fenced set is the six tools
+// named in the M2.1 spec — clipboard_read, list_ui_elements, ocr,
+// file_system, web_scrape, browser_snapshot — plus the M5b `snapshot`, whose
+// element names/values are the same class of screen text list_ui_elements
+// returns. Deliberately NOT fenced: run_powershell/browser_eval stdout (both
+// are hard-gated capabilities whose output is the user's own machine/page),
+// list_windows/desktop_state window titles and browser_tabs titles/URLs
+// (short structured metadata, not free-form text), the annotated_screenshot
+// legend (travels inside an image), and macro_list (macros this server
+// itself wrote). Extending the set later is a spec change, not a bug fix.

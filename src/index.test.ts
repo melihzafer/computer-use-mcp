@@ -19,7 +19,7 @@ import {createServer} from './index.js';
  * M2.5 / WS2.5 assembly expectations for `createServer`:
  *
  * - builds without a policy and serves the legacy M2 surface (every
- *   catalogued tool for the current platform — all 34 on win32, which is
+ *   catalogued tool for the current platform — all 37 on win32, which is
  *   what the e2e tools/list test commits to);
  * - an EXPLICIT policy filters the surface (the documented policy-gated
  *   path — the default deliberately does not shrink to the loader's
@@ -121,7 +121,7 @@ describe('createServer without a policy (legacy default)', () => {
 			const expected = TOOL_CATALOG
 				.filter((entry) => entry.platforms.includes(process.platform as Platform))
 				.map((entry) => entry.name);
-			// On win32 this is exactly the committed 34-tool surface in
+			// On win32 this is exactly the committed 37-tool surface in
 			// TOOL_NAMES order that the e2e tools/list test pins.
 			expect(result.tools.map((tool) => tool.name)).toEqual(expected);
 			expect(result.tools[0]?.name).toBe('computer');
@@ -155,14 +155,16 @@ describe('createServer without a policy (legacy default)', () => {
 // ─── The documented explicit-policy path ────────────────────────────────────────
 
 describe('createServer with an explicit policy', () => {
-	it('filters the surface to the policy (core-only keeps the 11 core tools)', async () => {
+	it('filters the surface to the policy (core-only keeps the core toolset)', async () => {
 		const client = await connect({policy: makePolicy({toolsets: ['core']})});
 		try {
 			const result = await client.sendRequest<ListToolsResult>(TOOLS_LIST);
 
 			// The explicit-policy surface: the loader's standard default
-			// shrinks tools/list to the core toolset. The no-policy default
-			// deliberately does NOT do this (M2 parity).
+			// shrinks tools/list to the core toolset — the 11
+			// everywhere-platform core tools plus, on win32, the M5b
+			// sidecar trio (snapshot/act/wait, declared win32-only). The
+			// no-policy default deliberately does NOT do this (M2 parity).
 			expect(result.tools.map((tool) => tool.name)).toEqual([
 				'computer',
 				'list_windows',
@@ -175,6 +177,7 @@ describe('createServer with an explicit policy', () => {
 				'list_displays',
 				'fill_form',
 				'multi_select',
+				...(process.platform === 'win32' ? (['snapshot', 'act', 'wait'] as const) : []),
 			]);
 		} finally {
 			await client.close();
