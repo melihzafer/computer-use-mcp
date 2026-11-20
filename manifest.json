@@ -18,150 +18,210 @@
     "entry_point": "dist/main.js",
     "mcp_config": {
       "command": "node",
-      "args": ["${__dirname}/dist/main.js"]
+      "args": [
+        "${__dirname}/dist/main.js"
+      ]
+    }
+  },
+  "user_config": {
+    "COMPUTER_USE_PROFILE": {
+      "type": "enum",
+      "description": "Permission profile: observe = read-only surface; standard = safe default (hard-gated tools off, destructive actions confirmed); power = standard plus network egress; unrestricted = every toolset, no confirmations. The shell/fs/browser-eval/recording tools still need their enable flags.",
+      "required": false,
+      "default": "standard",
+      "enum": [
+        "observe",
+        "standard",
+        "power",
+        "unrestricted"
+      ]
+    },
+    "COMPUTER_USE_TOOLSETS": {
+      "type": "array",
+      "description": "Toolsets to enable: perception, browser, workflow, process, shell, fs, web, registry, notify, vdesktop — or all for every toolset. Lower-case, comma-separated; unknown entries are ignored with a warning.",
+      "required": false,
+      "default": [
+        "core"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
+    "COMPUTER_USE_ALLOWED_APPS": {
+      "type": "string",
+      "description": "Comma-separated app allowlist. When set, input actions (clicks, typing, keys, macro replay) only run while the foreground window matches: bare and exe: entries match the process executable, title: entries match window titles. Empty = allowlist off.",
+      "required": false
+    },
+    "COMPUTER_USE_ENABLE_SHELL": {
+      "type": "boolean",
+      "description": "Enable the run_powershell tool (arbitrary PowerShell execution) — off by default, fail-closed.",
+      "required": false,
+      "default": false
+    },
+    "COMPUTER_USE_ENABLE_FS": {
+      "type": "boolean",
+      "description": "Enable the file_system tool (read/list/search/write, no delete action) — off by default, fail-closed.",
+      "required": false,
+      "default": false
+    },
+    "COMPUTER_USE_ENABLE_BROWSER_EVAL": {
+      "type": "boolean",
+      "description": "Enable the browser_eval tool (arbitrary JavaScript in the page) — off by default, fail-closed. The other browser tools work without it.",
+      "required": false,
+      "default": false
+    },
+    "COMPUTER_USE_ENABLE_RECORDING": {
+      "type": "boolean",
+      "description": "Enable the record_start / record_stop tools (keystroke recorder, Windows only) — off by default, fail-closed.",
+      "required": false,
+      "default": false
     }
   },
   "tools": [
     {
       "name": "computer",
-      "description": "Use a computer to complete tasks. This tool can take screenshots, click, type, scroll, and more."
+      "description": "Synthetic mouse and keyboard control plus screenshots: clicks, keys, typing, drag, scroll, zoom, waits and cursor position."
     },
     {
       "name": "list_windows",
-      "description": "List all open windows on the desktop."
+      "description": "List all open windows with their titles and positions (screenshot pixel space); use before manage_window."
     },
     {
       "name": "manage_window",
-      "description": "Resize, move, minimize, maximize, or focus a specific window."
+      "description": "Focus, minimize, maximize, restore, move, resize or close a window by its unique title."
     },
     {
       "name": "open_application",
-      "description": "Launch an application by name or path."
+      "description": "Open an application, file or http(s):// URL by name or path; UNC paths and non-web URI schemes are blocked."
     },
     {
       "name": "clipboard_read",
-      "description": "Read the current contents of the system clipboard."
+      "description": "Read the current text content of the clipboard."
     },
     {
       "name": "clipboard_write",
-      "description": "Write text to the system clipboard."
+      "description": "Write text to the clipboard; strongly preferred over typing long or special-character text."
     },
     {
       "name": "system_info",
-      "description": "Retrieve information about the operating system, screen resolution, and environment."
+      "description": "Get OS, screen resolution, active window and policy/environment info; call once at session start."
     },
     {
       "name": "computer_batch",
-      "description": "Run a sequence of computer actions in a single call to reduce round-trips."
+      "description": "Run up to 50 computer actions in one sequential call, stopping at the first error by default."
     },
     {
       "name": "list_ui_elements",
-      "description": "List a window's clickable UI elements with names and coordinates (Windows)."
+      "description": "List a window's clickable UI elements with names and screenshot-space coordinates (Windows UIAutomation)."
     },
     {
       "name": "ocr",
-      "description": "Read on-screen text from the screen or a region using the built-in OCR engine (Windows)."
+      "description": "Read text from the screen (or a region) with the built-in Windows OCR engine, returning each line with coordinates."
     },
     {
       "name": "list_displays",
-      "description": "List connected monitors with their ids, resolutions, and positions."
+      "description": "List connected displays with 0-based ids, resolutions, positions and DPI scale."
     },
     {
       "name": "macro_save",
-      "description": "Save a named sequence of computer actions as a reusable macro."
+      "description": "Save a named sequence of computer actions as a reusable macro (teach mode)."
     },
     {
       "name": "macro_list",
-      "description": "List saved macros."
+      "description": "List all saved macros with name, action count, description and creation date."
     },
     {
       "name": "macro_run",
-      "description": "Replay a saved macro by name."
+      "description": "Replay a saved macro by name; dry_run:true previews the action list without executing."
     },
     {
       "name": "record_start",
-      "description": "Start recording mouse/keyboard input to create a macro (Windows)."
+      "description": "Start the opt-in keystroke/click recorder scoped to the focused application (no screenshots taken)."
     },
     {
       "name": "record_stop",
-      "description": "Stop recording and save the captured input as a macro (Windows)."
+      "description": "Stop the active recording session and save the captured input as a named macro."
     },
     {
       "name": "desktop_state",
-      "description": "One-call desktop overview: active window, open windows, and the focused window's interactive UI elements."
+      "description": "One-call desktop overview: active window title, all open windows with positions, and focused-window UI elements."
     },
     {
       "name": "wait_for",
-      "description": "Poll until a window, element, or text appears on screen — replaces blind sleeps."
+      "description": "Poll until a UI condition holds — window exists/focused, element exists or text present; never throws on timeout."
     },
     {
       "name": "annotated_screenshot",
-      "description": "Screenshot with numbered boxes over interactive UI elements plus a clickable-coordinate legend (Windows)."
+      "description": "Screenshot with numbered red boxes over interactive elements plus a text legend of names and click coordinates."
     },
     {
       "name": "fill_form",
-      "description": "Fill several form fields (click, clear, type, tab) in a single call."
+      "description": "Fill several form fields in one call: click, optional select-all, type and optional tab per field."
     },
     {
       "name": "multi_select",
-      "description": "Ctrl/Shift-click several items in one call for multi-selection."
+      "description": "Ctrl/Shift-click several items in one call, holding the modifier for the whole sequence."
     },
     {
       "name": "virtual_desktop",
-      "description": "Create, close, or switch Windows virtual desktops."
+      "description": "Manage Windows virtual desktops (Task View): create, close, next, previous."
     },
     {
       "name": "run_powershell",
-      "description": "Run a PowerShell command (disabled by default; requires COMPUTER_USE_ENABLE_SHELL=1)."
+      "description": "Execute an arbitrary PowerShell command, returning stdout, stderr and exit code; disabled by default."
     },
     {
       "name": "manage_process",
-      "description": "List running processes or kill one by pid/name (protected system processes are refused)."
+      "description": "List running Windows processes by memory use, or kill by exact pid/name; protected system processes are refused."
     },
     {
       "name": "notify",
-      "description": "Show a Windows toast notification."
+      "description": "Show a desktop notification (Windows toast, tray-balloon fallback), attributed to this server."
     },
     {
       "name": "registry_read",
-      "description": "Read or list Windows registry values/keys (strictly read-only)."
+      "description": "Read values or enumerate subkeys of Windows registry keys; strictly read-only by design."
     },
     {
       "name": "file_system",
-      "description": "Read, list, search, or write files (disabled by default; requires COMPUTER_USE_ENABLE_FS=1; no delete action)."
+      "description": "Read, list, search or write local files; no delete action by design; disabled by default."
     },
     {
       "name": "web_scrape",
-      "description": "Fetch a URL and return its readable text content without a browser."
+      "description": "Fetch an http(s) web page and return its readable text content (SSRF-guarded, byte-capped)."
     },
     {
       "name": "browser_tabs",
-      "description": "List, activate, or open tabs in a Chrome/Edge browser running with a CDP debug port."
+      "description": "List, activate or open tabs in a CDP-enabled Chrome/Edge browser (port 9222)."
     },
     {
       "name": "browser_navigate",
-      "description": "Navigate a browser tab to a URL via Chrome DevTools Protocol."
+      "description": "Navigate the browser to a URL and wait for the page to finish loading (origin allowlist applies)."
     },
     {
       "name": "browser_snapshot",
-      "description": "Get the page's interactive elements as an indexed text list for element-based clicking."
+      "description": "Capture an indexed list of the current page's interactive elements for browser_click/browser_type."
     },
     {
       "name": "browser_click",
-      "description": "Click a page element by its snapshot index."
+      "description": "Click an interactive element by its browser_snapshot index; the element scrolls into view first."
     },
     {
       "name": "browser_type",
-      "description": "Type into a page element by its snapshot index."
+      "description": "Type text into an element by its browser_snapshot index, optionally clearing first and submitting after."
     },
     {
       "name": "browser_eval",
-      "description": "Evaluate JavaScript in the page (disabled by default; requires COMPUTER_USE_ENABLE_BROWSER_EVAL=1)."
+      "description": "Execute arbitrary JavaScript in the current browser page and return the result; hard-gated, disabled by default."
     }
   ],
   "compatibility": {
     "claude_desktop": ">=0.10.0",
-    "platforms": ["darwin", "win32", "linux"],
+    "platforms": [
+      "darwin",
+      "win32",
+      "linux"
+    ],
     "runtimes": {
       "node": ">=16.0.0"
     }
