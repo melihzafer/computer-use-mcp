@@ -1,9 +1,9 @@
 {
-  "name": "computer-use-mcp",
+  "name": "@melihzafer/computer-use-mcp",
   "version": "1.8.0",
   "description": "💻 MCP server for Claude to control your computer",
   "license": "MIT",
-  "author": "Adam Jones (domdomegg) + MZH",
+  "author": "Melih Zafer Hyusein",
   "repository": {
     "type": "git",
     "url": "https://github.com/melihzafer/computer-use-mcp.git"
@@ -15,7 +15,13 @@
   "files": [
     "dist"
   ],
-  "mcpName": "io.github.domdomegg/computer-use-mcp",
+  "mcpName": "io.github.melihzafer/computer-use-mcp",
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "start": "npm run build && node dist/main.js",
     "start:http": "node scripts/start-http.mjs",
@@ -30,9 +36,10 @@
     "prepublishOnly": "npm run clean && npm run build"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.24.3",
+    "@modelcontextprotocol/sdk": "^1.29.0",
     "@nut-tree-fork/nut-js": "^4.2.6",
     "express": "^5.1.0",
+    "jimp": "0.22.10",
     "sharp": "^0.34.5",
     "ws": "^8.21.0",
     "zod": "^4.1.13"

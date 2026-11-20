@@ -2,6 +2,9 @@
 
 💻 An model context protocol server for Claude to control your computer. This is very similar to [computer use](https://docs.anthropic.com/en/docs/build-with-claude/computer-use), but easy to set up and use locally.
 
+> [!NOTE]
+> This is the **Windows-first V2 fork** of [domdomegg/computer-use-mcp](https://github.com/domdomegg/computer-use-mcp), maintained by [Melih Zafer Hyusein](https://github.com/melihzafer) and published to npm as `@melihzafer/computer-use-mcp`. If you're switching over from the upstream package, see [MIGRATION.md](MIGRATION.md).
+
 Here's Claude Haiku 4.5 changing my desktop background (4x speed):
 
 https://github.com/user-attachments/assets/cd0bc190-52c4-49db-b3bc-4b8a74544789
@@ -17,7 +20,7 @@ https://github.com/user-attachments/assets/cd0bc190-52c4-49db-b3bc-4b8a74544789
 Run:
 
 ```bash
-claude mcp add --scope user --transport stdio computer-use -- npx -y computer-use-mcp
+claude mcp add --scope user --transport stdio computer-use -- npx -y @melihzafer/computer-use-mcp
 ```
 
 This installs the server at user scope (available in all projects). To install locally (current directory only), omit `--scope user`.
@@ -29,7 +32,7 @@ This installs the server at user scope (available in all projects). To install l
 
 #### (Recommended) Via manual .mcpb installation
 
-1. Find the latest mcpb build in [the GitHub Actions history](https://github.com/domdomegg/computer-use-mcp/actions/workflows/ci.yaml?query=branch%3Amaster) (the top one)
+1. Find the latest mcpb build in [the GitHub Actions history](https://github.com/melihzafer/computer-use-mcp/actions/workflows/ci.yaml?query=branch%3Amain) (the top one)
 2. In the 'Artifacts' section, download the `computer-use-mcp-mcpb` file
 3. Rename the `.zip` file to `.mcpb`
 4. Double-click the `.mcpb` file to open with Claude Desktop
@@ -49,7 +52,7 @@ This installs the server at user scope (available in all projects). To install l
       "command": "npx",
       "args": [
         "-y",
-        "computer-use-mcp"
+        "@melihzafer/computer-use-mcp"
       ]
     }
   }
@@ -65,7 +68,7 @@ This installs the server at user scope (available in all projects). To install l
 
 #### (Recommended) Via one-click install
 
-1. Click [![Install MCP Server](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=computer-use&config=JTdCJTIyY29tbWFuZCUyMiUzQSUyMm5weCUyMC15JTIwY29tcHV0ZXItdXNlLW1jcCUyMiU3RA%3D%3D)
+1. Click [![Install MCP Server](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=computer-use&config=eyJjb21tYW5kIjoibnB4IC15IEBtZWxpaHphZmVyL2NvbXB1dGVyLXVzZS1tY3AifQ%3D%3D)
 
 #### (Advanced) Alternative: Via JSON configuration
 
@@ -76,7 +79,7 @@ Create either a global (`~/.cursor/mcp.json`) or project-specific (`.cursor/mcp.
   "mcpServers": {
     "computer-use": {
       "command": "npx",
-      "args": ["-y", "computer-use-mcp"]
+      "args": ["-y", "@melihzafer/computer-use-mcp"]
     }
   }
 }
@@ -93,6 +96,9 @@ Create either a global (`~/.cursor/mcp.json`) or project-specific (`.cursor/mcp.
 2. Search for "Computer Use" and click "Install"
 3. Follow the prompts to install the server
 
+> [!NOTE]
+> Cline's marketplace listings are community-curated and may point at the upstream `computer-use-mcp` package rather than this fork. To make sure you're running this fork, use the JSON configuration below.
+
 #### (Advanced) Alternative: Via JSON configuration
 
 1. Click the "MCP Servers" icon in the Cline extension
@@ -105,7 +111,7 @@ Create either a global (`~/.cursor/mcp.json`) or project-specific (`.cursor/mcp.
     "computer-use": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "computer-use-mcp"]
+      "args": ["-y", "@melihzafer/computer-use-mcp"]
     }
   }
 }
@@ -204,7 +210,7 @@ You can restrict what the server is allowed to do without changing any code:
   "mcpServers": {
     "computer-use": {
       "command": "npx",
-      "args": ["-y", "computer-use-mcp"],
+      "args": ["-y", "@melihzafer/computer-use-mcp"],
       "env": {
         "COMPUTER_USE_READONLY": "1",
         "COMPUTER_USE_AUDIT_LOG": "/tmp/computer-use-audit.jsonl"

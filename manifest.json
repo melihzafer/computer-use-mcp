@@ -6,12 +6,12 @@
   "description": "💻 MCP server for Claude to control your computer. Implements computer use capabilities similar to Anthropic's official computer use guide.",
   "icon": "icon.png",
   "author": {
-    "name": "Adam Jones (domdomegg)",
-    "url": "https://github.com/domdomegg"
+    "name": "Melih Zafer Hyusein",
+    "url": "https://github.com/melihzafer"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/domdomegg/computer-use-mcp"
+    "url": "https://github.com/melihzafer/computer-use-mcp"
   },
   "server": {
     "type": "node",
