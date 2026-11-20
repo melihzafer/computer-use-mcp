@@ -30,6 +30,7 @@ import {
 } from '../safety/estop.js';
 import {DeepOcrError} from '../platform/ocr/deepOcrClient.js';
 import type {DeepCapabilities} from '../platform/ocr/types.js';
+import type {PlatformCapabilities} from '../platform/capabilities.js';
 import {resetOcrEngineDiagnosticsCache, type OcrEngineDiagnostics} from '../platform/ocr/engine.js';
 import {estopStatus, registerSystem, type EstopStatus} from './system.js';
 
@@ -48,6 +49,24 @@ vi.mock('@nut-tree-fork/nut-js', () => ({
 		getTitle: nut.activeWindowTitle,
 	}),
 }));
+
+/** The M8.4 probe is replaced with a fixed report — no real platform probing. */
+const capabilities = vi.hoisted(() => ({
+	getPlatformCapabilities: vi.fn<() => Promise<PlatformCapabilities>>(async () => ({
+		platform: 'win32',
+		supports: {
+			uia: true,
+			ocr: true,
+			sidecar: true,
+			capture: true,
+			input: true,
+		},
+		limitations: [],
+		permissions: {},
+	})),
+}));
+
+vi.mock('../platform/capabilities.js', () => capabilities);
 
 import type * as DeepOcrClientModule from '../platform/ocr/deepOcrClient.js';
 
@@ -95,6 +114,7 @@ beforeEach(() => {
 	resetProcessEstop();
 	resetOcrEngineDiagnosticsCache();
 	deep.capabilities.mockClear();
+	capabilities.getPlatformCapabilities.mockClear();
 	tmpRoot = mkdtempSync(join(scratchRoot, 'system-estop-'));
 });
 
@@ -314,5 +334,32 @@ describe('system_info ocr block', () => {
 		await ocrBlockOf(handler);
 		await ocrBlockOf(handler);
 		expect(deep.capabilities).toHaveBeenCalledTimes(1);
+	});
+});
+
+// ─── The capabilities block ────────────────────────────────────────────────────
+
+describe('system_info capabilities block (M8.4)', () => {
+	it('serves the platform capability report without changing the existing fields', async () => {
+		const handler = captureSystemInfo();
+		const result = await handler();
+
+		expect(result.structuredContent.capabilities).toEqual({
+			platform: 'win32',
+			supports: {
+				uia: true,
+				ocr: true,
+				sidecar: true,
+				capture: true,
+				input: true,
+			},
+			limitations: [],
+			permissions: {},
+		});
+		expect(result.structuredContent.platform).toBe(process.platform);
+		expect(result.structuredContent.screen).toEqual({width: 1920, height: 1080});
+		expect(result.structuredContent.estop).toBeDefined();
+		expect(result.structuredContent.ocr).toBeDefined();
+		expect(capabilities.getPlatformCapabilities).toHaveBeenCalledTimes(1);
 	});
 });
