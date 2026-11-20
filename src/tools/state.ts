@@ -1,93 +1,19 @@
 import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
-import {execFileSync} from 'node:child_process';
 import {z} from 'zod';
 import {getWindows, getActiveWindow, screen} from '@nut-tree-fork/nut-js';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
 import {getSizeToApiScale} from './computer.helpers.js';
-import {parseUiaJson, filterElements, toProcessedElement} from './uia.helpers.js';
-import {clampMaxElements, INTERACTIVE_CONTROL_TYPES} from './state.helpers.js';
-
-// Ön plandaki pencere için UIA betik — uia.ts'deki buildPowerShellScript ile aynı yapı
-function buildStateUiaScript(maxElements: number): string {
-	return `
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
-
-$ErrorActionPreference = 'Stop'
-
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public class NativeWin2 {
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetForegroundWindow();
-}
-'@
-
-try {
-    $hwnd = [NativeWin2]::GetForegroundWindow()
-    if ($hwnd -eq [IntPtr]::Zero) {
-        Write-Output (ConvertTo-Json @{
-            Elements = @()
-            WindowTitle = $null
-            ScreenPhysicalWidth = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Width
-            ScreenPhysicalHeight = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Height
-            Error = 'GetForegroundWindow returned null; no foreground window detected.'
-        } -Compress)
-        exit 0
-    }
-    $targetWindow = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-    $windowTitle = $targetWindow.Current.Name
-
-    $cond = [System.Windows.Automation.Condition]::TrueCondition
-    $scope = [System.Windows.Automation.TreeScope]::Descendants
-    $allElements = $targetWindow.FindAll($scope, $cond)
-
-    $elements = @()
-    $count = 0
-    $maxEl = ${maxElements}
-
-    foreach ($el in $allElements) {
-        if ($count -ge $maxEl) { break }
-        try {
-            $cur = $el.Current
-            $rect = $cur.BoundingRectangle
-            $elements += @{
-                Name = $cur.Name
-                ControlType = $cur.ControlType.ProgrammaticName
-                LocalizedControlType = $cur.LocalizedControlType
-                BoundingRectangle = @{
-                    X = [int]$rect.X
-                    Y = [int]$rect.Y
-                    Width = [int]$rect.Width
-                    Height = [int]$rect.Height
-                }
-                IsEnabled = $cur.IsEnabled
-                AutomationId = $cur.AutomationId
-            }
-            $count++
-        } catch {}
-    }
-
-    $primaryScreen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-
-    Write-Output (ConvertTo-Json @{
-        Elements = $elements
-        WindowTitle = $windowTitle
-        ScreenPhysicalWidth = $primaryScreen.Width
-        ScreenPhysicalHeight = $primaryScreen.Height
-    } -Depth 5 -Compress)
-} catch {
-    Write-Output (ConvertTo-Json @{
-        Elements = @()
-        WindowTitle = $null
-        ScreenPhysicalWidth = 1920
-        ScreenPhysicalHeight = 1080
-        Error = $_.Exception.Message
-    } -Compress)
-}
-`;
-}
+import {runPowerShellJson} from '../platform/win/ps.js';
+import {
+	UIA_PS_SCRIPT,
+	buildUiaScriptArgs,
+	coerceUiaOutput,
+	filterElements,
+	toProcessedElement,
+	INTERACTIVE_CONTROL_TYPES,
+} from './uia.helpers.js';
+import {clampMaxElements} from './state.helpers.js';
 
 export function registerDesktopState(server: McpServer): void {
 	server.registerTool(
@@ -169,26 +95,23 @@ export function registerDesktopState(server: McpServer): void {
 				});
 			}
 
-			// Odaklanmış pencere için UIA taraması
+			// Odaklanmış pencere için UIA taraması — paylaşılan statik betik + CU_ARGS
 			const maxEl = clampMaxElements(max_elements);
-			// Daha fazla eleman getir, sonra filtrele ve kes
+			// Kontrol tipi filtresi betik içinde FindAll'a uygulanır; JS tarafındaki
+			// ad/dikdörtgen filtresi için biraz fazladan eleman getir, sonra kes.
 			const rawMax = Math.min(maxEl * 4, 800);
-			const script = buildStateUiaScript(rawMax);
 
-			let rawOutput = '';
+			let payload: unknown;
 			try {
-				rawOutput = execFileSync('powershell.exe', [
-					'-NoProfile',
-					'-NonInteractive',
-					'-STA',
-					'-Command',
-					script,
-				], {
-					maxBuffer: 32 * 1024 * 1024,
-					timeout: 15_000,
-					encoding: 'utf8',
-					windowsHide: true,
-				});
+				payload = await runPowerShellJson(
+					UIA_PS_SCRIPT,
+					buildUiaScriptArgs({
+						mode: 'foreground',
+						cap: rawMax,
+						controlTypes: INTERACTIVE_CONTROL_TYPES,
+					}),
+					{timeout: 15_000, maxBuffer: 32 * 1024 * 1024},
+				);
 			} catch {
 				// PowerShell başarısız olursa element listesi olmadan döndür
 				auditLog({tool: 'desktop_state', outcome: 'allowed'});
@@ -201,13 +124,13 @@ export function registerDesktopState(server: McpServer): void {
 				});
 			}
 
-			const parsed = parseUiaJson(rawOutput);
+			const parsed = coerceUiaOutput(payload);
 			const dpiScale = parsed.ScreenPhysicalWidth > 0
 				? parsed.ScreenPhysicalWidth / logicalW
 				: 1;
 
 			const filtered = filterElements(parsed.Elements, {
-				controlTypes: [...INTERACTIVE_CONTROL_TYPES],
+				controlTypes: INTERACTIVE_CONTROL_TYPES,
 				maxElements: maxEl,
 			});
 

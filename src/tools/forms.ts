@@ -2,8 +2,9 @@ import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {keyboard, Key, getActiveWindow} from '@nut-tree-fork/nut-js';
 import {z} from 'zod';
 import {
-	assertActionAllowed, auditLog, assertActiveAppAllowed, getAllowedApps,
+	assertActionAllowed, auditLog, assertActiveAppAllowed, hasAppAllowlist,
 } from '../utils/guard.js';
+import {getForegroundProcessExe} from '../utils/foreground.js';
 import {jsonResult} from '../utils/response.js';
 import {executeComputerAction} from './computer.execute.js';
 import {
@@ -203,14 +204,18 @@ export function registerFormTools(server: McpServer): void {
 
 			// Allowlist ön kontrolü: modifier tuşu da sentetik girdidir — izinsiz
 			// uygulamaya tek bir Ctrl/Shift bile gitmemeli (executor'daki kontrolün aynısı)
-			if (getAllowedApps().length > 0) {
+			if (hasAppAllowlist()) {
 				let activeTitle: string | null = null;
 				try {
 					const win = await getActiveWindow();
 					activeTitle = await win.getTitle();
 				} catch {/* null on failure — assertActiveAppAllowed handles null */}
 
-				assertActiveAppAllowed('multi_select', 'left_click', activeTitle);
+				// M1 F1: gerçek ön plan yürütülebilirini çöz — `exe:`/bare
+				// girdiler sahte başlık yerine süreç kimliğiyle eşleşsin. Dıştaki
+				// hasAppAllowlist() kapısı özelliğin açık olduğunu garanti eder.
+				const exe = await getForegroundProcessExe();
+				assertActiveAppAllowed('multi_select', 'left_click', activeTitle, exe);
 			}
 
 			await keyboard.pressKey(modKey);

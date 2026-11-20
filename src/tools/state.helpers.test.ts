@@ -1,5 +1,6 @@
 import {describe, it, expect} from 'vitest';
 import {clampMaxElements, INTERACTIVE_CONTROL_TYPES} from './state.helpers.js';
+import {INTERACTIVE_CONTROL_TYPES as CANONICAL_INTERACTIVE, DEFAULT_CONTROL_TYPES} from './uia.helpers.js';
 
 describe('clampMaxElements', () => {
 	it('returns 60 when undefined', () => {
@@ -37,6 +38,10 @@ describe('clampMaxElements', () => {
 });
 
 describe('INTERACTIVE_CONTROL_TYPES', () => {
+	it('matches the canonical list from uia.helpers (single source of truth)', () => {
+		expect([...INTERACTIVE_CONTROL_TYPES]).toEqual([...CANONICAL_INTERACTIVE]);
+	});
+
 	it('includes button and edit', () => {
 		expect(INTERACTIVE_CONTROL_TYPES).toContain('button');
 		expect(INTERACTIVE_CONTROL_TYPES).toContain('edit');
@@ -44,5 +49,14 @@ describe('INTERACTIVE_CONTROL_TYPES', () => {
 
 	it('does not include text (text-only elements are not interactive)', () => {
 		expect(INTERACTIVE_CONTROL_TYPES).not.toContain('text');
+		expect(INTERACTIVE_CONTROL_TYPES).not.toContain('tree');
+	});
+
+	it('is a strict subset of DEFAULT_CONTROL_TYPES', () => {
+		for (const t of INTERACTIVE_CONTROL_TYPES) {
+			expect(DEFAULT_CONTROL_TYPES).toContain(t);
+		}
+
+		expect(DEFAULT_CONTROL_TYPES.length).toBeGreaterThan(INTERACTIVE_CONTROL_TYPES.length);
 	});
 });

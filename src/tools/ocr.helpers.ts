@@ -1,9 +1,12 @@
 /**
  * Pure helpers for the OCR tool.
  * Bu dosya @nut-tree-fork/nut-js import ETMEZ — unit testlerde native modül olmadan çalışır.
+ * The static OCR script is executed through the safe runner
+ * (src/platform/win/ps.ts), which only uses node:child_process.
  */
 
 import {clampRegion, getSizeToApiScale} from './computer.helpers.js';
+import {PS_JSON_BEGIN, PS_JSON_END} from '../platform/win/ps.js';
 
 export type OcrBox = {
 	x: number;
@@ -24,6 +27,21 @@ export type OcrResult = {
 	text: string;
 	lines: OcrLineRaw[];
 };
+
+/** Normalized outcome of a run of OCR_PS_SCRIPT (never throws). */
+export type CoercedOcrResult = {
+	/** True only for a successful recognition payload. */
+	ok: boolean;
+	text: string;
+	lines: OcrLineRaw[];
+	language_used: string | null;
+	/** Non-empty when ok is false; empty string when ok. */
+	error: string;
+	/** Installed OCR language tags, present on engine-creation failures. */
+	available_languages: string[];
+};
+
+// ─── Region / box mapping ─────────────────────────────────────────────────────
 
 /**
  * Map a region given in API-image coordinates to capture-pixel coordinates.
@@ -78,6 +96,268 @@ export function boxCenter(box: OcrBox): [number, number] {
 		Math.round(box.y + (box.height / 2)),
 	];
 }
+
+// ─── BCP-47 pre-validation ────────────────────────────────────────────────────
+
+const BCP47_PRIMARY_RE = /^[A-Za-z]{2,8}$/;
+const BCP47_SUBTAG_RE = /^[A-Za-z0-9]{1,8}$/;
+const BCP47_MAX_LENGTH = 35;
+
+/**
+ * Well-formedness check for a BCP-47 language tag (e.g. 'en-US', 'tr-TR',
+ * 'zh-Hans-CN', 'es-419'). Deliberately conservative: it must never reject a
+ * tag Windows would accept, while catching malformed user input before a
+ * PowerShell round-trip. Private-use-only tags ('x-…') are rejected — the OCR
+ * engine never accepts them.
+ */
+export function isValidBcp47(tag: string | null | undefined): boolean {
+	if (typeof tag !== 'string') {
+		return false;
+	}
+
+	const trimmed = tag.trim();
+	if (trimmed === '' || trimmed.length > BCP47_MAX_LENGTH) {
+		return false;
+	}
+
+	const subtags = trimmed.split('-');
+	if (subtags.length === 0) {
+		return false;
+	}
+
+	if (!BCP47_PRIMARY_RE.test(subtags[0] ?? '')) {
+		return false;
+	}
+
+	for (const subtag of subtags.slice(1)) {
+		if (!BCP47_SUBTAG_RE.test(subtag)) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+// ─── Static OCR script ────────────────────────────────────────────────────────
+
+/**
+ * The static Windows.Media.Ocr script (WS1.2), validated by the probe phase.
+ *
+ * CU_ARGS decodes to 2 values: [imagePath, languageTag].
+ *   - languageTag '': OcrEngine.TryCreateFromUserProfileLanguages.
+ *   - languageTag set: TryCreateFromLanguage; when the tag is well-formed but
+ *     not installed, the script frames an error JSON carrying the installed
+ *     recognizer tags in available_languages.
+ *
+ * WinRT IAsyncOperation calls are awaited via the AsTask reflection helper
+ * (System.WindowsRuntimeSystemExtensions). Pipeline: StorageFile →
+ * OpenReadAsync → BitmapDecoder → GetSoftwareBitmapAsync → RecognizeAsync.
+ * Output is sentinel-framed JSON; any failure yields a framed
+ * { error } payload instead of a silent empty result.
+ */
+export const OCR_PS_SCRIPT = `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+
+[Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime] | Out-Null
+[Windows.Storage.Streams.IRandomAccessStreamWithContentType, Windows.Storage.Streams, ContentType = WindowsRuntime] | Out-Null
+[Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime] | Out-Null
+[Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType = WindowsRuntime] | Out-Null
+[Windows.Media.Ocr.OcrResult, Windows.Media.Ocr, ContentType = WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType = WindowsRuntime] | Out-Null
+
+$cuArgs = @()
+if ($env:CU_ARGS) {
+    $parsed = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($env:CU_ARGS)) | ConvertFrom-Json
+    $cuArgs = @($parsed)
+}
+
+# WinRT IAsyncOperation<T> -> Task<T> via the AsTask extension method (reflection).
+$cuAsTaskOperation = @([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.IsGenericMethodDefinition -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation\`1'
+})[0]
+
+function Invoke-CuAwait([object]$operation, [type]$resultType) {
+    $asTask = $cuAsTaskOperation.MakeGenericMethod($resultType)
+    $netTask = $asTask.Invoke($null, @($operation))
+    $null = $netTask.Wait(-1)
+    return $netTask.Result
+}
+
+$cuOutput = $null
+
+try {
+    if ($cuArgs.Count -lt 2) {
+        throw 'CU_ARGS must decode to 2 values: [imagePath, languageTag]'
+    }
+    $imagePath = [string]$cuArgs[0]
+    $languageTag = [string]$cuArgs[1]
+
+    $engine = $null
+    if ($languageTag -ne '') {
+        $lang = [Windows.Globalization.Language]::new($languageTag)
+        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+        if ($null -eq $engine) {
+            $available = @([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages)
+            $tags = @($available | ForEach-Object { $_.LanguageTag })
+            $cuOutput = @{
+                error = 'Language ' + $languageTag + ' is not available for OCR. Available languages: ' + ($tags -join ', ') + '. Either install the language pack in Windows Settings or omit the language parameter to use the default.'
+                available_languages = $tags
+            }
+        }
+    } else {
+        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+        if ($null -eq $engine) {
+            $cuOutput = @{
+                error = 'No OCR engine could be created from the user profile languages. Install a language pack in Windows Settings > Time & Language > Language, or specify a language tag explicitly.'
+                available_languages = @()
+            }
+        }
+    }
+
+    if ($null -eq $cuOutput) {
+        $langUsed = $engine.RecognizerLanguage.LanguageTag
+
+        $storageFile = Invoke-CuAwait ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imagePath)) ([Windows.Storage.StorageFile])
+        $stream = Invoke-CuAwait ($storageFile.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
+        $decoder = Invoke-CuAwait ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        $softwareBitmap = Invoke-CuAwait ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        $ocrResult = Invoke-CuAwait ($engine.RecognizeAsync($softwareBitmap)) ([Windows.Media.Ocr.OcrResult])
+
+        $lineObjects = @()
+        foreach ($line in $ocrResult.Lines) {
+            $lineText = $line.Text
+            # Satır bbox'ını kelimelerin union'ından hesapla
+            $minX = [double]::MaxValue
+            $minY = [double]::MaxValue
+            $maxX = [double]::MinValue
+            $maxY = [double]::MinValue
+            foreach ($word in $line.Words) {
+                $r = $word.BoundingRect
+                if ($r.X -lt $minX) { $minX = $r.X }
+                if ($r.Y -lt $minY) { $minY = $r.Y }
+                if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
+                if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
+            }
+            if ($minX -eq [double]::MaxValue) { $minX = 0; $minY = 0; $maxX = 0; $maxY = 0 }
+            $lineObjects += @{
+                text = $lineText
+                x = [math]::Round($minX)
+                y = [math]::Round($minY)
+                width = [math]::Round($maxX - $minX)
+                height = [math]::Round($maxY - $minY)
+            }
+        }
+
+        $cuOutput = @{
+            text = $ocrResult.Text
+            lines = $lineObjects
+            language_used = $langUsed
+        }
+    }
+} catch {
+    $msg = $_.Exception.Message
+    if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message + ' (' + $msg + ')' }
+    $cuOutput = @{ error = 'OCR failed: ' + $msg }
+}
+
+Write-Output '${PS_JSON_BEGIN}'
+Write-Output (ConvertTo-Json $cuOutput -Depth 6 -Compress)
+Write-Output '${PS_JSON_END}'
+`;
+
+/**
+ * Build the CU_ARGS array for OCR_PS_SCRIPT: [imagePath, languageTag].
+ * The language tag is trimmed; empty string means "user profile languages".
+ */
+export function buildOcrScriptArgs(imagePath: string, languageTag: string | undefined): unknown[] {
+	return [imagePath, (languageTag ?? '').trim()];
+}
+
+// ─── Payload coercion ────────────────────────────────────────────────────────
+
+function coerceStringArray(value: unknown): string[] {
+	if (!Array.isArray(value)) {
+		return [];
+	}
+
+	return value.filter((item): item is string => typeof item === 'string');
+}
+
+/**
+ * Coerce the payload returned by runPowerShellJson(OCR_PS_SCRIPT, ...) into a
+ * default-safe CoercedOcrResult. Never throws: malformed payloads degrade to
+ * ok:false with a descriptive error, so the tool can surface the failure
+ * instead of silently returning an empty result.
+ */
+export function coerceOcrResult(value: unknown): CoercedOcrResult {
+	if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+		return {
+			ok: false,
+			text: '',
+			lines: [],
+			language_used: null,
+			error: 'OCR script returned an unexpected payload shape.',
+			available_languages: [],
+		};
+	}
+
+	const obj = value as Record<string, unknown>;
+
+	// Hata şekli — motor oluşturulamadı veya betik catch bloğuna düştü
+	if (typeof obj.error === 'string' && obj.error !== '') {
+		return {
+			ok: false,
+			text: '',
+			lines: [],
+			language_used: null,
+			error: obj.error,
+			available_languages: coerceStringArray(obj.available_languages),
+		};
+	}
+
+	// Başarı şekli — text + lines zorunlu
+	if (typeof obj.text !== 'string' || !Array.isArray(obj.lines)) {
+		return {
+			ok: false,
+			text: '',
+			lines: [],
+			language_used: null,
+			error: 'OCR script returned no text/lines payload.',
+			available_languages: [],
+		};
+	}
+
+	const lines: OcrLineRaw[] = [];
+	for (const line of obj.lines) {
+		if (typeof line !== 'object' || line === null || Array.isArray(line)) {
+			continue;
+		}
+
+		const l = line as Record<string, unknown>;
+		lines.push({
+			text: typeof l.text === 'string' ? l.text : '',
+			x: typeof l.x === 'number' ? l.x : 0,
+			y: typeof l.y === 'number' ? l.y : 0,
+			width: typeof l.width === 'number' ? l.width : 0,
+			height: typeof l.height === 'number' ? l.height : 0,
+		});
+	}
+
+	return {
+		ok: true,
+		text: obj.text,
+		lines,
+		language_used: typeof obj.language_used === 'string' ? obj.language_used : null,
+		error: '',
+		available_languages: [],
+	};
+}
+
+// ─── Raw stdout parsing (legacy tolerant form) ───────────────────────────────
 
 /**
  * Parse the JSON output produced by the PowerShell OCR script.
@@ -139,121 +419,6 @@ function validateOcrResult(value: unknown): OcrResult {
 	});
 
 	return {text: obj.text, lines};
-}
-
-/**
- * Build the PowerShell script string that runs Windows.Media.Ocr on imagePath.
- * languageTag: BCP-47 tag (e.g. 'en-US'), or undefined to use user profile languages.
- * Returns a PowerShell script that writes JSON to stdout.
- */
-export function buildOcrScript(imagePath: string, languageTag: string | undefined): string {
-	// Tırnak işaretleri için güvenli PowerShell string kaçışı
-	const escapedPath = imagePath.replace(/'/g, '\'\'');
-	const langLine = languageTag
-		? `$langTag = '${languageTag.replace(/'/g, '\'\'')}'; `
-		: '$langTag = $null; ';
-
-	// C# ile WinRT async beklemek için yardımcı sınıf ekliyoruz.
-	// Add-Type tek seferlik; PowerShell yeniden tanımlamayı yoksayar.
-	return `
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-
-# WinRT IAsyncOperation beklemek için C# yardımcı metodu
-$helperSource = @"
-using System;
-using System.Runtime.InteropServices.WindowsRuntime;
-using System.Threading.Tasks;
-using Windows.Foundation;
-public static class WinRTHelper {
-    public static T Await<T>(IAsyncOperation<T> op) {
-        return Task.Run(() => op.AsTask()).GetAwaiter().GetResult();
-    }
-    public static void AwaitAction(IAsyncAction op) {
-        Task.Run(() => op.AsTask()).GetAwaiter().GetResult();
-    }
-}
-"@
-try {
-    Add-Type -TypeDefinition $helperSource -Language CSharp -IgnoreWarnings -ErrorAction Stop 2>$null
-} catch {
-    # Zaten tanımlıysa yoksay
-}
-
-[Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime] | Out-Null
-[Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
-[Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
-[Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
-
-${langLine}
-
-# OCR motorunu oluştur
-if ($langTag) {
-    $lang = [Windows.Globalization.Language]::new($langTag)
-    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
-    if (-not $engine) {
-        # Dil bulunamadı; mevcut dilleri listele
-        $available = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
-        $langList = ($available | ForEach-Object { $_.LanguageTag }) -join ', '
-        Write-Host (ConvertTo-Json @{ error = "Language '$langTag' is not available for OCR. Available languages: $langList. Either install the language pack in Windows Settings or omit the language parameter to use the default."; available_languages = @($available | ForEach-Object { $_.LanguageTag }) } -Compress)
-        exit 0
-    }
-} else {
-    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-    if (-not $engine) {
-        Write-Host (ConvertTo-Json @{ error = "No OCR engine could be created from the user profile languages. Install a language pack in Windows Settings > Time & Language > Language, or specify a language tag explicitly."; available_languages = @() } -Compress)
-        exit 0
-    }
-}
-
-$langUsed = $engine.RecognizerLanguage.LanguageTag
-
-# Dosyayı WinRT StorageFile olarak aç
-$storageFile = [WinRTHelper]::Await([Windows.Storage.StorageFile]::GetFileFromPathAsync('${escapedPath}'))
-
-# Görüntüyü SoftwareBitmap olarak oku
-$stream = [WinRTHelper]::Await($storageFile.OpenReadAsync())
-$decoder = [WinRTHelper]::Await([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream))
-$softwareBitmap = [WinRTHelper]::Await($decoder.GetSoftwareBitmapAsync())
-
-# OCR yap
-$ocrResult = [WinRTHelper]::Await($engine.RecognizeAsync($softwareBitmap))
-
-# Sonuçları topla
-$allText = $ocrResult.Text
-$lineObjects = @()
-
-foreach ($line in $ocrResult.Lines) {
-    $lineText = $line.Text
-    # Satır bbox'ını kelimelerin union'ından hesapla
-    $minX = [double]::MaxValue
-    $minY = [double]::MaxValue
-    $maxX = [double]::MinValue
-    $maxY = [double]::MinValue
-    foreach ($word in $line.Words) {
-        $r = $word.BoundingRect
-        if ($r.X -lt $minX) { $minX = $r.X }
-        if ($r.Y -lt $minY) { $minY = $r.Y }
-        if ($r.X + $r.Width -gt $maxX) { $maxX = $r.X + $r.Width }
-        if ($r.Y + $r.Height -gt $maxY) { $maxY = $r.Y + $r.Height }
-    }
-    if ($minX -eq [double]::MaxValue) { $minX = 0; $minY = 0; $maxX = 0; $maxY = 0 }
-    $lineObjects += @{
-        text = $lineText
-        x = [math]::Round($minX)
-        y = [math]::Round($minY)
-        width = [math]::Round($maxX - $minX)
-        height = [math]::Round($maxY - $minY)
-    }
-}
-
-$output = @{
-    text = $allText
-    lines = $lineObjects
-    language_used = $langUsed
-}
-
-Write-Host (ConvertTo-Json $output -Compress -Depth 5)
-`;
 }
 
 // Re-export getSizeToApiScale so ocr.ts can import from here too

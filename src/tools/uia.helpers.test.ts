@@ -4,10 +4,18 @@ import {
 	parseUiaJson,
 	filterElements,
 	toProcessedElement,
+	UIA_PS_SCRIPT,
+	buildUiaScriptArgs,
+	clampUiaCap,
+	coerceUiaOutput,
+	coerceUiaFoundOutput,
+	INTERACTIVE_CONTROL_TYPES,
+	DEFAULT_CONTROL_TYPES,
 	type PhysicalRect,
 	type RawUiaElement,
 	type UiaScriptOutput,
 } from './uia.helpers.js';
+import {runPowerShellJson} from '../platform/win/ps.js';
 
 // ─── physicalCenterToApiCoordinate ───────────────────────────────────────────
 
@@ -91,6 +99,148 @@ describe('physicalCenterToApiCoordinate', () => {
 	});
 });
 
+// ─── canonical control type lists ─────────────────────────────────────────────
+
+describe('canonical control type lists', () => {
+	it('INTERACTIVE_CONTROL_TYPES has no text-only members', () => {
+		expect(INTERACTIVE_CONTROL_TYPES).not.toContain('text');
+		expect(INTERACTIVE_CONTROL_TYPES).not.toContain('tree');
+	});
+
+	it('INTERACTIVE_CONTROL_TYPES covers the clickable core', () => {
+		for (const t of ['button', 'edit', 'hyperlink', 'menuitem', 'checkbox', 'radiobutton', 'combobox', 'listitem', 'tabitem', 'slider', 'link', 'custom']) {
+			expect(INTERACTIVE_CONTROL_TYPES).toContain(t);
+		}
+	});
+
+	it('DEFAULT_CONTROL_TYPES is INTERACTIVE plus text containers', () => {
+		for (const t of INTERACTIVE_CONTROL_TYPES) {
+			expect(DEFAULT_CONTROL_TYPES).toContain(t);
+		}
+
+		expect(DEFAULT_CONTROL_TYPES).toContain('text');
+		expect(DEFAULT_CONTROL_TYPES).toContain('tree');
+	});
+});
+
+// ─── UIA_PS_SCRIPT (static contract) ─────────────────────────────────────────
+
+describe('UIA_PS_SCRIPT', () => {
+	it('is fully static: no runtime interpolation survives in the script text', () => {
+		// ${PS_JSON_BEGIN}/${PS_JSON_END} were substituted at module load —
+		// the emitted script must contain no template interpolation at all.
+		expect(UIA_PS_SCRIPT).not.toContain('${');
+	});
+
+	it('is sentinel-framed and reads args from the CU_ARGS env channel', () => {
+		expect(UIA_PS_SCRIPT).toContain('<<CU_PS_JSON_BEGIN_V1>>');
+		expect(UIA_PS_SCRIPT).toContain('<<CU_PS_JSON_END_V1>>');
+		expect(UIA_PS_SCRIPT).toContain('$env:CU_ARGS');
+		expect(UIA_PS_SCRIPT).toContain('[System.Convert]::FromBase64String($env:CU_ARGS)');
+	});
+
+	it('bakes in the CacheRequest invariants', () => {
+		// TreeScope must be Subtree (Descendants/Children poison .Current reads)
+		expect(UIA_PS_SCRIPT).toContain('TreeScope = [System.Windows.Automation.TreeScope]::Subtree');
+		// Activate/Pop return values must not leak into the pipeline
+		expect(UIA_PS_SCRIPT).toContain('$null = $cacheRequest.Activate()');
+		expect(UIA_PS_SCRIPT).toContain('$null = $cacheRequest.Pop()');
+	});
+
+	it('resolves ControlType via static fields, never [Enum]::Parse', () => {
+		expect(UIA_PS_SCRIPT).toContain('[System.Windows.Automation.ControlType].GetField(');
+		expect(UIA_PS_SCRIPT).not.toContain('[Enum]::Parse');
+	});
+
+	it('guards the CU_ARGS arity', () => {
+		expect(UIA_PS_SCRIPT).toContain('CU_ARGS must decode to 5 values');
+	});
+});
+
+// ─── clampUiaCap ──────────────────────────────────────────────────────────────
+
+describe('clampUiaCap', () => {
+	it('defaults to 1 for undefined', () => {
+		expect(clampUiaCap(undefined)).toBe(1);
+	});
+
+	it('defaults to 1 for non-finite values', () => {
+		expect(clampUiaCap(Number.NaN)).toBe(1);
+		expect(clampUiaCap(Number.POSITIVE_INFINITY)).toBe(1);
+	});
+
+	it('clamps below 1 up to 1', () => {
+		expect(clampUiaCap(0)).toBe(1);
+		expect(clampUiaCap(-25)).toBe(1);
+	});
+
+	it('clamps above 5000 down to 5000', () => {
+		expect(clampUiaCap(9999)).toBe(5000);
+	});
+
+	it('floors and passes through in-range values', () => {
+		expect(clampUiaCap(40.9)).toBe(40);
+		expect(clampUiaCap(500)).toBe(500);
+	});
+});
+
+// ─── buildUiaScriptArgs ───────────────────────────────────────────────────────
+
+describe('buildUiaScriptArgs', () => {
+	it('builds foreground args with empty title and query', () => {
+		expect(buildUiaScriptArgs({mode: 'foreground', cap: 25, controlTypes: ['Button']}))
+			.toEqual(['foreground', '', 25, ['Button'], '']);
+	});
+
+	it('builds title args preserving the filter', () => {
+		expect(buildUiaScriptArgs({
+			mode: 'title', titleFilter: 'Notepad', cap: 10, controlTypes: ['button', 'edit'],
+		}))
+			.toEqual(['title', 'Notepad', 10, ['button', 'edit'], '']);
+	});
+
+	it('keeps the query for the early-exit Found/MatchName shape', () => {
+		expect(buildUiaScriptArgs({
+			mode: 'foreground', cap: 1, controlTypes: [], query: 'file',
+		}))
+			.toEqual(['foreground', '', 1, [], 'file']);
+	});
+
+	it('drops empty and whitespace-only control type entries', () => {
+		const args = buildUiaScriptArgs({mode: 'foreground', cap: 5, controlTypes: ['Button', '', '   ', 'Edit']});
+		expect(args[3]).toEqual(['Button', 'Edit']);
+	});
+
+	it('uses an empty control type list when none is given', () => {
+		const args = buildUiaScriptArgs({mode: 'foreground', cap: 5});
+		expect(args[3]).toEqual([]);
+	});
+
+	it('clears the title filter for foreground mode', () => {
+		const args = buildUiaScriptArgs({mode: 'foreground', titleFilter: 'Oops', cap: 5});
+		expect(args[1]).toBe('');
+	});
+
+	it('clamps the cap into range', () => {
+		expect(buildUiaScriptArgs({mode: 'foreground', cap: -3})[2]).toBe(1);
+		expect(buildUiaScriptArgs({mode: 'foreground', cap: 60.7})[2]).toBe(60);
+	});
+
+	it('preserves U+2019 in the title filter (env channel, no escaping needed)', () => {
+		const title = '\u2019no-such-window-\u2019-quote';
+		const args = buildUiaScriptArgs({
+			mode: 'title', titleFilter: title, cap: 10, controlTypes: ['button'], query: '',
+		});
+		expect(args[1]).toBe(title);
+
+		// CU_ARGS transport: base64(UTF-8(JSON)) round-trip must be lossless
+		const encoded = Buffer.from(JSON.stringify(args), 'utf8').toString('base64');
+		const decoded = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8')) as unknown[];
+		expect(decoded[1]).toBe(title);
+		expect(decoded).toEqual(args);
+	});
+});
+
 // ─── parseUiaJson ─────────────────────────────────────────────────────────────
 
 describe('parseUiaJson', () => {
@@ -106,6 +256,7 @@ describe('parseUiaJson', () => {
 			WindowTitle: 'My Dialog',
 			ScreenPhysicalWidth: 1920,
 			ScreenPhysicalHeight: 1080,
+			Hwnd: 0,
 		};
 		const result = parseUiaJson(JSON.stringify(input));
 		expect(result.WindowTitle).toBe('My Dialog');
@@ -168,6 +319,129 @@ describe('parseUiaJson', () => {
 		const inner = {Elements: [], ScreenPhysicalWidth: 1920, ScreenPhysicalHeight: 1080};
 		const result = parseUiaJson(`\n  ${JSON.stringify(inner)}  \n`);
 		expect(result.Elements).toEqual([]);
+	});
+
+	it('passes the Error field through', () => {
+		const raw = JSON.stringify({
+			Elements: [],
+			WindowTitle: null,
+			ScreenPhysicalWidth: 1920,
+			ScreenPhysicalHeight: 1080,
+			Hwnd: 0,
+			Error: 'No window found matching title: Whatever',
+		});
+		const result = parseUiaJson(raw);
+		expect(result.Error).toBe('No window found matching title: Whatever');
+	});
+
+	it('omits Error when absent', () => {
+		const raw = JSON.stringify({Elements: [], ScreenPhysicalWidth: 1920, ScreenPhysicalHeight: 1080});
+		const result = parseUiaJson(raw);
+		expect(result.Error).toBeUndefined();
+	});
+
+	it('passes the Hwnd field through', () => {
+		const raw = JSON.stringify({
+			Elements: [], Hwnd: 197084, ScreenPhysicalWidth: 1920, ScreenPhysicalHeight: 1080,
+		});
+		const result = parseUiaJson(raw);
+		expect(result.Hwnd).toBe(197084);
+	});
+
+	it('defaults Hwnd to 0 when missing', () => {
+		const result = parseUiaJson('');
+		expect(result.Hwnd).toBe(0);
+	});
+});
+
+// ─── coerceUiaOutput ──────────────────────────────────────────────────────────
+
+describe('coerceUiaOutput', () => {
+	it('coerces a well-formed payload', () => {
+		const payload = {
+			Elements: [{
+				Name: 'OK', ControlType: 'ControlType.Button', BoundingRectangle: {
+					X: 0, Y: 0, Width: 10, Height: 10,
+				},
+			}],
+			WindowTitle: 'Calculator',
+			ScreenPhysicalWidth: 2560,
+			ScreenPhysicalHeight: 1440,
+			Hwnd: 1234,
+		};
+		const result = coerceUiaOutput(payload);
+		expect(result.Elements).toHaveLength(1);
+		expect(result.WindowTitle).toBe('Calculator');
+		expect(result.ScreenPhysicalWidth).toBe(2560);
+		expect(result.Hwnd).toBe(1234);
+		expect(result.Error).toBeUndefined();
+	});
+
+	it('carries the script Error through', () => {
+		const result = coerceUiaOutput({
+			Elements: [],
+			WindowTitle: null,
+			ScreenPhysicalWidth: 1920,
+			ScreenPhysicalHeight: 1080,
+			Hwnd: 0,
+			Error: 'GetForegroundWindow returned null; no foreground window detected.',
+		});
+		expect(result.Error).toBe('GetForegroundWindow returned null; no foreground window detected.');
+	});
+
+	it('returns the safe fallback for non-object payloads without throwing', () => {
+		for (const payload of [null, 'str', 42, [], [{Elements: []}]]) {
+			const result = coerceUiaOutput(payload);
+			expect(result.Elements).toEqual([]);
+			expect(result.ScreenPhysicalWidth).toBeGreaterThan(0);
+			expect(result.Hwnd).toBe(0);
+		}
+	});
+
+	it('skips non-object entries in a malformed Elements array', () => {
+		const result = coerceUiaOutput({Elements: [{Name: 'A'}, 'junk', 3, null, {Name: 'B'}]});
+		expect(result.Elements).toHaveLength(2);
+	});
+
+	it('falls back to default screen dimensions when numbers are missing', () => {
+		const result = coerceUiaOutput({Elements: []});
+		expect(result.ScreenPhysicalWidth).toBe(1920);
+		expect(result.ScreenPhysicalHeight).toBe(1080);
+		expect(result.Hwnd).toBe(0);
+		expect(result.WindowTitle).toBeNull();
+	});
+});
+
+// ─── coerceUiaFoundOutput ─────────────────────────────────────────────────────
+
+describe('coerceUiaFoundOutput', () => {
+	it('coerces a positive match with name and hwnd', () => {
+		const result = coerceUiaFoundOutput({Found: true, MatchName: 'File', Hwnd: 42});
+		expect(result.Found).toBe(true);
+		expect(result.MatchName).toBe('File');
+		expect(result.Hwnd).toBe(42);
+		expect(result.Error).toBeUndefined();
+	});
+
+	it('coerces a no-match payload', () => {
+		const result = coerceUiaFoundOutput({Found: false, MatchName: null, Hwnd: 42});
+		expect(result.Found).toBe(false);
+		expect(result.MatchName).toBeNull();
+	});
+
+	it('carries the script Error through', () => {
+		const result = coerceUiaFoundOutput({Found: false, MatchName: null, Error: 'boom'});
+		expect(result.Found).toBe(false);
+		expect(result.Error).toBe('boom');
+	});
+
+	it('returns a safe not-found for garbage payloads without throwing', () => {
+		for (const payload of [null, 'x', 7, [], {}]) {
+			const result = coerceUiaFoundOutput(payload);
+			expect(result.Found).toBe(false);
+			expect(result.MatchName).toBeNull();
+			expect(result.Hwnd).toBe(0);
+		}
 	});
 });
 
@@ -298,6 +572,113 @@ describe('filterElements', () => {
 	it('returns empty array for empty input', () => {
 		expect(filterElements([], {})).toEqual([]);
 	});
+
+	it('accepts the canonical const list without spreading', () => {
+		const result = filterElements([makeEl()], {controlTypes: INTERACTIVE_CONTROL_TYPES});
+		expect(result).toHaveLength(1);
+	});
+});
+
+// ─── filter-before-cap: realistic window fixtures ─────────────────────────────
+
+/**
+ * Deterministic synthetic window dump. CYCLE repeats every 13 elements; the
+ * interactive members are Button (1), Edit (3), Hyperlink (5), ListItem (7)
+ * and Custom (10) — 5 interactive per full cycle.
+ */
+const CYCLE = [
+	'Pane',
+	'Button',
+	'Document',
+	'Edit',
+	'Thumb',
+	'Hyperlink',
+	'TitleBar',
+	'ListItem',
+	'Text',
+	'ToolBar',
+	'Custom',
+	'DataItem',
+	'StatusBar',
+];
+const INTERACTIVE_CYCLE_TYPES = new Set(['Button', 'Edit', 'Hyperlink', 'ListItem', 'Custom']);
+
+function buildWindowFixture(total: number): RawUiaElement[] {
+	return Array.from({length: total}, (_, i) => {
+		const type = CYCLE[i % CYCLE.length]!;
+		return makeEl({
+			Name: `Node ${i}`,
+			ControlType: `ControlType.${type}`,
+			BoundingRectangle: {
+				X: (i % 40) * 30,
+				Y: Math.floor(i / 40) * 20,
+				Width: 20,
+				Height: 10,
+			},
+		});
+	});
+}
+
+describe('filterElements — filter-before-cap on window fixtures', () => {
+	it('returns ALL interactive elements from a 1238-node fixture', () => {
+		const fixture = buildWindowFixture(1238);
+
+		// 1238 = 13*95 + 3: full cycles contribute 95*5 interactive elements,
+		// the 3-node remainder (Pane, Button, Document) adds one Button.
+		const expectedInteractive = (95 * 5) + 1;
+		expect(expectedInteractive).toBe(476);
+
+		const result = filterElements(fixture, {
+			controlTypes: INTERACTIVE_CONTROL_TYPES,
+			maxElements: 500,
+		});
+
+		expect(result).toHaveLength(expectedInteractive);
+
+		// Dönen her eleman gerçekten interaktif tipte olmalı
+		for (const el of result) {
+			const bare = (el.ControlType ?? '').replace(/^ControlType\./i, '');
+			expect(INTERACTIVE_CYCLE_TYPES.has(bare)).toBe(true);
+		}
+	});
+
+	it('caps AFTER filtering: interactive elements past the raw cap position are still returned', () => {
+		// Eski (kırık) davranış: ham liste önce kesilir, sonra filtrelenirdi —
+		// son 100 düğümdeki butonlar kaybolurdu.
+		const panes = Array.from({length: 900}, (_, i) => makeEl({
+			Name: `Pane ${i}`,
+			ControlType: 'ControlType.Pane',
+		}));
+		const buttons = Array.from({length: 100}, (_, i) => makeEl({
+			Name: `Button ${i}`,
+			ControlType: 'ControlType.Button',
+		}));
+
+		const result = filterElements([...panes, ...buttons], {
+			controlTypes: INTERACTIVE_CONTROL_TYPES,
+			maxElements: 200,
+		});
+
+		expect(result).toHaveLength(100);
+		expect(result.every((el) => el.ControlType === 'ControlType.Button')).toBe(true);
+	});
+
+	it('still enforces the cap when matching elements exceed it', () => {
+		// 1300 = 13*100 → tam 500 interaktif eleman; cap 500
+		const fixture = buildWindowFixture(1300);
+		const result = filterElements(fixture, {
+			controlTypes: INTERACTIVE_CONTROL_TYPES,
+			maxElements: 500,
+		});
+		expect(result).toHaveLength(500);
+	});
+
+	it('default filter keeps Text elements for list_ui_elements semantics', () => {
+		const textEl = makeEl({Name: 'Some label', ControlType: 'ControlType.Text'});
+		const treeEl = makeEl({Name: 'Tree thing', ControlType: 'ControlType.Tree'});
+		expect(filterElements([textEl], {})).toHaveLength(1);
+		expect(filterElements([treeEl], {})).toHaveLength(1);
+	});
 });
 
 // ─── toProcessedElement ───────────────────────────────────────────────────────
@@ -391,4 +772,44 @@ describe('toProcessedElement', () => {
 		expect(Number.isInteger(x)).toBe(true);
 		expect(Number.isInteger(y)).toBe(true);
 	});
+});
+
+// ─── Integration: real powershell.exe round-trip (Windows only) ────────────────
+
+const IS_WINDOWS = process.platform === 'win32';
+
+describe.skipIf(!IS_WINDOWS)('UIA_PS_SCRIPT integration (real powershell.exe)', () => {
+	// U+2019 klasik "naif tırnak kaçışı" payload'ıdır: CU_ARGS env kanalı
+	// üzerinden gittiği için betik metninden kopma imkânı yoktur; betik hata
+	// mesajında başlığı bozulmadan geri vermeli.
+	it('round-trips a U+2019 title through CU_ARGS without breaking out', async () => {
+		const title = '\u2019no-such-window-\u2019-quote';
+		const payload = await runPowerShellJson(
+			UIA_PS_SCRIPT,
+			buildUiaScriptArgs({
+				mode: 'title', titleFilter: title, cap: 10, controlTypes: ['button', 'edit'], query: '',
+			}),
+			{timeout: 30_000, maxBuffer: 8 * 1024 * 1024},
+		);
+
+		const out = coerceUiaOutput(payload);
+		expect(out.Elements).toEqual([]);
+		expect(out.Error).toContain('No window found matching title');
+		expect(out.Error).toContain(title);
+	}, 60_000);
+
+	it('returns a well-formed framed payload for the foreground window', async () => {
+		const payload = await runPowerShellJson(
+			UIA_PS_SCRIPT,
+			buildUiaScriptArgs({mode: 'foreground', cap: 25, controlTypes: ['button', 'edit']}),
+			{timeout: 30_000, maxBuffer: 8 * 1024 * 1024},
+		);
+
+		const out = coerceUiaOutput(payload);
+		expect(Array.isArray(out.Elements)).toBe(true);
+		expect(out.ScreenPhysicalWidth).toBeGreaterThan(0);
+		expect(out.ScreenPhysicalHeight).toBeGreaterThan(0);
+		expect(out.Hwnd).toBeGreaterThanOrEqual(0);
+		expect(out.Error).toBeUndefined();
+	}, 60_000);
 });

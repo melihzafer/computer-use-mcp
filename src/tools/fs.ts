@@ -1,13 +1,16 @@
 import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
-	open, readdir, stat, mkdir, writeFile,
+	open, readdir, lstat, realpath, mkdir, rename, unlink, writeFile,
 } from 'node:fs/promises';
-import {join, dirname} from 'node:path';
+import {homedir} from 'node:os';
+import {
+	join, dirname, basename, resolve,
+} from 'node:path';
 import {z} from 'zod';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
 import {
-	isFsEnabled, validateAbsolutePath, clampMaxBytes, isWithinRoot,
+	isFsEnabled, validateAbsolutePath, clampMaxBytes, isWithinRoot, getWriteDenylist, isWriteDenied,
 } from './fs.helpers.js';
 
 type DirEntry = {
@@ -16,12 +19,71 @@ type DirEntry = {
 	size?: number;
 };
 
+/**
+ * Resolve through symlinks/junctions even when the leaf does not exist yet
+ * (write to a new file). We walk up to the nearest existing ancestor, realpath
+ * it, then append the recorded tail segments.
+ */
+async function resolveRealPath(p: string): Promise<string> {
+	let cursor = resolve(p);
+	const tail: string[] = [];
+
+	for (;;) {
+		try {
+			// Ordered path-component walk: each step depends on the previous parent.
+			// eslint-disable-next-line no-await-in-loop
+			const realBase = await realpath(cursor);
+			return tail.length === 0 ? realBase : resolve(realBase, ...tail.reverse());
+		} catch (err: unknown) {
+			const {code} = (err as NodeJS.ErrnoException);
+			if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+				throw err;
+			}
+
+			const parent = dirname(cursor);
+			if (parent === cursor) {
+				throw err;
+			}
+
+			tail.push(cursor.slice(parent.length).replace(/^[\\/]+/, ''));
+			cursor = parent;
+		}
+	}
+}
+
+/** Symlinks and directory junctions must never be followed by this tool. */
+async function rejectIfSymlink(p: string): Promise<void> {
+	let st: Awaited<ReturnType<typeof lstat>>;
+	try {
+		st = await lstat(p);
+	} catch (err: unknown) {
+		const {code} = (err as NodeJS.ErrnoException);
+		if (code === 'ENOENT' || code === 'ENOTDIR') {
+			return;
+		}
+
+		throw err;
+	}
+
+	if (st.isSymbolicLink()) {
+		throw new Error(`Symbolic links and junctions are not allowed: "${p}".`);
+	}
+}
+
+/** Verify the real (resolved) path stays inside the real FS root. */
+function assertRealPathConfined(realTarget: string, realRoot: string, displayPath: string): void {
+	if (!isWithinRoot(realTarget, realRoot)) {
+		throw new Error(`Access denied: "${displayPath}" resolves to "${realTarget}" which is outside the allowed root (COMPUTER_USE_FS_ROOT).`);
+	}
+}
+
 /** Recursive dosya arama: derinlik ≤ maxDepth, sonuç ≤ maxResults. */
 async function searchFiles(
 	base: string,
 	pattern: string,
 	maxDepth: number,
 	maxResults: number,
+	realRoot: string | undefined,
 ): Promise<string[]> {
 	const lowerPattern = pattern.toLowerCase();
 	const results: string[] = [];
@@ -43,28 +105,37 @@ async function searchFiles(
 			continue;
 		}
 
-		// stat çağrılarını paralel yap (await-in-loop yok)
+		// lstat kullan: sembolik link/junction takip edilmez.
 		const statPromises = entries.map(async (entry) => {
 			const fullPath = join(dir, entry);
 			let isDir = false;
-			if (depth < maxDepth) {
-				try {
-					const s = await stat(fullPath);
-					isDir = s.isDirectory();
-				} catch {
-					// Erişilemeyen dosyaları atla
+			let safe = false;
+			try {
+				const st = await lstat(fullPath);
+				if (!st.isSymbolicLink()) {
+					isDir = st.isDirectory() && depth < maxDepth;
+					const real = await resolveRealPath(fullPath);
+					safe = realRoot === undefined || isWithinRoot(real, realRoot);
 				}
+			} catch {
+				// Erişilemeyen dosyaları atla
 			}
 
-			return {entry, fullPath, isDir};
+			return {
+				entry, fullPath, isDir, safe,
+			};
 		});
 
 		// eslint-disable-next-line no-await-in-loop
 		const resolved = await Promise.all(statPromises);
 
-		for (const {entry, fullPath, isDir} of resolved) {
+		for (const {entry, fullPath, isDir, safe} of resolved) {
 			if (results.length >= maxResults) {
 				break;
+			}
+
+			if (!safe) {
+				continue;
 			}
 
 			if (entry.toLowerCase().includes(lowerPattern)) {
@@ -128,7 +199,7 @@ export function registerFileSystem(server: McpServer): void {
 
 			assertActionAllowed('file_system', action);
 
-			// Yolu doğrula
+			// Yolu doğrula (UNC, \\?\, ADS, null byte, göreli yol)
 			let normalizedPath: string;
 			try {
 				normalizedPath = validateAbsolutePath(path);
@@ -138,13 +209,41 @@ export function registerFileSystem(server: McpServer): void {
 			}
 
 			// Opsiyonel kök sınırlaması: COMPUTER_USE_FS_ROOT ayarlıysa onun dışına çıkılamaz
-			const fsRoot = process.env.COMPUTER_USE_FS_ROOT;
-			if (fsRoot && !isWithinRoot(normalizedPath, fsRoot)) {
+			let fsRoot: string | undefined;
+			const fsRootRaw = process.env.COMPUTER_USE_FS_ROOT;
+			if (fsRootRaw) {
+				try {
+					fsRoot = validateAbsolutePath(fsRootRaw);
+				} catch (err: unknown) {
+					const msg = err instanceof Error ? err.message : String(err);
+					throw new Error(`Invalid COMPUTER_USE_FS_ROOT: ${msg}`);
+				}
+
+				if (!isWithinRoot(normalizedPath, fsRoot)) {
+					auditLog({
+						tool: 'file_system', action, outcome: 'blocked',
+						detail: `outside COMPUTER_USE_FS_ROOT: ${normalizedPath.slice(0, 200)}`,
+					});
+					throw new Error(`Access denied: "${normalizedPath}" is outside the allowed root directory (COMPUTER_USE_FS_ROOT=${fsRoot}).`);
+				}
+			}
+
+			// Sembolik link / junction reddi + gerçek yol (realpath) ile yeniden sınır kontrolü.
+			let realTarget: string;
+			let realRoot: string | undefined;
+			try {
+				await rejectIfSymlink(normalizedPath);
+				realTarget = await resolveRealPath(normalizedPath);
+				realRoot = fsRoot ? await resolveRealPath(fsRoot) : undefined;
+				if (realRoot) {
+					assertRealPathConfined(realTarget, realRoot, normalizedPath);
+				}
+			} catch (err: unknown) {
+				const msg = err instanceof Error ? err.message : String(err);
 				auditLog({
-					tool: 'file_system', action, outcome: 'blocked',
-					detail: `outside COMPUTER_USE_FS_ROOT: ${normalizedPath.slice(0, 200)}`,
+					tool: 'file_system', action, outcome: 'blocked', detail: `path check failed: ${msg.slice(0, 200)}`,
 				});
-				throw new Error(`Access denied: "${normalizedPath}" is outside the allowed root directory (COMPUTER_USE_FS_ROOT=${fsRoot}).`);
+				throw new Error(`Access denied: ${msg}`);
 			}
 
 			// ── read ──────────────────────────────────────────────────────────────
@@ -187,7 +286,7 @@ export function registerFileSystem(server: McpServer): void {
 						};
 						if (e.isFile()) {
 							try {
-								const s = await stat(join(normalizedPath, e.name));
+								const s = await lstat(join(normalizedPath, e.name));
 								entry.size = s.size;
 							} catch {
 								// Boyut okunamazsa atla
@@ -217,7 +316,7 @@ export function registerFileSystem(server: McpServer): void {
 
 				let results: string[];
 				try {
-					results = await searchFiles(normalizedPath, pattern, 5, 200);
+					results = await searchFiles(normalizedPath, pattern, 5, 200, realRoot);
 				} catch (err: unknown) {
 					const msg = err instanceof Error ? err.message : String(err);
 					throw new Error(`file_system search failed under "${normalizedPath}": ${msg}`);
@@ -237,10 +336,22 @@ export function registerFileSystem(server: McpServer): void {
 					throw new Error('file_system write requires a "content" parameter.');
 				}
 
-				// Var olan dosyaları overwrite:true olmadan reddet
+				// Denetim kaydı / makro / istemci config / Startup yazımı yasak.
+				const denylist = getWriteDenylist(
+					process.env as Record<string, string | undefined>,
+					homedir(),
+				);
+				if (isWriteDenied(normalizedPath, denylist) || (realTarget && isWriteDenied(realTarget, denylist))) {
+					auditLog({
+						tool: 'file_system', action, outcome: 'blocked',
+						detail: `write-denylist: ${normalizedPath.slice(0, 200)}`,
+					});
+					throw new Error(`Access denied: "${normalizedPath}" is on the protected write denylist (audit log, macros, client configs or Startup).`);
+				}
+
 				let exists = false;
 				try {
-					await stat(normalizedPath);
+					await lstat(normalizedPath);
 					exists = true;
 				} catch {
 					// Dosya yok — normal
@@ -251,9 +362,37 @@ export function registerFileSystem(server: McpServer): void {
 						+ 'Pass overwrite:true to allow replacing an existing file.');
 				}
 
+				const parent = dirname(normalizedPath);
 				try {
-					await mkdir(dirname(normalizedPath), {recursive: true});
-					await writeFile(normalizedPath, content, 'utf8');
+					await mkdir(parent, {recursive: true});
+
+					// mkdir sonrası yeniden kontrol: hedef hâlâ kök içinde ve link değil.
+					await rejectIfSymlink(normalizedPath);
+					const finalReal = await resolveRealPath(normalizedPath);
+					if (realRoot) {
+						assertRealPathConfined(finalReal, realRoot, normalizedPath);
+					}
+
+					if (!overwrite) {
+						// wx: dosya varsa (veya link ise) atomik olarak başarısız olur.
+						await writeFile(normalizedPath, content, {encoding: 'utf8', flag: 'wx'});
+					} else {
+						// Temp dosya + rename: hedefin yarıda bırakılmış yazımı görünmez.
+						const tmp = join(parent, `.${basename(normalizedPath)}.${process.pid}.${Date.now()}.tmp`);
+						try {
+							await writeFile(tmp, content, {encoding: 'utf8', flag: 'wx'});
+							await rejectIfSymlink(normalizedPath);
+							await rename(tmp, normalizedPath);
+						} catch (err: unknown) {
+							try {
+								await unlink(tmp);
+							} catch {
+								// En iyi çaba
+							}
+
+							throw err;
+						}
+					}
 				} catch (err: unknown) {
 					const msg = err instanceof Error ? err.message : String(err);
 					throw new Error(`file_system write failed for "${normalizedPath}": ${msg}`);

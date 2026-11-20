@@ -1,17 +1,19 @@
 import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {z} from 'zod';
-import {execFileSync} from 'node:child_process';
 import {writeFileSync, unlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
+import {runPowerShellJson} from '../platform/win/ps.js';
 import {
 	mapRegionApiToCapture,
 	mapBoxCaptureToApi,
 	boxCenter,
-	parseOcrJson,
-	buildOcrScript,
+	OCR_PS_SCRIPT,
+	buildOcrScriptArgs,
+	isValidBcp47,
+	coerceOcrResult,
 	getSizeToApiScale,
 } from './ocr.helpers.js';
 
@@ -48,6 +50,19 @@ export function registerOcr(server: McpServer): void {
 				language?: string;
 			};
 
+			// BCP-47 ön doğrulama — bozuk etiket için PowerShell turu yapma
+			if (language !== undefined && !isValidBcp47(language)) {
+				return jsonResult({
+					text: '',
+					lines: [],
+					line_count: 0,
+					language_used: null,
+					note: `Invalid language tag '${language}': not a well-formed BCP-47 tag. Use a tag like 'en-US' or 'tr-TR', or omit language to use the system default.`,
+				});
+			}
+
+			const languageTag = language !== undefined ? language.trim() : '';
+
 			// Ekranı yakala
 			const {screen, imageToJimp} = await import('@nut-tree-fork/nut-js');
 			const capturedImage = imageToJimp(await screen.grab());
@@ -75,21 +90,14 @@ export function registerOcr(server: McpServer): void {
 				const pngBuffer = await workImage.getBufferAsync('image/png');
 				writeFileSync(tmpPath, pngBuffer);
 
-				// PowerShell OCR scriptini çalıştır
-				const script = buildOcrScript(tmpPath, language);
-				let rawOutput: string;
+				// Statik OCR betiği — dinamik değerler CU_ARGS env kanalından gider
+				let payload: unknown;
 				try {
-					rawOutput = execFileSync('powershell.exe', [
-						'-NoProfile',
-						'-NonInteractive',
-						'-STA',
-						'-Command',
-						script,
-					], {
-						maxBuffer: 32 * 1024 * 1024, // 32 MB
-						timeout: 20_000,
-						encoding: 'utf8',
-					});
+					payload = await runPowerShellJson(
+						OCR_PS_SCRIPT,
+						buildOcrScriptArgs(tmpPath, languageTag),
+						{timeout: 20_000, maxBuffer: 32 * 1024 * 1024},
+					);
 				} catch (err: unknown) {
 					const msg = err instanceof Error ? err.message : String(err);
 					return jsonResult({
@@ -101,30 +109,18 @@ export function registerOcr(server: McpServer): void {
 					});
 				}
 
-				// JSON parse et
-				let ocrResult: ReturnType<typeof parseOcrJson>;
-				try {
-					ocrResult = parseOcrJson(rawOutput);
-				} catch (err: unknown) {
-					const msg = err instanceof Error ? err.message : String(err);
+				// Hata asla sessiz boş çıktıya dönüşmez — coerceOcrResult atmaz
+				const ocrResult = coerceOcrResult(payload);
+				if (!ocrResult.ok) {
+					const langsNote = ocrResult.available_languages.length > 0
+						? ` Installed OCR languages: ${ocrResult.available_languages.join(', ')}.`
+						: '';
 					return jsonResult({
 						text: '',
 						lines: [],
 						line_count: 0,
 						language_used: null,
-						note: `OCR script produced unexpected output: ${msg}. Try using get_screenshot instead.`,
-					});
-				}
-
-				// Hata durumunu kontrol et (PowerShell script hata objesini JSON olarak döndürür)
-				const resultAsAny = ocrResult as unknown as Record<string, unknown>;
-				if (typeof resultAsAny.error === 'string') {
-					return jsonResult({
-						text: '',
-						lines: [],
-						line_count: 0,
-						language_used: null,
-						note: resultAsAny.error,
+						note: `${ocrResult.error}${langsNote} Try using get_screenshot instead to read text visually.`,
 					});
 				}
 
@@ -148,19 +144,13 @@ export function registerOcr(server: McpServer): void {
 					? `${totalLines} lines found; showing first ${MAX_LINES}. Full text is in the 'text' field.`
 					: undefined;
 
-				// language_used script çıktısında olabilir; raw OcrResult'ta yoksa null
-				const rawAny = ocrResult as unknown as Record<string, unknown>;
-				const languageUsed: string | null = typeof rawAny.language_used === 'string'
-					? rawAny.language_used
-					: null;
-
 				auditLog({tool: 'ocr', outcome: 'allowed'});
 
 				return jsonResult({
 					text: ocrResult.text,
 					line_count: totalLines,
 					lines: cappedLines,
-					language_used: languageUsed,
+					language_used: ocrResult.language_used,
 					...(note ? {note} : {}),
 				});
 			} finally {

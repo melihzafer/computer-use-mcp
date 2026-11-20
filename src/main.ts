@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import {execSync} from 'node:child_process';
-import {timingSafeEqual} from 'node:crypto';
 import {dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
@@ -11,7 +10,7 @@ if (process.platform === 'darwin') {
 		const projectRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 		execSync(`xattr -cr "${projectRoot}/node_modules"`, {stdio: 'ignore'});
 	} catch {
-		// Ignore errors - xattr may not exist or may fail on some files
+		// Ignore errors - xattr may not exist or may fail
 	}
 }
 
@@ -19,6 +18,11 @@ import {StdioServerTransport} from '@modelcontextprotocol/sdk/server/stdio.js';
 import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import express from 'express';
 import {createServer} from './index.js';
+import {
+	createHttpSecurityMiddleware,
+	resolveHttpSecurityConfig,
+	type ResolvedHttpSecurityConfig,
+} from './transport/httpSecurity.js';
 
 function setupSignalHandlers(cleanup: () => Promise<void>): void {
 	process.on('SIGINT', async () => {
@@ -32,17 +36,21 @@ function setupSignalHandlers(cleanup: () => Promise<void>): void {
 }
 
 /**
- * Timing-safe Bearer token comparison.
- * Returns false immediately (without timing attack surface) if lengths differ.
+ * Fail-closed security config: refuses to start (exit 1) when the bind/env
+ * combination would leave the HTTP transport unauthenticated or unvalidated.
  */
-function isValidToken(provided: string, expected: string): boolean {
-	const a = Buffer.from(provided, 'utf8');
-	const b = Buffer.from(expected, 'utf8');
-	if (a.length !== b.length) {
-		return false;
+function resolveHttpSecurityOrExit(input: {host: string; port: number}): ResolvedHttpSecurityConfig {
+	try {
+		return resolveHttpSecurityConfig({
+			host: input.host,
+			port: input.port,
+			token: process.env.MCP_HTTP_TOKEN,
+			allowedHostsEnv: process.env.MCP_HTTP_ALLOWED_HOSTS,
+		});
+	} catch (error) {
+		console.error(`Refusing to start the HTTP transport: ${error instanceof Error ? error.message : String(error)}`);
+		process.exit(1);
 	}
-
-	return timingSafeEqual(a, b);
 }
 
 (async () => {
@@ -57,24 +65,22 @@ function isValidToken(provided: string, expected: string): boolean {
 		console.error('Computer Use MCP server running on stdio');
 	} else if (transport === 'http') {
 		const app = express();
-		app.use(express.json());
 
 		const port = parseInt(process.env.PORT || '3000', 10);
 		const host = process.env.HOST || '127.0.0.1';
-		const mcpToken = process.env.MCP_HTTP_TOKEN;
+
+		// Fail-closed security config: a non-loopback bind requires a strong
+		// MCP_HTTP_TOKEN, a wildcard bind also requires MCP_HTTP_ALLOWED_HOSTS —
+		// anything weaker exits instead of starting an open or unvalidated server.
+		const security = resolveHttpSecurityOrExit({host, port});
+
+		// Security BEFORE the body parser: unauthenticated or off-host requests
+		// are rejected without ever paying for (or exploiting) JSON parsing.
+		app.use(createHttpSecurityMiddleware(security));
+		app.use(express.json());
 
 		// Stateless: fresh server + transport per request — sharing either misroutes responses on concurrent requests with colliding JSON-RPC IDs (GHSA-345p-7cg4-v4c7).
 		app.post('/mcp', async (req, res) => {
-			// Bearer auth check
-			if (mcpToken) {
-				const authHeader = req.headers.authorization;
-				const provided = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : '';
-				if (!provided || !isValidToken(provided, mcpToken)) {
-					res.status(401).json({jsonrpc: '2.0', error: {code: -32001, message: 'Unauthorized'}, id: null});
-					return;
-				}
-			}
-
 			const server = createServer();
 			// Stateless mode: sessionIdGenerator omitted (exactOptionalPropertyTypes forbids explicit undefined)
 			const httpTransport = new StreamableHTTPServerTransport({
@@ -89,11 +95,12 @@ function isValidToken(provided: string, expected: string): boolean {
 		});
 
 		const httpServer = app.listen(port, host, () => {
-			const authStatus = mcpToken ? 'enabled' : 'DISABLED (set MCP_HTTP_TOKEN to enable)';
+			const authStatus = security.mcpToken ? 'enabled' : 'DISABLED (set MCP_HTTP_TOKEN to enable)';
 			console.error(`Computer Use MCP server running on http://${host}:${port}/mcp`);
 			console.error(`Auth: ${authStatus}`);
-			if (!mcpToken) {
-				console.error('WARNING: HTTP transport has no authentication. Only use behind a reverse proxy or in a secured setup.');
+			console.error(`Host/Origin validation: allowed hosts: ${security.allowedHosts.join(', ')}`);
+			for (const warning of security.warnings) {
+				console.error(warning);
 			}
 		});
 

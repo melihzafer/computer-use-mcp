@@ -4,9 +4,13 @@ import {
 	mapBoxCaptureToApi,
 	boxCenter,
 	parseOcrJson,
-	buildOcrScript,
+	OCR_PS_SCRIPT,
+	buildOcrScriptArgs,
+	isValidBcp47,
+	coerceOcrResult,
 	type OcrBox,
 } from './ocr.helpers.js';
+import {runPowerShellJson} from '../platform/win/ps.js';
 
 describe('mapRegionApiToCapture', () => {
 	it('identity when captureToApi = 1', () => {
@@ -177,37 +181,212 @@ describe('parseOcrJson', () => {
 	});
 });
 
-describe('buildOcrScript', () => {
-	it('returns a non-empty string', () => {
-		const script = buildOcrScript('C:\\tmp\\test.png', undefined);
-		expect(typeof script).toBe('string');
-		expect(script.length).toBeGreaterThan(0);
+// ─── isValidBcp47 ──────────────────────────────────────────────────────────────
+
+describe('isValidBcp47', () => {
+	it('accepts common language tags', () => {
+		for (const tag of ['en-US', 'tr-TR', 'de', 'zh-Hans-CN', 'es-419', 'pt-BR', 'ja', 'und', 'en-us', 'TR-tr', 'de-CH-1901']) {
+			expect(isValidBcp47(tag)).toBe(true);
+		}
 	});
 
-	it('includes the image path', () => {
-		const script = buildOcrScript('C:\\tmp\\ocr-test.png', undefined);
-		expect(script).toContain('ocr-test.png');
+	it('rejects non-string input', () => {
+		expect(isValidBcp47(undefined)).toBe(false);
+		expect(isValidBcp47(null)).toBe(false);
 	});
 
-	it('includes language tag when provided', () => {
-		const script = buildOcrScript('C:\\tmp\\test.png', 'tr-TR');
-		expect(script).toContain('tr-TR');
-		expect(script).toContain('TryCreateFromLanguage');
+	it('rejects empty and whitespace-only tags', () => {
+		expect(isValidBcp47('')).toBe(false);
+		expect(isValidBcp47('   ')).toBe(false);
 	});
 
-	it('uses user profile languages when no language tag', () => {
-		const script = buildOcrScript('C:\\tmp\\test.png', undefined);
-		expect(script).toContain('TryCreateFromUserProfileLanguages');
+	it('rejects malformed tags', () => {
+		for (const tag of ['not a tag!', '-en', 'en-', 'e!n-US', '1234', 'en_US', 'en US']) {
+			expect(isValidBcp47(tag)).toBe(false);
+		}
 	});
 
-	it('escapes single quotes in path', () => {
-		const script = buildOcrScript('C:\\tmp\\it\'s a test.png', undefined);
-		// Single quotes are doubled in PowerShell string literals
-		expect(script).toContain('it\'\'s a test.png');
+	it('rejects a non-alphabetic primary subtag', () => {
+		expect(isValidBcp47('419')).toBe(false);
+		expect(isValidBcp47('x1-en')).toBe(false);
 	});
 
-	it('escapes single quotes in language tag', () => {
-		const script = buildOcrScript('C:\\tmp\\test.png', 'en\'US');
-		expect(script).toContain('en\'\'US');
+	it('rejects single-character primary subtags (private-use-only tags)', () => {
+		expect(isValidBcp47('x-foo')).toBe(false);
 	});
+
+	it('rejects subtags longer than 8 characters', () => {
+		expect(isValidBcp47('en-abcdefghi')).toBe(false);
+	});
+
+	it('rejects tags longer than 35 characters', () => {
+		expect(isValidBcp47(`en-${'x'.repeat(40)}`)).toBe(false);
+		expect(isValidBcp47('a'.repeat(36))).toBe(false);
+	});
+
+	it('trims surrounding whitespace before validating', () => {
+		expect(isValidBcp47('  en-US  ')).toBe(true);
+	});
+});
+
+// ─── buildOcrScriptArgs ───────────────────────────────────────────────────────
+
+describe('buildOcrScriptArgs', () => {
+	it('passes the image path and a trimmed language tag', () => {
+		expect(buildOcrScriptArgs('C:\\tmp\\a.png', ' tr-TR ')).toEqual(['C:\\tmp\\a.png', 'tr-TR']);
+	});
+
+	it('uses an empty language tag when none is given', () => {
+		expect(buildOcrScriptArgs('C:\\tmp\\a.png', undefined)).toEqual(['C:\\tmp\\a.png', '']);
+	});
+
+	it('preserves Unicode paths and tags (env channel needs no escaping)', () => {
+		const path = 'C:\\tmp\\oc\'r \u2019test\u2019.png';
+		expect(buildOcrScriptArgs(path, 'tr-TR')).toEqual([path, 'tr-TR']);
+	});
+});
+
+// ─── OCR_PS_SCRIPT (static contract) ─────────────────────────────────────────
+
+describe('OCR_PS_SCRIPT', () => {
+	it('is fully static: no runtime interpolation survives in the script text', () => {
+		expect(OCR_PS_SCRIPT).not.toContain('${');
+	});
+
+	it('is sentinel-framed and reads args from the CU_ARGS env channel', () => {
+		expect(OCR_PS_SCRIPT).toContain('<<CU_PS_JSON_BEGIN_V1>>');
+		expect(OCR_PS_SCRIPT).toContain('<<CU_PS_JSON_END_V1>>');
+		expect(OCR_PS_SCRIPT).toContain('$env:CU_ARGS');
+		expect(OCR_PS_SCRIPT).toContain('[System.Convert]::FromBase64String($env:CU_ARGS)');
+	});
+
+	it('follows the validated WinRT pipeline', () => {
+		expect(OCR_PS_SCRIPT).toContain('GetFileFromPathAsync');
+		expect(OCR_PS_SCRIPT).toContain('OpenReadAsync');
+		expect(OCR_PS_SCRIPT).toContain('BitmapDecoder]::CreateAsync');
+		expect(OCR_PS_SCRIPT).toContain('GetSoftwareBitmapAsync');
+		expect(OCR_PS_SCRIPT).toContain('RecognizeAsync');
+	});
+
+	it('awaits WinRT operations via the AsTask reflection helper', () => {
+		expect(OCR_PS_SCRIPT).toContain('[System.WindowsRuntimeSystemExtensions].GetMethods()');
+		expect(OCR_PS_SCRIPT).toContain('AsTask');
+		expect(OCR_PS_SCRIPT).toContain('MakeGenericMethod');
+	});
+
+	it('covers both engine creation paths and the unavailable-language error', () => {
+		expect(OCR_PS_SCRIPT).toContain('TryCreateFromLanguage');
+		expect(OCR_PS_SCRIPT).toContain('TryCreateFromUserProfileLanguages');
+		expect(OCR_PS_SCRIPT).toContain('available_languages');
+	});
+
+	it('guards the CU_ARGS arity', () => {
+		expect(OCR_PS_SCRIPT).toContain('CU_ARGS must decode to 2 values');
+	});
+});
+
+// ─── coerceOcrResult ──────────────────────────────────────────────────────────
+
+describe('coerceOcrResult', () => {
+	it('coerces a successful recognition payload', () => {
+		const result = coerceOcrResult({
+			text: 'Hello world',
+			lines: [{
+				text: 'Hello world', x: 1, y: 2, width: 100, height: 20,
+			}],
+			language_used: 'en-US',
+		});
+
+		expect(result.ok).toBe(true);
+		expect(result.text).toBe('Hello world');
+		expect(result.lines).toHaveLength(1);
+		expect(result.lines[0]?.x).toBe(1);
+		expect(result.language_used).toBe('en-US');
+		expect(result.error).toBe('');
+		expect(result.available_languages).toEqual([]);
+	});
+
+	it('coerces the unavailable-language failure with available_languages', () => {
+		const result = coerceOcrResult({
+			error: 'Language xx-XX is not available for OCR. Available languages: en-US, tr-TR.',
+			available_languages: ['en-US', 'tr-TR'],
+		});
+
+		expect(result.ok).toBe(false);
+		expect(result.error).toContain('not available');
+		expect(result.available_languages).toEqual(['en-US', 'tr-TR']);
+		expect(result.text).toBe('');
+		expect(result.lines).toEqual([]);
+	});
+
+	it('coerces the no-engine failure with an empty language list', () => {
+		const result = coerceOcrResult({
+			error: 'No OCR engine could be created from the user profile languages.',
+			available_languages: [],
+		});
+
+		expect(result.ok).toBe(false);
+		expect(result.available_languages).toEqual([]);
+	});
+
+	it('coerces the generic script catch shape (error only)', () => {
+		const result = coerceOcrResult({error: 'OCR failed: something broke'});
+
+		expect(result.ok).toBe(false);
+		expect(result.error).toBe('OCR failed: something broke');
+		expect(result.available_languages).toEqual([]);
+	});
+
+	it('returns a descriptive error for malformed payloads without throwing', () => {
+		for (const payload of [null, 'str', 42, [], [{}], {}, {lines: []}, {text: 'x'}]) {
+			const result = coerceOcrResult(payload);
+			expect(result.ok).toBe(false);
+			expect(typeof result.error).toBe('string');
+			expect(result.error.length).toBeGreaterThan(0);
+			expect(result.lines).toEqual([]);
+			expect(result.language_used).toBeNull();
+		}
+	});
+
+	it('skips non-object line entries and coerces missing numeric fields to 0', () => {
+		const result = coerceOcrResult({
+			text: 'a',
+			lines: ['junk', null, 7, {text: 'ok', x: 1}],
+		});
+
+		expect(result.ok).toBe(true);
+		expect(result.lines).toHaveLength(1);
+		expect(result.lines[0]?.text).toBe('ok');
+		expect(result.lines[0]?.x).toBe(1);
+		expect(result.lines[0]?.y).toBe(0);
+		expect(result.lines[0]?.width).toBe(0);
+		expect(result.lines[0]?.height).toBe(0);
+	});
+
+	it('defaults language_used to null when missing', () => {
+		const result = coerceOcrResult({text: 'hi', lines: []});
+		expect(result.ok).toBe(true);
+		expect(result.language_used).toBeNull();
+	});
+});
+
+// ─── Integration: real powershell.exe failure path (Windows only) ─────────────
+
+const IS_WINDOWS = process.platform === 'win32';
+
+describe.skipIf(!IS_WINDOWS)('OCR_PS_SCRIPT integration (real powershell.exe)', () => {
+	it('surfaces the unavailable-language failure with installed languages, without opening the image', async () => {
+		// 'xx-XX' well-formed ama hiçbir Windows makinesinde kurulu değil;
+		// motor oluşturulamadığı için dosya hiç açılmaz.
+		const payload = await runPowerShellJson(
+			OCR_PS_SCRIPT,
+			buildOcrScriptArgs('C:\\definitely\\not\\a\\real\\image.png', 'xx-XX'),
+			{timeout: 30_000, maxBuffer: 8 * 1024 * 1024},
+		);
+
+		const result = coerceOcrResult(payload);
+		expect(result.ok).toBe(false);
+		expect(result.error.length).toBeGreaterThan(0);
+		expect(Array.isArray(result.available_languages)).toBe(true);
+	}, 60_000);
 });

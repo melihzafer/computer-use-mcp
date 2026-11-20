@@ -1,13 +1,47 @@
-import {describe, it, expect} from 'vitest';
+import {
+	describe, it, expect, beforeEach, afterEach,
+} from 'vitest';
 import {
 	buildSnapshotScript,
 	formatSnapshot,
 	buildClickScript,
 	buildTypeScript,
+	validateBrowserUrl,
+	isFileUrlAllowed,
+	isPrivateBrowserHostAllowed,
 	DEFAULT_MAX_ELEMENTS,
 	HARD_CAP_MAX_ELEMENTS,
 	type SnapshotResult,
 } from './browser.helpers.js';
+
+// validateBrowserUrl env anahtarları
+const BROWSER_URL_ENV_KEYS = [
+	'COMPUTER_USE_ALLOW_FILE_URLS',
+	'COMPUTER_USE_ALLOW_PRIVATE_HOSTS',
+] as const;
+
+type BrowserUrlEnv = Partial<Record<(typeof BROWSER_URL_ENV_KEYS)[number], string | undefined>>;
+
+function snapshotBrowserUrlEnv(): BrowserUrlEnv {
+	const snap: BrowserUrlEnv = {};
+	for (const key of BROWSER_URL_ENV_KEYS) {
+		snap[key] = process.env[key];
+	}
+
+	return snap;
+}
+
+function restoreBrowserUrlEnv(snap: BrowserUrlEnv): void {
+	for (const key of BROWSER_URL_ENV_KEYS) {
+		const val = snap[key];
+		if (val === undefined) {
+			// eslint-disable-next-line @typescript-eslint/no-dynamic-delete
+			delete process.env[key];
+		} else {
+			process.env[key] = val;
+		}
+	}
+}
 
 // ─── buildSnapshotScript ──────────────────────────────────────────────────────
 
@@ -263,5 +297,204 @@ describe('buildTypeScript', () => {
 	it('handles text with unicode', () => {
 		const script = buildTypeScript(0, 'мир 世界 🌍', true, false);
 		expect(script).toContain(JSON.stringify('мир 世界 🌍'));
+	});
+});
+
+// ─── buildSnapshotScript: secret redaction ───────────────────────────────────
+
+describe('buildSnapshotScript secret redaction', () => {
+	it('marks password fields as secret', () => {
+		const script = buildSnapshotScript(DEFAULT_MAX_ELEMENTS);
+		expect(script).toContain('type === \'password\'');
+		expect(script).toContain('obj.redacted = true');
+	});
+
+	it('redacts autocomplete=cc-* credit card fields', () => {
+		const script = buildSnapshotScript(DEFAULT_MAX_ELEMENTS);
+		expect(script).toContain('ac.indexOf(\'cc-\') === 0');
+	});
+
+	it('redacts one-time-code / OTP fields', () => {
+		const script = buildSnapshotScript(DEFAULT_MAX_ELEMENTS);
+		expect(script).toContain('ac === \'one-time-code\'');
+		expect(script).toContain('otp');
+		expect(script).toContain('one[\\s_-]?time[\\s_-]?code');
+	});
+
+	it('redacts secret-looking names (token / api key / credential / private key)', () => {
+		const script = buildSnapshotScript(DEFAULT_MAX_ELEMENTS);
+		expect(script).toContain('secret');
+		expect(script).toContain('token');
+		expect(script).toContain('api[\\s_-]?key');
+		expect(script).toContain('credential');
+		expect(script).toContain('private[\\s_-]?key');
+	});
+
+	it('the secret branch never reads the value — only static label attributes', () => {
+		const script = buildSnapshotScript(DEFAULT_MAX_ELEMENTS);
+		const secretStart = script.indexOf('if (secret) {');
+		const secretEnd = script.indexOf('} else {', secretStart);
+		expect(secretStart).toBeGreaterThan(-1);
+		expect(secretEnd).toBeGreaterThan(secretStart);
+		const branch = script.slice(secretStart, secretEnd);
+		expect(branch).toContain('aria-label');
+		expect(branch).not.toContain('el.value');
+		expect(branch).not.toContain('innerText');
+		expect(branch).not.toContain('textContent');
+	});
+
+	it('value reading only happens on the non-secret branch', () => {
+		const script = buildSnapshotScript(DEFAULT_MAX_ELEMENTS);
+		const secretBranch = script.indexOf('if (secret) {');
+		const valueRead = script.indexOf('var val = el.value;');
+		expect(valueRead).toBeGreaterThan(-1);
+		expect(valueRead).toBeGreaterThan(secretBranch);
+	});
+});
+
+// ─── buildSnapshotScript: visibility filter ──────────────────────────────────
+
+describe('buildSnapshotScript visibility filter', () => {
+	it('skips elements disconnected from the DOM', () => {
+		const script = buildSnapshotScript(DEFAULT_MAX_ELEMENTS);
+		expect(script).toContain('el.isConnected');
+	});
+
+	it('still filters zero-size and hidden elements', () => {
+		const script = buildSnapshotScript(DEFAULT_MAX_ELEMENTS);
+		expect(script).toContain('r.width === 0 && r.height === 0');
+		expect(script).toContain('style.display === \'none\'');
+		expect(script).toContain('style.visibility === \'hidden\'');
+	});
+});
+
+// ─── buildTypeScript: textarea setter fix ────────────────────────────────────
+
+describe('buildTypeScript textarea setter', () => {
+	it('chooses the value setter prototype by tag', () => {
+		const script = buildTypeScript(0, 'x', true, false);
+		expect(script).toContain('tag === \'textarea\'');
+		expect(script).toContain('window.HTMLTextAreaElement.prototype');
+		expect(script).toContain('window.HTMLInputElement.prototype');
+	});
+
+	it('falls back to el.value = when the native setter is missing or throws', () => {
+		const script = buildTypeScript(0, 'x', true, false);
+		expect(script).toContain('if (!applied) {');
+		expect(script).toContain('el.value = clear ? text : el.value + text;');
+		expect(script).toContain('catch (setterErr)');
+	});
+
+	it('uses the native setter first so React-style pages see the change', () => {
+		const script = buildTypeScript(0, 'x', true, false);
+		expect(script).toContain('desc.set.call(el, clear ? text : el.value + text)');
+	});
+
+	it('appends instead of replacing when clear=false', () => {
+		const script = buildTypeScript(0, 'x', false, false);
+		expect(script).toContain('var clear = false');
+	});
+});
+
+// ─── formatSnapshot: redaction marker ────────────────────────────────────────
+
+describe('formatSnapshot redaction', () => {
+	it('marks redacted fields and never prints a value', () => {
+		const snap: SnapshotResult = {
+			title: 'Login',
+			url: 'https://example.com/login',
+			elements: [
+				{
+					index: 0, tag: 'input', type: 'password', text: 'Password', redacted: true,
+				},
+			],
+		};
+		const out = formatSnapshot(snap);
+		expect(out).toContain('[secret — value redacted]');
+		expect(out).not.toContain('value=');
+	});
+
+	it('still shows type=password so browser_type can target the field', () => {
+		const snap: SnapshotResult = {
+			title: 'Login',
+			url: 'https://example.com/login',
+			elements: [
+				{
+					index: 0, tag: 'input', type: 'password', text: 'Password', redacted: true,
+				},
+			],
+		};
+		const out = formatSnapshot(snap);
+		expect(out).toContain('type=password');
+		expect(out).toContain('[0]');
+	});
+});
+
+// ─── validateBrowserUrl ───────────────────────────────────────────────────────
+
+describe('validateBrowserUrl', () => {
+	let envSnap: BrowserUrlEnv;
+
+	beforeEach(() => {
+		envSnap = snapshotBrowserUrlEnv();
+		delete process.env.COMPUTER_USE_ALLOW_FILE_URLS;
+		delete process.env.COMPUTER_USE_ALLOW_PRIVATE_HOSTS;
+	});
+
+	afterEach(() => {
+		restoreBrowserUrlEnv(envSnap);
+	});
+
+	it('accepts http and https URLs', () => {
+		expect(validateBrowserUrl('https://example.com/page?q=1').hostname).toBe('example.com');
+		expect(validateBrowserUrl('http://example.com').protocol).toBe('http:');
+	});
+
+	it('accepts about:blank (inert page, browser_tabs new default)', () => {
+		expect(validateBrowserUrl('about:blank').protocol).toBe('about:');
+	});
+
+	it('blocks loopback/private/internal hosts by default', () => {
+		expect(() => validateBrowserUrl('http://127.0.0.1:9222/json/list')).toThrow(/private|blocked/i);
+		expect(() => validateBrowserUrl('http://localhost:3000')).toThrow();
+		expect(() => validateBrowserUrl('http://192.168.1.1/admin')).toThrow();
+		expect(() => validateBrowserUrl('http://[::1]/')).toThrow();
+		expect(() => validateBrowserUrl('http://metadata.internal/')).toThrow();
+		expect(() => validateBrowserUrl('http://169.254.169.254/latest/meta-data')).toThrow();
+	});
+
+	it('allows private hosts when COMPUTER_USE_ALLOW_PRIVATE_HOSTS=1', () => {
+		process.env.COMPUTER_USE_ALLOW_PRIVATE_HOSTS = '1';
+		expect(isPrivateBrowserHostAllowed()).toBe(true);
+		expect(validateBrowserUrl('http://127.0.0.1:9222/json/list').hostname).toBe('127.0.0.1');
+	});
+
+	it('blocks file:// by default', () => {
+		expect(isFileUrlAllowed()).toBe(false);
+		expect(() => validateBrowserUrl('file:///C:/temp/doc.html')).toThrow(/file:\/\//);
+	});
+
+	it('allows file:// when COMPUTER_USE_ALLOW_FILE_URLS=1', () => {
+		process.env.COMPUTER_USE_ALLOW_FILE_URLS = '1';
+		expect(validateBrowserUrl('file:///C:/temp/doc.html').protocol).toBe('file:');
+	});
+
+	it('file:// opt-in does not unlock private http hosts', () => {
+		process.env.COMPUTER_USE_ALLOW_FILE_URLS = '1';
+		expect(() => validateBrowserUrl('http://169.254.169.254/latest/meta-data')).toThrow();
+	});
+
+	it('blocks javascript:, data:, chrome: and other schemes', () => {
+		// Test fixture: verify the validator rejects script URLs (not executable code).
+		// eslint-disable-next-line no-script-url
+		expect(() => validateBrowserUrl('javascript:alert(1)')).toThrow(/Unsupported URL/);
+		expect(() => validateBrowserUrl('data:text/html,<h1>x</h1>')).toThrow(/Unsupported URL/);
+		expect(() => validateBrowserUrl('chrome://settings')).toThrow(/Unsupported URL/);
+		expect(() => validateBrowserUrl('about:config')).toThrow(/Unsupported URL/);
+	});
+
+	it('throws on invalid URLs', () => {
+		expect(() => validateBrowserUrl('not a url')).toThrow(/Invalid URL/);
+		expect(() => validateBrowserUrl('')).toThrow(/Invalid URL/);
 	});
 });

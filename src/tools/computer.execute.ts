@@ -12,7 +12,7 @@ import {
 	straightTo,
 	getActiveWindow,
 } from '@nut-tree-fork/nut-js';
-import {execFileSync, execSync} from 'node:child_process';
+import {execFileSync} from 'node:child_process';
 import {readFileSync, unlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -23,16 +23,20 @@ import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
 import {z} from 'zod';
 import {toKeys} from '../xdotoolStringToKeys.js';
 import {jsonResult} from '../utils/response.js';
+import {runPowerShellJson} from '../platform/win/ps.js';
 import {
-	assertActionAllowed, auditLog, assertActiveAppAllowed, getAllowedApps,
+	assertActionAllowed, auditLog, assertActiveAppAllowed, hasAppAllowlist,
 } from '../utils/guard.js';
+import {getForegroundProcessExe} from '../utils/foreground.js';
 import {
-	getSizeToApiScale, parseScrollText, clampDuration, normalizeScrollAmount, clampRegion, parseDpiScale,
+	getSizeToApiScale, parseScrollText, clampDuration, normalizeScrollAmount, clampRegion, resolveDpiScale,
+	assertCoordInDisplayBounds, capZoomOutput, PNG_ENCODE_OPTIONS, CAPTURE_PS_SCRIPT, API_MAX_LONG_EDGE,
 } from './computer.helpers.js';
-import {parseDisplaysJson, pickDisplay} from './displays.helpers.js';
+import {listWindowsDisplays, pickDisplay} from './displays.helpers.js';
+import type {DisplayInfo} from './displays.helpers.js';
 
 // ─── nut-js global config ─────────────────────────────────────────────────────
-mouse.config.autoDelayMs = 100;
+mouse.config.autoDelayMs = 20;
 mouse.config.mouseSpeed = 1000;
 keyboard.config.autoDelayMs = 10;
 
@@ -92,6 +96,19 @@ function hasXdotool(): boolean {
 	return xdotoolAvailable;
 }
 
+/**
+ * Environment for xdotool calls. xdotool needs a DISPLAY; the ':1' default is a
+ * container-era convenience that must only apply on Linux (WS1.4) — on other
+ * platforms the environment is passed through untouched.
+ */
+function xdotoolEnv(): NodeJS.ProcessEnv {
+	if (process.platform === 'linux' && !process.env.DISPLAY) {
+		return {...process.env, DISPLAY: ':1'};
+	}
+
+	return process.env;
+}
+
 function xdotoolType(text: string): void {
 	execFileSync('xdotool', [
 		'type',
@@ -101,73 +118,86 @@ function xdotoolType(text: string): void {
 		'--',
 		text,
 	], {
-		env: {...process.env, DISPLAY: process.env.DISPLAY || ':1'},
+		env: xdotoolEnv(),
 	});
 }
 
 // ─── Screen grab helpers ──────────────────────────────────────────────────────
 
 /**
- * Grab the full primary screen, falling back to screencapture CLI on macOS 26+.
+ * Grab the full primary screen.
+ * win32: nut-js first; on failure, the Per-Monitor-V2-aware PowerShell
+ * fallback captures the primary monitor's physical bounds.
+ * darwin: nut-js first, then the `screencapture` CLI.
+ * linux: nut-js only — there is no `screencapture` here (WS1.4: the old code
+ * fell through to the macOS CLI on Linux and died with ENOENT).
  */
 async function grabScreen(): Promise<ReturnType<typeof imageToJimp>> {
 	try {
 		return imageToJimp(await screen.grab());
-	} catch {
+	} catch (err) {
+		const errMsg = err instanceof Error ? err.message : String(err);
+
 		if (process.platform === 'win32') {
 			try {
-				const ps = `
-Add-Type -AssemblyName System.Windows.Forms
-$p = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-write-output "$($p.X),$($p.Y),$($p.Width),$($p.Height)"
-`;
-				const bounds = execSync(`powershell -NonInteractive -Command "${ps.replace(/\\n/g, ' ')}"`, {timeout: 10_000}).toString().trim().split(',');
-				const x = parseInt(bounds[0] || '0', 10);
-				const y = parseInt(bounds[1] || '0', 10);
-				const width = parseInt(bounds[2] || '1920', 10);
-				const height = parseInt(bounds[3] || '1080', 10);
-				return await grabMonitorWin32(x, y, width, height);
+				const displays = await listWindowsDisplays();
+				const primary = displays.find((d) => d.primary) ?? displays[0];
+				if (!primary) {
+					throw new Error('Windows did not report any displays.');
+				}
+
+				return await grabMonitorWin32(primary.x, primary.y, primary.width, primary.height);
 			} catch (winErr) {
-				const errMsg = winErr instanceof Error ? winErr.message : String(winErr);
-				throw new Error(`Failed to capture screen using nut-js and PowerShell fallback: ${errMsg}`);
+				const winErrMsg = winErr instanceof Error ? winErr.message : String(winErr);
+				throw new Error(`Failed to capture screen using nut-js and PowerShell fallback. nut-js: ${errMsg}; PowerShell: ${winErrMsg}`);
 			}
 		}
 
-		// Fallback: use screencapture CLI (macOS only)
-		const tmpPath = join(tmpdir(), `computer-use-mcp-${Date.now()}.png`);
-		try {
-			execFileSync('screencapture', ['-x', tmpPath]);
-			const buffer = readFileSync(tmpPath);
-			return (await Jimp.read(buffer)) as unknown as ReturnType<typeof imageToJimp>;
-		} finally {
+		if (process.platform === 'darwin') {
+			// Fallback: use screencapture CLI (macOS only)
+			const tmpPath = join(tmpdir(), `computer-use-mcp-${Date.now()}.png`);
 			try {
-				unlinkSync(tmpPath);
-			} catch {/* ignore cleanup errors */}
+				execFileSync('screencapture', ['-x', tmpPath]);
+				const buffer = readFileSync(tmpPath);
+				return (await Jimp.read(buffer)) as unknown as ReturnType<typeof imageToJimp>;
+			} finally {
+				try {
+					unlinkSync(tmpPath);
+				} catch {/* ignore cleanup errors */}
+			}
 		}
+
+		if (process.platform === 'linux') {
+			throw new Error(`Screen capture failed on Linux: ${errMsg}. `
+				+ 'Ensure a graphical session is available (DISPLAY set, X11 or XWayland running) so nut-js can grab the screen.');
+		}
+
+		throw new Error(`Screen capture failed on ${process.platform}: ${errMsg}`);
 	}
 }
 
 /**
- * On win32, capture a specific monitor region using System.Drawing.
- * Coordinates (x, y, w, h) are in physical screen pixels.
+ * On win32, capture a specific monitor region using System.Drawing via the
+ * safe PowerShell runner (WS1.4). Coordinates (x, y, w, h) are in PHYSICAL
+ * screen pixels; the static Per-Monitor-V2-aware script (CAPTURE_PS_SCRIPT)
+ * receives them as JSON in the CU_ARGS env var, never in the script text.
  */
 async function grabMonitorWin32(x: number, y: number, w: number, h: number): Promise<ReturnType<typeof imageToJimp>> {
-	const tmpPath = join(tmpdir(), `computer-use-mcp-mon-${Date.now()}.png`).replace(/\\/g, '\\\\');
-	const ps = `
-Add-Type -AssemblyName System.Drawing
-Add-Type -AssemblyName System.Windows.Forms
-$bmp = New-Object System.Drawing.Bitmap(${w}, ${h})
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.CopyFromScreen(${x}, ${y}, 0, 0, [System.Drawing.Size]::new(${w}, ${h}))
-$g.Dispose()
-$bmp.Save('${tmpPath}')
-$bmp.Dispose()
-`;
-	execSync(`powershell -NonInteractive -Command "${ps.replace(/\n/g, ' ')}"`, {timeout: 10_000});
-	const buffer = readFileSync(tmpPath.replace(/\\\\/g, '\\'));
+	if (!Number.isInteger(x) || !Number.isInteger(y) || !Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0) {
+		throw new Error(`Invalid monitor bounds for capture: x=${x}, y=${y}, width=${w}, height=${h}`);
+	}
+
+	const tmpPath = join(tmpdir(), `computer-use-mcp-mon-${Date.now()}-${process.pid}.png`);
+	await runPowerShellJson(CAPTURE_PS_SCRIPT, [x, y, w, h, tmpPath], {timeout: 15_000});
+
+	let buffer: Buffer;
 	try {
-		unlinkSync(tmpPath.replace(/\\\\/g, '\\'));
-	} catch {/* ignore */}
+		buffer = readFileSync(tmpPath);
+	} finally {
+		try {
+			unlinkSync(tmpPath);
+		} catch {/* ignore cleanup errors */}
+	}
 
 	return (await Jimp.read(buffer)) as unknown as ReturnType<typeof imageToJimp>;
 }
@@ -186,52 +216,28 @@ async function getApiToLogicalScale(): Promise<number> {
 
 // ─── Display list helper ──────────────────────────────────────────────────────
 
-type DisplayInfo = {
-	id: number;
-	name: string;
-	x: number;
-	y: number;
-	width: number;
-	height: number;
-	primary: boolean;
-	is_primary: boolean;
-};
-
 /**
- * Fetch display list from the OS.
- * On win32, uses PowerShell AllScreens (physical pixels).
- * Other platforms return a single synthetic display from nut-js screen dimensions.
+ * Fetch the display list for the `display` parameter.
+ * win32: the Per-Monitor-V2-aware static script (physical pixels + per-monitor
+ * scale) via listWindowsDisplays(); a failure THROWS rather than silently
+ * pretending the machine has a single nut-js display (WS1.4) — clicking a
+ * synthetic display's bounds would target the wrong monitor.
+ * Other platforms return a single synthetic display from nut-js dimensions.
  */
 async function fetchDisplays(): Promise<DisplayInfo[]> {
 	if (process.platform === 'win32') {
-		const ps = `
-Add-Type -AssemblyName System.Windows.Forms
-$screens = [System.Windows.Forms.Screen]::AllScreens
-$arr = @()
-foreach ($s in $screens) {
-  $arr += [PSCustomObject]@{
-    DeviceName = $s.DeviceName
-    X = $s.Bounds.X
-    Y = $s.Bounds.Y
-    Width = $s.Bounds.Width
-    Height = $s.Bounds.Height
-    Primary = $s.Primary
-  }
-}
-$arr | ConvertTo-Json -Depth 2
-`;
-		try {
-			const raw = execSync(`powershell -NonInteractive -Command "${ps.replace(/\n/g, ' ')}"`, {timeout: 10_000}).toString();
-			return parseDisplaysJson(raw);
-		} catch {
-			// Powershell başarısız olursa nut-js ile tek ekran döndür
+		const displays = await listWindowsDisplays();
+		if (displays.length === 0) {
+			throw new Error('Windows did not report any displays. Retry, or omit the display parameter to use the primary screen.');
 		}
+
+		return displays;
 	}
 
 	const w = await screen.width();
 	const h = await screen.height();
 	return [{
-		id: 0, name: 'Display 0', x: 0, y: 0, width: w, height: h, primary: true, is_primary: true,
+		id: 0, name: 'Display 0', x: 0, y: 0, width: w, height: h, primary: true, is_primary: true, scale: 1,
 	}];
 }
 
@@ -244,14 +250,19 @@ export async function executeComputerAction(args: ComputerActionArgs): Promise<C
 	assertActionAllowed('computer', action);
 
 	// 2. Per-app allowlist gate (input actions only, zero-overhead when feature is off)
-	if (!READ_ONLY_ACTIONS.has(action) && getAllowedApps().length > 0) {
+	if (!READ_ONLY_ACTIONS.has(action) && hasAppAllowlist()) {
 		let activeTitle: string | null = null;
 		try {
 			const win = await getActiveWindow();
 			activeTitle = await win.getTitle();
 		} catch {/* null on failure — assertActiveAppAllowed handles null */}
 
-		assertActiveAppAllowed('computer', action, activeTitle);
+		// M1 F1: resolve the REAL foreground executable so `exe:`/bare entries
+		// match the process identity, not a spoofable window title. Unknown
+		// exe → guard fails closed for exe-based entries. The outer
+		// hasAppAllowlist() gate above guarantees the feature is ON here.
+		const exe = await getForegroundProcessExe();
+		assertActiveAppAllowed('computer', action, activeTitle, exe);
 	}
 
 	// ─── Resolve display info when display param is set ───────────────────────
@@ -265,17 +276,30 @@ export async function executeComputerAction(args: ComputerActionArgs): Promise<C
 	// Translates API image-space coordinates to absolute nut-js (logical) coords.
 	const scaleCoord = async (coord: [number, number]): Promise<[number, number]> => {
 		if (displayInfo) {
+			// Bounds check in the display's coordinate space (lenient: the
+			// display scaled to at most a 1920-long-edge space — wider than the
+			// actual API image, so stale/differently-scaled captures of the SAME
+			// monitor are tolerated; coordinates beyond it belong to a
+			// different display).
+			// WS1.4: previously out-of-range coordinates silently became clicks on
+			// the wrong monitor instead of an actionable error.
+			assertCoordInDisplayBounds(coord, displayInfo);
+
 			// Model coordinates are relative to the per-display screenshot, which was
 			// captured at the monitor's PHYSICAL resolution (displayInfo.width/height
-			// and displayInfo.x/y come from Win32 Screen.Bounds — physical pixels).
-			// nut-js mouse positioning works in LOGICAL pixels, so on a DPI-scaled
-			// monitor we must divide physical coords by the scale factor. We cannot
-			// reliably detect per-monitor DPI here, so we honour an explicit
-			// COMPUTER_USE_DPI_SCALE override (default 1 = 100%, the common case).
-			const dpiScale = parseDpiScale(process.env.COMPUTER_USE_DPI_SCALE);
+			// and displayInfo.x/y come from the PMv2-aware Screen.Bounds — physical
+			// pixels). nut-js mouse positioning works in LOGICAL pixels, so on a
+			// DPI-scaled monitor we must divide physical coords by the scale factor.
+			// WS1.4: the display script now reports each monitor's own DPI scale; an
+			// explicit COMPUTER_USE_DPI_SCALE override still wins.
+			const dpiScale = resolveDpiScale(process.env.COMPUTER_USE_DPI_SCALE, displayInfo.scale);
 			const apiScaleFactor = getSizeToApiScale(displayInfo.width, displayInfo.height);
-			const physicalInMonitorX = coord[0] / apiScaleFactor;
-			const physicalInMonitorY = coord[1] / apiScaleFactor;
+			// Clamp into the monitor: a coordinate from the lenient band beyond
+			// the actual screenshot edge would otherwise map past the monitor's
+			// physical edge and click a NEIGHBOURING monitor — the exact bug
+			// WS1.4 fixes.
+			const physicalInMonitorX = Math.max(0, Math.min(coord[0] / apiScaleFactor, displayInfo.width - 1));
+			const physicalInMonitorY = Math.max(0, Math.min(coord[1] / apiScaleFactor, displayInfo.height - 1));
 			// Absolute physical position on the virtual desktop, then physical→logical.
 			const absX = Math.round((physicalInMonitorX + displayInfo.x) / dpiScale);
 			const absY = Math.round((physicalInMonitorY + displayInfo.y) / dpiScale);
@@ -574,9 +598,12 @@ export async function executeComputerAction(args: ComputerActionArgs): Promise<C
 
 			let image: ReturnType<typeof imageToJimp>;
 
-			if (displayInfo && process.platform === 'win32' && !displayInfo.is_primary) {
-				// Birincil olmayan monitör — win32 System.Drawing ile yakalanır
-				// (nut-js grabScreen yalnızca birincil monitörü yakalar)
+			if (displayInfo && process.platform === 'win32') {
+				// Belirli bir monitör (birincil dahil) — PMv2 duyarlı win32
+				// System.Drawing betiğiyle FİZİKSEL çözünürlükte yakalanır, böylece
+				// görüntü boyutları scaleCoord'in kullandığı fiziksel Bounds ile
+				// tutarlı kalır (nut-js grabScreen yalnızca birincil monitörü ve
+				// DPI sanallaştırmasıyla mantıksal boyutu yakalar).
 				image = await grabMonitorWin32(displayInfo.x, displayInfo.y, displayInfo.width, displayInfo.height);
 			} else {
 				image = await grabScreen();
@@ -593,12 +620,22 @@ export async function executeComputerAction(args: ComputerActionArgs): Promise<C
 
 			// Imleç konumunu API koordinat uzayına çevir
 			const cursorPos = await mouse.getPosition();
-			const scale = await getApiToLogicalScale();
-			// Eğer belirli bir monitör varsa, imleci o monitöre göre ofsetle
-			const originX = displayInfo ? displayInfo.x : 0;
-			const originY = displayInfo ? displayInfo.y : 0;
-			const cursorInImageX = Math.floor((cursorPos.x - originX) / scale);
-			const cursorInImageY = Math.floor((cursorPos.y - originY) / scale);
+			let cursorInImageX: number;
+			let cursorInImageY: number;
+			if (displayInfo) {
+				// nut-js imleci MANTIKSAL pikselde bildirir; monitörün kendi DPI
+				// ölçeğiyle fiziksele çevir, monitör kökenini düş, ardından API
+				// ölçeğiyle görüntü uzayına küçült (WS1.4: eskiden monitör
+				// kökeniyle birincil ekran ölçeği karıştırılıyordu).
+				const dpiScale = resolveDpiScale(process.env.COMPUTER_USE_DPI_SCALE, displayInfo.scale);
+				const monitorApiScale = getSizeToApiScale(displayInfo.width, displayInfo.height);
+				cursorInImageX = Math.floor(((cursorPos.x * dpiScale) - displayInfo.x) / monitorApiScale);
+				cursorInImageY = Math.floor(((cursorPos.y * dpiScale) - displayInfo.y) / monitorApiScale);
+			} else {
+				const scale = await getApiToLogicalScale();
+				cursorInImageX = Math.floor(cursorPos.x / scale);
+				cursorInImageY = Math.floor(cursorPos.y / scale);
+			}
 
 			// Kırmızı crosshair çiz
 			const crosshairSize = 20;
@@ -633,8 +670,10 @@ export async function executeComputerAction(args: ComputerActionArgs): Promise<C
 			}
 
 			const pngBuffer = await image.getBufferAsync('image/png');
+			// WS1.4: `quality` intentionally omitted — sharp only applies it to
+			// palette PNGs, which would quantize the screenshot to 256 colours.
 			const optimizedBuffer = await sharp(pngBuffer)
-				.png({quality: 80, compressionLevel: 9})
+				.png(PNG_ENCODE_OPTIONS)
 				.toBuffer();
 
 			const base64Data = optimizedBuffer.toString('base64');
@@ -670,7 +709,9 @@ export async function executeComputerAction(args: ComputerActionArgs): Promise<C
 
 			let rawImage: ReturnType<typeof imageToJimp>;
 
-			if (displayInfo && process.platform === 'win32' && !displayInfo.is_primary) {
+			if (displayInfo && process.platform === 'win32') {
+				// get_screenshot ile aynı yakalama yolu: monitörün FİZİKSEL
+				// çözünürlüğü, böylece region matematiği görüntüyle tutarlı.
 				rawImage = await grabMonitorWin32(displayInfo.x, displayInfo.y, displayInfo.width, displayInfo.height);
 			} else {
 				rawImage = await grabScreen();
@@ -693,16 +734,21 @@ export async function executeComputerAction(args: ComputerActionArgs): Promise<C
 			const [rx, ry, rw, rh] = clampRegion(rawRegion, rawW, rawH);
 			const cropped = rawImage.clone().crop(rx, ry, rw, rh);
 
+			// Küçük bölümleri okunabilirliği artırmak için büyüt (uzun kenar
+			// 1568 hedefine kadar), ardından API limitlerine göre küçült
+			// (WS1.4: 1568x1568 gibi çıktılar 1.15MP bütçesini aşıyordu).
 			const zoomLongEdge = Math.max(rw, rh);
-			const maxLongEdge = 1568;
-			const upscaleFactor = zoomLongEdge < maxLongEdge ? maxLongEdge / zoomLongEdge : 1;
-			const zoomedW = Math.round(rw * upscaleFactor);
-			const zoomedH = Math.round(rh * upscaleFactor);
+			const upscaleFactor = zoomLongEdge < API_MAX_LONG_EDGE ? API_MAX_LONG_EDGE / zoomLongEdge : 1;
+			const capped = capZoomOutput(Math.round(rw * upscaleFactor), Math.round(rh * upscaleFactor));
+			const zoomedW = capped.width;
+			const zoomedH = capped.height;
 			cropped.resize(zoomedW, zoomedH);
 
 			const pngBuffer = await cropped.getBufferAsync('image/png');
+			// WS1.4: `quality` intentionally omitted — sharp only applies it to
+			// palette PNGs, which would quantize the zoom to 256 colours.
 			const optimizedBuffer = await sharp(pngBuffer)
-				.png({quality: 85, compressionLevel: 9})
+				.png(PNG_ENCODE_OPTIONS)
 				.toBuffer();
 
 			auditLog({tool: 'computer', action, outcome: 'allowed'});

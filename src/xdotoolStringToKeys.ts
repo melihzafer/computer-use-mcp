@@ -77,6 +77,9 @@ const keyMap: Record<string, Key> = {
 	l_alt: Key.LeftAlt,
 	r_alt: Key.RightAlt,
 	alt: Key.LeftAlt,
+	// AltGr (X11 Alt_R)
+	altgr: Key.RightAlt,
+	alt_gr: Key.RightAlt,
 
 	super_l: Key.LeftSuper,
 	super_r: Key.RightSuper,
@@ -127,6 +130,8 @@ const keyMap: Record<string, Key> = {
 	kp_equal: Key.NumPadEqual,
 	num_lock: Key.NumLock,
 	numlock: Key.NumLock,
+	// X11 'Clear' keysym (numpad clear)
+	clear: Key.Clear,
 
 	// Letters
 	a: Key.A,
@@ -181,6 +186,8 @@ const keyMap: Record<string, Key> = {
 	semicolon: Key.Semicolon,
 	semi: Key.Semicolon,
 	quote: Key.Quote,
+	// X11 keysym name for the same physical quote key
+	apostrophe: Key.Quote,
 	grave: Key.Grave,
 	comma: Key.Comma,
 	period: Key.Period,
@@ -192,6 +199,9 @@ const keyMap: Record<string, Key> = {
 	audio_vol_down: Key.AudioVolDown,
 	voldown: Key.AudioVolDown,
 	vol_down: Key.AudioVolDown,
+	volume_mute: Key.AudioMute,
+	volume_down: Key.AudioVolDown,
+	volume_up: Key.AudioVolUp,
 	audio_vol_up: Key.AudioVolUp,
 	volup: Key.AudioVolUp,
 	vol_up: Key.AudioVolUp,
@@ -203,6 +213,41 @@ const keyMap: Record<string, Key> = {
 	pause: Key.AudioPause, // AudioPause (media) — use "pause_break" for the Pause/Break key
 	audio_prev: Key.AudioPrev,
 	audio_next: Key.AudioNext,
+	audio_rewind: Key.AudioRewind,
+	audio_forward: Key.AudioForward,
+	audio_repeat: Key.AudioRepeat,
+	audio_random: Key.AudioRandom,
+
+	// XF86 keysym spellings — the native xdotool keysym names are CamelCase
+	// without underscores (XF86AudioPlay, XF86AudioRaiseVolume…). Keys are
+	// lowercased before lookup, so the exact keysym spellings must be listed
+	// alongside the snake_case aliases below.
+	xf86audioplay: Key.AudioPlay,
+	xf86audiopause: Key.AudioPause,
+	xf86audiostop: Key.AudioStop,
+	xf86audioprev: Key.AudioPrev,
+	xf86audionext: Key.AudioNext,
+	xf86audiomute: Key.AudioMute,
+	xf86audioraisevolume: Key.AudioVolUp,
+	xf86audiolowervolume: Key.AudioVolDown,
+	xf86audiorewind: Key.AudioRewind,
+	xf86audioforward: Key.AudioForward,
+	xf86audiorepeat: Key.AudioRepeat,
+	xf86audiorandom: Key.AudioRandom,
+
+	// snake_case XF86 aliases (accepted by xdotool as alternative spellings)
+	xf86audio_play: Key.AudioPlay,
+	xf86audio_pause: Key.AudioPause,
+	xf86audio_stop: Key.AudioStop,
+	xf86audio_prev: Key.AudioPrev,
+	xf86audio_next: Key.AudioNext,
+	xf86audio_mute: Key.AudioMute,
+	xf86audio_raisevolume: Key.AudioVolUp,
+	xf86audio_lowervolume: Key.AudioVolDown,
+	xf86audio_rewind: Key.AudioRewind,
+	xf86audio_forward: Key.AudioForward,
+	xf86audio_repeat: Key.AudioRepeat,
+	xf86audio_random: Key.AudioRandom,
 
 	// System keys (verified in Key enum)
 	print: Key.Print,

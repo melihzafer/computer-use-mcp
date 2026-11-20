@@ -1,3 +1,4 @@
+import {readFileSync} from 'node:fs';
 import {describe, it, expect} from 'vitest';
 import {
 	clampAnnotateMaxElements,
@@ -5,10 +6,57 @@ import {
 	apiRectCenter,
 	formatLegendLine,
 	buildLegend,
+	ANNOTATE_DRAW_PS_SCRIPT,
 	type ApiRect,
 	type LegendEntry,
 } from './annotate.helpers.js';
 import type {PhysicalRect} from './uia.helpers.js';
+
+// ─── annotate.ts PNG encode contract (M1 F2) ──────────────────────────────────
+
+describe('annotate.ts PNG encode options (M1 F2)', () => {
+	const source = readFileSync(new URL('./annotate.ts', import.meta.url), 'utf8');
+
+	it('imports the shared PNG_ENCODE_OPTIONS from computer.helpers.js', () => {
+		expect(source).toContain('PNG_ENCODE_OPTIONS} from \'./computer.helpers.js\'');
+	});
+
+	it('encodes BOTH sharp output sites with PNG_ENCODE_OPTIONS and nothing else', () => {
+		// F2: eskiden her iki site inline kalite seçenekleri kullanıyordu; sharp
+		// `quality`'yi yalnızca paletli PNG'lere uygular ve görüntüyü 256 renge
+		// indirgerdi. Sözleşme: annotate.ts içindeki HER .png(...) çağrısı
+		// ortak lossless sabitini kullanmalı — inline seçenek kalmamalı.
+		const pngCalls = source.match(/\.png\(/g) ?? [];
+		expect(pngCalls.length).toBe(2);
+		const sharedCalls = source.match(/\.png\(PNG_ENCODE_OPTIONS\)/g) ?? [];
+		expect(sharedCalls.length).toBe(pngCalls.length);
+	});
+});
+
+// ─── ANNOTATE_DRAW_PS_SCRIPT (static contract) ────────────────────────────────
+
+describe('ANNOTATE_DRAW_PS_SCRIPT', () => {
+	it('is fully static: no runtime interpolation survives in the script text', () => {
+		expect(ANNOTATE_DRAW_PS_SCRIPT).not.toContain('${');
+	});
+
+	it('is sentinel-framed and reads args from the CU_ARGS env channel', () => {
+		expect(ANNOTATE_DRAW_PS_SCRIPT).toContain('<<CU_PS_JSON_BEGIN_V1>>');
+		expect(ANNOTATE_DRAW_PS_SCRIPT).toContain('<<CU_PS_JSON_END_V1>>');
+		expect(ANNOTATE_DRAW_PS_SCRIPT).toContain('$env:CU_ARGS');
+		expect(ANNOTATE_DRAW_PS_SCRIPT).toContain('[System.Convert]::FromBase64String($env:CU_ARGS)');
+	});
+
+	it('guards the CU_ARGS arity', () => {
+		expect(ANNOTATE_DRAW_PS_SCRIPT).toContain('CU_ARGS must decode to 3 values');
+	});
+
+	it('draws with System.Drawing and saves as PNG', () => {
+		expect(ANNOTATE_DRAW_PS_SCRIPT).toContain('Add-Type -AssemblyName System.Drawing');
+		expect(ANNOTATE_DRAW_PS_SCRIPT).toContain('DrawRectangle');
+		expect(ANNOTATE_DRAW_PS_SCRIPT).toContain('[System.Drawing.Imaging.ImageFormat]::Png');
+	});
+});
 
 // ─── clampAnnotateMaxElements ─────────────────────────────────────────────────
 

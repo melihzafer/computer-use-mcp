@@ -30,6 +30,7 @@
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "lint": "eslint",
     "check:ps": "node scripts/check-ps-builders.mjs",
+    "check:ps:strict": "node scripts/check-ps-builders.mjs --strict",
     "clean": "node scripts/clean.mjs",
     "build": "tsc --project tsconfig.build.json",
     "build:mcpb": "node build-mcpb.mjs",

@@ -163,6 +163,52 @@ export function macroSummary(macro: Macro): MacroSummary {
 	};
 }
 
+// ─── Recording policy (pure, testable) ───────────────────────────────────────
+
+/** record_start yalnızca bu env değeri tam olarak '1' olduğunda açıktır. */
+export const RECORDING_ENABLE_ENV = 'COMPUTER_USE_ENABLE_RECORDING';
+
+export function isRecordingEnabled(value: string | undefined): boolean {
+	return value === '1';
+}
+
+/** Kaydın azami süresi (5 dakika). Daha uzun kayıtlar bu değere kırpılır. */
+export const MAX_RECORDING_DURATION_MS = 5 * 60 * 1000;
+
+/**
+ * İstenen kayıt süresini doğrular ve azami süreye kırpar.
+ * Geçersiz/eksik değerler varsayılan azami süreyi kullanır.
+ */
+export function clampRecordingDurationMs(requested: number | undefined): number {
+	if (typeof requested !== 'number' || !Number.isFinite(requested) || requested <= 0) {
+		return MAX_RECORDING_DURATION_MS;
+	}
+
+	return Math.min(MAX_RECORDING_DURATION_MS, Math.floor(requested));
+}
+
+/**
+ * record_stop'un mevcut bir makroyu üzerine yazmaması için benzersiz isim bulur.
+ * `base.json` varsa `base-2.json`, `base-3.json`, ... denenir.
+ */
+export function resolveUniqueMacroName(
+	base: string,
+	exists: (candidate: string) => boolean,
+): {name: string; suffix: number} {
+	if (!exists(base)) {
+		return {name: base, suffix: 0};
+	}
+
+	for (let suffix = 2; suffix <= 1000; suffix++) {
+		const candidate = `${base}-${suffix}`;
+		if (!exists(candidate)) {
+			return {name: candidate, suffix};
+		}
+	}
+
+	throw new Error(`Could not find a free macro name for "${base}" after 1000 attempts.`);
+}
+
 // ─── Coordinate conversion ────────────────────────────────────────────────────
 
 export type Point = {x: number; y: number};
@@ -171,7 +217,7 @@ export type CoordinateConverter = (physical: Point) => Point;
 /**
  * Fiziksel ekran piksellerini (GetCursorPos) API görüntü koordinatlarına çevirir.
  * dpiScale: fiziksel piksel / mantıksal piksel oranı (örn. 150% DPI = 1.5)
- * apiScale: getSizeToApiScale(...) tarafından döndürülen küçültme faktörü
+ * apiScale: getSizeToApiScale(...) tarafından döndüren küçültme faktörü
  */
 export function physicalToApiCoordinate(
 	physical: Point,
@@ -327,40 +373,79 @@ export function eventsToActions(
 	return actions;
 }
 
-// ─── Recorder PowerShell script builder ──────────────────────────────────────
+// ─── Recorder PowerShell script (STATIC) ──────────────────────────────────────
+
+/** Recorder'a CU_ARGS ile geçirilen yapılandırma. */
+export type RecorderConfig = {
+	eventsFile: string;
+	sentinelFile: string;
+	captureMoves: boolean;
+	maxDurationMs: number;
+	targetPid: number;
+};
 
 /**
- * Arka plan PowerShell kaydedici betiği oluşturur.
- * Betik, VK_LBUTTON/VK_RBUTTON/VK_MBUTTON geçişlerini ve tuş basışlarını yakalar.
- * stopSentinelPath dosyası oluşturulduğunda betik durur.
- * Her olay eventsFilePath dosyasına JSONL satırı olarak eklenir.
+ * Arka plan PowerShell kaydedici betiğini döndürür.
+ *
+ * Betik TAMAMEN STATİKTİR: dosya yolları, hedef PID, capture ayarı ve azami
+ * süre TS tarafından betik metnine ASLA interpolate edilmez; hepsi CU_ARGS
+ * (base64 UTF-8 JSON) üzerinden okunur.
+ *
+ * Bu bir KİSTROKE LOGGER'dır: ekran görüntüsü ALMAZ. Yalnızca fare tıklamaları
+ * ve tuş basışlarını JSONL olarak yazar. Olaylar, kayıt başladığında öneki
+ * olan pencereye (targetPid) göre süzülür: başka bir uygulamaya geçildiğinde
+ * olaylar kaydedilmez. Ayrıca maxDurationMs süresi dolunca kendiliğinden durur.
  */
-export function buildRecorderScript(eventsFilePath: string, stopSentinelPath: string, captureMoves: boolean): string {
-	// Yolları PowerShell için güvenli hale getir (tek tırnakla kaç)
-	const safeEventsPath = eventsFilePath.replace(/'/g, '\'\'');
-	const safeSentinelPath = stopSentinelPath.replace(/'/g, '\'\'');
-
+export function buildRecorderScript(): string {
 	return `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$cuArgs = @()
+if ($env:CU_ARGS) {
+    $parsed = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($env:CU_ARGS)) | ConvertFrom-Json
+    $cuArgs = @($parsed)
+}
+$cfg = $cuArgs[0]
+$eventsFile = [string]$cfg.eventsFile
+$sentinelFile = [string]$cfg.sentinelFile
+$captureMoves = [bool]$cfg.captureMoves
+$maxMs = [int]$cfg.maxDurationMs
+$targetPid = [int]$cfg.targetPid
+
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public class Win32Input {
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
 }
 '@
 
-$eventsFile = '${safeEventsPath}'
-$sentinelFile = '${safeSentinelPath}'
+function Write-Event($obj) {
+    $json = ConvertTo-Json $obj -Compress
+    Add-Content -Path $eventsFile -Value $json -Encoding UTF8
+}
 
+# Yalnızca kayıt başladığındaki ön plandaki uygulama aktifken olay yakala
+function Test-TargetFocus {
+    if ($targetPid -le 0) { return $false }
+    $hwnd = [Win32Input]::GetForegroundWindow()
+    $foregroundPid = [uint32]0
+    [Win32Input]::GetWindowThreadProcessId($hwnd, [ref]$foregroundPid) | Out-Null
+    return ([int]$foregroundPid -eq $targetPid)
+}
+
+$startTime = Get-Date
+$deadline = $startTime.AddMilliseconds($maxMs)
 $prevLeft   = 0
 $prevRight  = 0
 $prevMiddle = 0
 $prevPos    = $null
 $prevKeys   = @{}
 
-# Basılı tuşlar için VK kodları (yazdırılabilir ASCII 0x20-0x7E + özel tuşlar)
+# Özel tuşlar
 $specialKeys = @{
     0x08 = 'BackSpace'; 0x09 = 'Tab'; 0x0D = 'Return'; 0x1B = 'Escape';
     0x2E = 'Delete'; 0x25 = 'Left'; 0x27 = 'Right'; 0x26 = 'Up'; 0x28 = 'Down';
@@ -369,14 +454,14 @@ $specialKeys = @{
     0x7A = 'F11'; 0x7B = 'F12'
 }
 
-function Write-Event($obj) {
-    $json = ConvertTo-Json $obj -Compress
-    Add-Content -Path $eventsFile -Value $json -Encoding UTF8
-}
-
 try {
     while ($true) {
         if (Test-Path $sentinelFile) { break }
+        if ((Get-Date) -ge $deadline) { break }
+        if (-not (Test-TargetFocus)) {
+            Start-Sleep -Milliseconds 50
+            continue
+        }
 
         $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 
@@ -407,16 +492,15 @@ try {
         }
         $prevMiddle = ($middle -band 1)
 
-        ${captureMoves
-			? `
-        # Fare hareketi
-        $curPt = New-Object Win32Input+POINT
-        [Win32Input]::GetCursorPos([ref]$curPt) | Out-Null
-        if ($prevPos -eq $null -or $curPt.X -ne $prevPos.X -or $curPt.Y -ne $prevPos.Y) {
-            Write-Event @{ type='mouse_move'; x=$curPt.X; y=$curPt.Y; ts=$ts }
-            $prevPos = $curPt
-        }`
-			: '# Fare hareketi yakalanmıyor (capture_moves=false)'}
+        # Fare hareketi (yalnızca captureMoves=true ise)
+        if ($captureMoves) {
+            $curPt = New-Object Win32Input+POINT
+            [Win32Input]::GetCursorPos([ref]$curPt) | Out-Null
+            if ($prevPos -eq $null -or $curPt.X -ne $prevPos.X -or $curPt.Y -ne $prevPos.Y) {
+                Write-Event @{ type='mouse_move'; x=$curPt.X; y=$curPt.Y; ts=$ts }
+                $prevPos = $curPt
+            }
+        }
 
         # Özel tuşlar
         foreach ($vk in $specialKeys.Keys) {

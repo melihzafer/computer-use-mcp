@@ -45,21 +45,11 @@ export function clampMaxElements(value: number | undefined): number {
 	return Math.min(200, Math.max(1, Math.floor(value)));
 }
 
+// ─── Canonical interactive control types ─────────────────────────────────────
+
 /**
- * Interactive control type listesi — UIA filtresi için.
+ * Interactive control type listesi — tek kaynak (canonical) uia.helpers.ts'te
+ * tutulur; bu re-export eski import yerlerini korur.
  * Metin tipleri dahil edilmez (text_present condition için değil, interactive için).
  */
-export const INTERACTIVE_CONTROL_TYPES = [
-	'button',
-	'edit',
-	'hyperlink',
-	'menuitem',
-	'checkbox',
-	'radiobutton',
-	'combobox',
-	'listitem',
-	'tabitem',
-	'slider',
-	'link',
-	'custom',
-] as const;
+export {INTERACTIVE_CONTROL_TYPES} from './uia.helpers.js';

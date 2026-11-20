@@ -6,7 +6,9 @@ import {join} from 'node:path';
 import {
 	afterEach, beforeEach, describe, expect, it,
 } from 'vitest';
-import {getAllowedApps, isAppAllowed, assertActiveAppAllowed} from './guard.js';
+import {
+	getAllowedApps, hasAppAllowlist, isAppAllowed, assertActiveAppAllowed,
+} from './guard.js';
 
 // İzlenen env anahtarları
 const ENV_KEYS = [
@@ -452,6 +454,104 @@ describe('assertActiveAppAllowed', () => {
 					expect(record.outcome).not.toBe('blocked');
 				}
 			}
+		});
+	});
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// M1 F1 — process-executable matching (exe: entries, bare entries with exe)
+// ────────────────────────────────────────────────────────────────────────────
+describe('executable identity matching (M1 F1)', () => {
+	let envSnap: EnvSnapshot;
+
+	beforeEach(() => {
+		envSnap = snapshotEnv();
+		delete process.env.COMPUTER_USE_ALLOWED_APPS;
+		delete process.env.COMPUTER_USE_AUDIT_LOG;
+	});
+
+	afterEach(() => {
+		restoreEnv(envSnap);
+	});
+
+	// exe: girdileri — süreç kimliğiyle eşleşir, başlıkla asla
+	describe('exe: entries', () => {
+		it('exe:notepad matches a notepad.exe foreground executable', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:notepad';
+			expect(isAppAllowed('Unrelated title', 'notepad.exe')).toBe(true);
+			expect(isAppAllowed('Unrelated title', 'C:\\Windows\\System32\\notepad.exe')).toBe(true);
+		});
+
+		it('exe:notepad.exe matches a bare notepad process name', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:notepad.exe';
+			expect(isAppAllowed('Unrelated title', 'notepad')).toBe(true);
+		});
+
+		it('exe:notepad does NOT match notepadish', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:notepad';
+			expect(isAppAllowed('Untitled - Notepad', 'notepadish.exe')).toBe(false);
+		});
+
+		it('exe:notepad does NOT match notepad.dll', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:notepad';
+			expect(isAppAllowed('Untitled - Notepad', 'notepad.dll')).toBe(false);
+		});
+
+		it('exe: entries fail closed when the executable is unknown', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:notepad';
+			// exe bilinmiyorsa başlık (hatta spoof edilmiş olsa bile) asla yetki vermez
+			expect(isAppAllowed('Untitled - Notepad', undefined)).toBe(false);
+			expect(isAppAllowed('Untitled - Notepad', null)).toBe(false);
+			expect(isAppAllowed('Untitled - Notepad', '')).toBe(false);
+			expect(isAppAllowed('Untitled - Notepad', '   ')).toBe(false);
+			expect(isAppAllowed(null, null)).toBe(false);
+		});
+
+		it('exe: entries never fall back to title matching', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:chrome';
+			expect(isAppAllowed('Google Chrome', 'notepad.exe')).toBe(false);
+		});
+	});
+
+	// Bare girdiler — exe biliniyorsa yalnızca süreç kimliğiyle eşleşir
+	describe('bare entries with a known exe', () => {
+		it('bare notepad matches a notepad.exe exe regardless of the title', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'notepad';
+			expect(isAppAllowed('Unrelated title', 'notepad.exe')).toBe(true);
+		});
+
+		it('bare notepad with a chrome exe rejects a spoofed "Notepad - Fake" title', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'notepad';
+			expect(isAppAllowed('Notepad - Fake', 'chrome')).toBe(false);
+		});
+
+		it('assertActiveAppAllowed throws for the spoofed-title case', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'notepad';
+			expect(() => {
+				assertActiveAppAllowed('computer', 'left_click', 'Notepad - Fake', 'chrome');
+			}).toThrow(/COMPUTER_USE_ALLOWED_APPS/);
+		});
+	});
+
+	// hasAppAllowlist — call sites lookup'u atlamak için bunu kullanır
+	describe('hasAppAllowlist', () => {
+		it('is false when the env var is unset (feature off)', () => {
+			delete process.env.COMPUTER_USE_ALLOWED_APPS;
+			expect(hasAppAllowlist()).toBe(false);
+		});
+
+		it('is false for an empty or whitespace-only value', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = '';
+			expect(hasAppAllowlist()).toBe(false);
+			process.env.COMPUTER_USE_ALLOWED_APPS = '   ,  ,  ';
+			expect(hasAppAllowlist()).toBe(false);
+		});
+
+		it('is true when at least one entry is configured', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'notepad';
+			expect(hasAppAllowlist()).toBe(true);
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:chrome, title:untitled';
+			expect(hasAppAllowlist()).toBe(true);
 		});
 	});
 });

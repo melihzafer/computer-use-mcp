@@ -10,7 +10,12 @@ import {
 	Size,
 } from '@nut-tree-fork/nut-js';
 import {setTimeout} from 'node:timers/promises';
-import {assertActionAllowed, auditLog} from '../utils/guard.js';
+import {
+	assertActionAllowed,
+	auditLog,
+	getAllowedApps,
+	isAppAllowed,
+} from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
 import {getSizeToApiScale} from './computer.helpers.js';
 
@@ -81,6 +86,27 @@ async function resolveTitle(win: Awaited<ReturnType<typeof getWindows>>[0]): Pro
 	}
 }
 
+/**
+ * Verify that the matched window is actually the foreground window (WS1.4).
+ * Some applications refuse focus (focus-stealing prevention, elevated
+ * processes), and close/maximize act via keyboard shortcuts — sending those
+ * without verified focus would hit whatever IS focused. Best-effort: throws
+ * an actionable error when the foreground title cannot be read or differs.
+ */
+async function verifyFocused(matchedTitle: string): Promise<void> {
+	await setTimeout(300);
+	let activeTitle: string | null = null;
+	try {
+		const activeWin = await getActiveWindow();
+		activeTitle = await activeWin.getTitle();
+	} catch {/* foreground could not be determined — fail closed below */}
+
+	if (activeTitle === null || activeTitle.toLowerCase() !== matchedTitle.toLowerCase()) {
+		throw new Error(`Could not verify that '${matchedTitle}' is focused (foreground window: ${activeTitle ?? 'unknown'}). `
+			+ 'The window may have refused focus. Take a screenshot, or click the window or its taskbar entry with the computer tool, then retry.');
+	}
+}
+
 export function registerWindowTools(server: McpServer): void {
 	// ─── list_windows ──────────────────────────────────────────────────────────
 	server.registerTool(
@@ -120,12 +146,17 @@ export function registerWindowTools(server: McpServer): void {
 		'manage_window',
 		{
 			title: 'Manage Window',
-			description: 'Control a window by title (case-insensitive substring match). Actions: focus, minimize, maximize, restore, move, resize, close. Note: \'close\' sends the platform close shortcut (Alt+F4 on Windows/Linux, Cmd+W on macOS) — unsaved-changes dialogs may appear; take a screenshot after. Use list_windows first to get exact titles.',
+			description: 'Control a window by title. Requires a UNIQUE match: case-insensitive exact title first; an ambiguous substring match is rejected — use list_windows to get the exact title. '
+				+ 'When COMPUTER_USE_ALLOWED_APPS is set, only windows whose titles match the allowlist can be managed. '
+				+ 'Actions: focus, minimize, maximize, restore, move, resize, close. '
+				+ 'Focus is verified before close/maximize keys are sent. '
+				+ 'Note: \'close\' sends the platform close shortcut (Alt+F4 on Windows/Linux, Cmd+W on macOS) — unsaved-changes dialogs may appear; take a screenshot after. '
+				+ 'Coordinates and sizes are in the same pixel space as screenshots from the computer tool.',
 			inputSchema: z.object({
 				action: z.enum(['focus', 'minimize', 'maximize', 'restore', 'close', 'move', 'resize'])
 					.describe('Action to perform on the window'),
 				title: z.string()
-					.describe('Window title to find (case-insensitive, substring match)'),
+					.describe('Window title to find. Case-insensitive; an exact title match is tried first and an ambiguous substring match is rejected.'),
 				coordinate: z.array(z.number()).length(2)
 					.optional()
 					.describe('[x, y] — required for move action. Same pixel space as screenshots from the computer tool.'),
@@ -152,30 +183,52 @@ export function registerWindowTools(server: McpServer): void {
 
 			const lowerSearch = title.toLowerCase();
 
-			// Exact match first (case-insensitive)
-			let match = titled.find((t) => t.winTitle.toLowerCase() === lowerSearch);
-			let otherCandidates: string[] = [];
+			// Exact match first (case-insensitive)…
+			const exactMatches = titled.filter((t) => t.winTitle.toLowerCase() === lowerSearch);
+			// …otherwise substring matches.
+			const subMatches = titled.filter((t) => t.winTitle.toLowerCase().includes(lowerSearch));
 
-			if (!match) {
-				// Substring matches
-				const subMatches = titled.filter((t) => t.winTitle.toLowerCase().includes(lowerSearch));
-				if (subMatches.length === 0) {
-					const available = titled.slice(0, 15).map((t) => t.winTitle);
-					throw new Error(`No window found matching '${title}'. `
-						+ `Call list_windows to see all open windows, or use one of these titles: ${JSON.stringify(available)}`);
-				}
-
-				match = subMatches[0];
-				otherCandidates = subMatches.slice(1).map((t) => t.winTitle);
+			let match: TitledWindow;
+			if (exactMatches.length === 1) {
+				match = exactMatches[0]!;
+			} else if (exactMatches.length > 1) {
+				// WS1.4: even an exact match must be unique before acting on it.
+				throw new Error(`Found ${exactMatches.length} windows with the exact title '${title}'. `
+					+ 'Titles are not unique; close or move the duplicates (e.g. with the computer tool), then retry.');
+			} else if (subMatches.length === 0) {
+				const available = titled.slice(0, 15).map((t) => t.winTitle);
+				throw new Error(`No window found matching '${title}'. `
+					+ `Call list_windows to see all open windows, or use one of these titles: ${JSON.stringify(available)}`);
+			} else if (subMatches.length > 1) {
+				// WS1.4: previously the first substring match silently won and the
+				// action could hit the wrong window. Require disambiguation.
+				const candidates = subMatches.slice(0, 10).map((t) => t.winTitle);
+				throw new Error(`'${title}' matches ${subMatches.length} windows, so the target is ambiguous: ${JSON.stringify(candidates)}. `
+					+ 'Provide the full exact title of one window (from list_windows).');
+			} else {
+				match = subMatches[0]!;
 			}
 
-			// match is guaranteed non-null here (we threw above otherwise)
-			const {win, winTitle: matchedTitle} = match!;
+			const {win, winTitle: matchedTitle} = match;
+
+			// Per-app allowlist (WS1.4): while the restriction is active, only
+			// windows whose titles match COMPUTER_USE_ALLOWED_APPS can be managed.
+			const allowedApps = getAllowedApps();
+			if (allowedApps.length > 0 && !isAppAllowed(matchedTitle)) {
+				auditLog({
+					tool: 'manage_window', action, outcome: 'blocked', detail: `app not allowed: ${matchedTitle}`,
+				});
+				throw new Error(`manage_window is restricted to specific applications (COMPUTER_USE_ALLOWED_APPS=${allowedApps.join(',')}). `
+					+ `'${matchedTitle}' does not match the allowlist, so '${action}' was refused. `
+					+ 'Only windows whose titles match the allowlist can be managed while this restriction is active.');
+			}
 
 			// Execute the action
 			switch (action) {
 				case 'focus': {
 					await win.focus();
+					// WS1.4: verify the focus actually landed instead of assuming.
+					await verifyFocused(matchedTitle);
 					break;
 				}
 
@@ -220,7 +273,8 @@ export function registerWindowTools(server: McpServer): void {
 
 					// win32 and linux: focus then Super+Up
 					await win.focus();
-					await setTimeout(300);
+					// WS1.4: Super+Up acts on the FOREGROUND window — verify focus first.
+					await verifyFocused(matchedTitle);
 					await keyboard.pressKey(Key.LeftSuper, Key.Up);
 					await keyboard.releaseKey(Key.LeftSuper, Key.Up);
 					break;
@@ -228,7 +282,9 @@ export function registerWindowTools(server: McpServer): void {
 
 				case 'close': {
 					await win.focus();
-					await setTimeout(300);
+					// WS1.4: Alt+F4 / Cmd+W act on the FOREGROUND window — verify
+					// focus first so the shortcut can never close the wrong app.
+					await verifyFocused(matchedTitle);
 
 					if (process.platform === 'darwin') {
 						await keyboard.pressKey(Key.LeftCmd, Key.W);
@@ -245,13 +301,7 @@ export function registerWindowTools(server: McpServer): void {
 
 			auditLog({tool: 'manage_window', action, outcome: 'allowed'});
 
-			const response: Record<string, unknown> = {ok: true, action, matched_title: matchedTitle};
-			if (otherCandidates.length > 0) {
-				response.other_candidates = otherCandidates;
-				response.note = 'Matched the first result; other windows also matched the search term.';
-			}
-
-			return jsonResult(response as {ok: boolean; action: string; matched_title: string});
+			return jsonResult({ok: true, action, matched_title: matchedTitle});
 		},
 	);
 }

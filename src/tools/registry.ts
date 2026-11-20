@@ -1,75 +1,92 @@
 import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
-import {execFile} from 'node:child_process';
-import {promisify} from 'node:util';
 import {z} from 'zod';
+import {PS_JSON_BEGIN, PS_JSON_END, runPowerShellJson} from '../platform/win/ps.js';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
 import {validateRegistryPath} from './registry.helpers.js';
 
-const execFileAsync = promisify(execFile);
-
 const MAX_ENTRIES = 200;
 
-/** Tek bir değeri veya tüm değerleri okuyan script. */
-function buildReadScript(path: string, valueName?: string): string {
-	const safePath = path.replace(/'/g, '\'\'');
-
-	if (valueName !== undefined) {
-		const safeName = valueName.replace(/'/g, '\'\'');
-		return `
+/**
+ * Ortak CU_ARGS çözücü. Dinamik hiçbir değer script metnine yazılmaz; yol,
+ * değer adı ve limit base64(UTF-8 JSON) olarak CU_ARGS env değişkeninden gelir.
+ * İki adımlı çözüm önemlidir: ConvertFrom-Json bir JSON dizisini tek pipeline
+ * öğesi olarak verir; `@(... | ConvertFrom-Json)` Windows PowerShell 5.1'de
+ * diziyi 0. indekse koyar. Önce ata, sonra `@()` ile sar.
+ */
+const CU_ARGS_PREAMBLE = `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
-try {
-    $val = Get-ItemPropertyValue -Path '${safePath}' -Name '${safeName}'
-    Write-Output (ConvertTo-Json @{ values = @{ '${safeName}' = $val } } -Compress -Depth 5)
-} catch {
-    Write-Output (ConvertTo-Json @{ error = $_.Exception.Message } -Compress)
+$cuArgs = @()
+if ($env:CU_ARGS) {
+    $parsed = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($env:CU_ARGS)) | ConvertFrom-Json
+    $cuArgs = @($parsed)
 }
 `;
-	}
 
-	// Tüm değerleri oku (ilk MAX_ENTRIES tane)
-	return `
-$ErrorActionPreference = 'Stop'
+/** Tek bir değeri okuyan STATIC script (args: [path, valueName, maxEntries]). */
+export const REGISTRY_READ_VALUE_SCRIPT = `${CU_ARGS_PREAMBLE}
 try {
-    $props = Get-ItemProperty -Path '${safePath}' -ErrorAction Stop
+    $path = [string]$cuArgs[0]
+    $name = [string]$cuArgs[1]
+    $val = Get-ItemPropertyValue -Path $path -Name $name -ErrorAction Stop
+    $values = @{}
+    $values[$name] = $val
+    $payload = [pscustomobject]@{ values = $values }
+} catch {
+    $payload = [pscustomobject]@{ error = $_.Exception.Message }
+}
+Write-Output '${PS_JSON_BEGIN}'
+Write-Output (ConvertTo-Json $payload -Compress -Depth 5)
+Write-Output '${PS_JSON_END}'
+`;
+
+/** Bir anahtardaki tüm değerleri okuyan STATIC script (args: [path, valueName, maxEntries]). */
+export const REGISTRY_READ_ALL_SCRIPT = `${CU_ARGS_PREAMBLE}
+try {
+    $path = [string]$cuArgs[0]
+    $maxEntries = [int]$cuArgs[2]
+    $props = Get-ItemProperty -Path $path -ErrorAction Stop
     $ht = @{}
     $count = 0
     foreach ($p in ($props.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' })) {
-        if ($count -ge ${MAX_ENTRIES}) { break }
+        if ($count -ge $maxEntries) { break }
         $ht[$p.Name] = $p.Value
         $count++
     }
-    Write-Output (ConvertTo-Json @{ values = $ht; count = $count } -Compress -Depth 5)
+    $payload = [pscustomobject]@{ values = $ht; count = $count }
 } catch {
-    Write-Output (ConvertTo-Json @{ error = $_.Exception.Message } -Compress)
+    $payload = [pscustomobject]@{ error = $_.Exception.Message }
 }
+Write-Output '${PS_JSON_BEGIN}'
+Write-Output (ConvertTo-Json $payload -Compress -Depth 5)
+Write-Output '${PS_JSON_END}'
 `;
-}
 
-/** Alt anahtarları ve mevcut değer adlarını listeleyen script. */
-function buildListScript(path: string): string {
-	const safePath = path.replace(/'/g, '\'\'');
-	return `
-$ErrorActionPreference = 'Stop'
+/** Alt anahtarları ve değer adlarını listeleyen STATIC script (args: [path, valueName, maxEntries]). */
+export const REGISTRY_LIST_SCRIPT = `${CU_ARGS_PREAMBLE}
 try {
-    $subkeys = @(Get-ChildItem -Path '${safePath}' -ErrorAction SilentlyContinue | Select-Object -First ${MAX_ENTRIES} | ForEach-Object { $_.PSChildName })
-    $props = Get-Item -Path '${safePath}' -ErrorAction Stop
-    $valueNames = @($props.GetValueNames() | Select-Object -First ${MAX_ENTRIES})
-    Write-Output (ConvertTo-Json @{ subkeys = $subkeys; value_names = $valueNames } -Compress -Depth 3)
+    $path = [string]$cuArgs[0]
+    $maxEntries = [int]$cuArgs[2]
+    $subkeys = @(Get-ChildItem -Path $path -ErrorAction SilentlyContinue | Select-Object -First $maxEntries | ForEach-Object { $_.PSChildName })
+    $props = Get-Item -Path $path -ErrorAction Stop
+    $valueNames = @($props.GetValueNames() | Select-Object -First $maxEntries)
+    $payload = [pscustomobject]@{ subkeys = $subkeys; value_names = $valueNames }
 } catch {
-    Write-Output (ConvertTo-Json @{ error = $_.Exception.Message } -Compress)
+    $payload = [pscustomobject]@{ error = $_.Exception.Message }
 }
+Write-Output '${PS_JSON_BEGIN}'
+Write-Output (ConvertTo-Json $payload -Compress -Depth 3)
+Write-Output '${PS_JSON_END}'
 `;
-}
 
-async function runScript(script: string): Promise<string> {
-	const {stdout} = await execFileAsync(
-		'powershell.exe',
-		['-NoProfile', '-NonInteractive', '-Command', script],
-		{maxBuffer: 8 * 1024 * 1024, timeout: 10_000, windowsHide: true},
-	);
-	return stdout ?? '';
-}
+type RegistryPayload = {
+	values?: Record<string, unknown>;
+	count?: number;
+	subkeys?: string[];
+	value_names?: string[];
+	error?: string;
+};
 
 export function registerRegistry(server: McpServer): void {
 	server.registerTool(
@@ -107,25 +124,21 @@ export function registerRegistry(server: McpServer): void {
 			}
 
 			const script = action === 'read'
-				? buildReadScript(normalizedPath, value_name)
-				: buildListScript(normalizedPath);
+				? (value_name !== undefined ? REGISTRY_READ_VALUE_SCRIPT : REGISTRY_READ_ALL_SCRIPT)
+				: REGISTRY_LIST_SCRIPT;
 
-			let raw: string;
+			// Dynamic values travel ONLY as JSON args via CU_ARGS — never in script text.
+			const runArgs: [string, string | null, number] = [normalizedPath, value_name ?? null, MAX_ENTRIES];
+
+			let parsed: RegistryPayload;
 			try {
-				raw = await runScript(script);
+				parsed = await runPowerShellJson<RegistryPayload>(script, runArgs);
 			} catch (err: unknown) {
 				const msg = err instanceof Error ? err.message : String(err);
 				throw new Error(`registry_read PowerShell failed: ${msg}`);
 			}
 
-			let parsed: Record<string, unknown>;
-			try {
-				parsed = JSON.parse(raw.trim()) as Record<string, unknown>;
-			} catch {
-				throw new Error(`registry_read returned unparseable output: ${raw.slice(0, 300)}`);
-			}
-
-			if (typeof parsed.error === 'string') {
+			if (typeof parsed?.error === 'string') {
 				throw new Error(`registry_read error: ${parsed.error}`);
 			}
 
@@ -139,16 +152,16 @@ export function registerRegistry(server: McpServer): void {
 			if (action === 'read') {
 				return jsonResult({
 					path: normalizedPath,
-					values: (parsed.values ?? {}) as Record<string, unknown>,
-					count: typeof parsed.count === 'number' ? parsed.count : undefined,
+					values: parsed?.values ?? {},
+					count: typeof parsed?.count === 'number' ? parsed.count : undefined,
 				});
 			}
 
 			// list
 			return jsonResult({
 				path: normalizedPath,
-				subkeys: (parsed.subkeys as string[] | undefined) ?? [],
-				value_names: (parsed.value_names as string[] | undefined) ?? [],
+				subkeys: parsed?.subkeys ?? [],
+				value_names: parsed?.value_names ?? [],
 			});
 		},
 	);

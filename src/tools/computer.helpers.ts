@@ -3,9 +3,20 @@
  * This file MUST NOT import @nut-tree-fork/nut-js so it stays unit-testable
  * without loading native modules.
  */
+import {PS_JSON_BEGIN, PS_JSON_END} from '../platform/win/ps.js';
 
-const maxLongEdge = 1568;
+/** API image limits: long edge and total pixel budget. */
+export const API_MAX_LONG_EDGE = 1568;
+const maxLongEdge = API_MAX_LONG_EDGE;
 const maxPixels = 1.15 * 1024 * 1024; // 1.15 megapixels
+
+/**
+ * PNG encoder options for screenshot/zoom output (WS1.4).
+ * `quality` (and `palette`) are intentionally absent: sharp only applies
+ * `quality` to palette-based PNGs, which quantizes screenshots down to a
+ * 256-colour palette. Plain `compressionLevel: 9` keeps true-colour output.
+ */
+export const PNG_ENCODE_OPTIONS: {compressionLevel: number} = {compressionLevel: 9};
 
 /**
  * Calculate the scale factor to downsample an image to fit API limits.
@@ -129,3 +140,187 @@ export function clampRegion(
 	const h = Math.max(1, Math.min(region[3], maxH));
 	return [x, y, w, h];
 }
+
+/**
+ * Resolve the physical→logical DPI scale for a display (WS1.4).
+ * Precedence: an explicit COMPUTER_USE_DPI_SCALE value wins (the user set it
+ * deliberately); otherwise the per-monitor scale reported by the display
+ * script is used; otherwise 1. Invalid/empty values fall through rather
+ * than poisoning the result.
+ */
+export function resolveDpiScale(envRaw: string | undefined, displayScale: number | undefined): number {
+	if (envRaw !== undefined && envRaw.trim() !== '') {
+		const value = Number.parseFloat(envRaw);
+		if (Number.isFinite(value) && value > 0) {
+			return value;
+		}
+	}
+
+	if (displayScale !== undefined && Number.isFinite(displayScale) && displayScale > 0) {
+		return displayScale;
+	}
+
+	return 1;
+}
+
+/** Minimal shape assertCoordInDisplayBounds needs from a DisplayInfo. */
+export type DisplayBounds = {
+	id: number;
+	width: number;
+	height: number;
+};
+
+/**
+ * Long-edge cap of the model-facing coordinate space per display (WS1.4).
+ * The per-display bounds check accepts anything inside the display scaled
+ * down to at most this long edge; anything beyond that is treated as a
+ * coordinate from a different display's screenshot and rejected.
+ *
+ * 1920 is deliberately WIDER than the real API image cap (getSizeToApiScale
+ * caps the long edge at API_MAX_LONG_EDGE = 1568 and the pixel budget at
+ * 1.15 MP): coordinates slightly past the current screenshot's edge — e.g.
+ * derived from a stale or differently-scaled capture of the SAME monitor —
+ * are tolerated rather than rejected, and the executor clamps them into
+ * the monitor so they can never reach a neighbouring one.
+ */
+const COORD_SPACE_MAX_LONG_EDGE = 1920;
+
+/**
+ * Bounds check for the per-display coordinate branch (WS1.4): coordinates are
+ * validated against the display's coordinate space — the display resolution
+ * scaled so its long edge is at most {@link COORD_SPACE_MAX_LONG_EDGE} px —
+ * rather than against the exact downscaled screenshot size. Coordinates
+ * beyond that space (the signature of a screenshot from a different monitor)
+ * throw the same style of actionable error as the primary-display branch;
+ * the executor clamps the tolerated lenient band into the monitor.
+ */
+export function assertCoordInDisplayBounds(coord: [number, number], display: DisplayBounds): void {
+	const longEdge = Math.max(display.width, display.height);
+	const coordScale = Math.min(1, COORD_SPACE_MAX_LONG_EDGE / longEdge);
+	const maxX = display.width * coordScale;
+	const maxY = display.height * coordScale;
+	if (coord[0] < 0 || coord[1] < 0 || coord[0] >= maxX || coord[1] >= maxY) {
+		throw new Error(`Coordinates (${coord[0]}, ${coord[1]}) are outside the bounds of display ${display.id} (${display.width}x${display.height}). `
+			+ 'Coordinates must be within the most recent screenshot\'s reported image_width/image_height. '
+			+ 'Take a new screenshot (get_screenshot) for this display and try again.');
+	}
+}
+
+/**
+ * Cap zoom output dimensions to the API limits (WS1.4): long edge ≤ 1568 and
+ * total pixels ≤ 1.15 MP, preserving aspect ratio, never below 1x1. Never
+ * throws; non-finite input collapses to 1x1.
+ */
+export function capZoomOutput(width: number, height: number): {width: number; height: number} {
+	// Non-finite input collapses to 1x1. Either dimension being NaN/Infinity
+	// yields no usable rectangle, so the whole output collapses (WS1.4: the
+	// old code kept the finite dimension, e.g. NaNx10 → 1x10).
+	if (!Number.isFinite(width) || !Number.isFinite(height)) {
+		return {width: 1, height: 1};
+	}
+
+	const w = Math.max(1, Math.floor(width));
+	const h = Math.max(1, Math.floor(height));
+
+	let scale = 1;
+	const longEdge = Math.max(w, h);
+	if (longEdge > maxLongEdge) {
+		scale = maxLongEdge / longEdge;
+	}
+
+	if (w * h * scale * scale > maxPixels) {
+		scale = Math.sqrt(maxPixels / (w * h));
+	}
+
+	return {
+		width: Math.max(1, Math.floor(w * scale)),
+		height: Math.max(1, Math.floor(h * scale)),
+	};
+}
+
+/**
+ * Static, Per-Monitor-V2-aware monitor capture script (WS1.4).
+ *
+ * Contract (src/platform/win/ps.ts): fully STATIC script; the dynamic values
+ * (x, y, width, height, outPath) travel base64(JSON) in the CU_ARGS env var,
+ * never in the script text. Statements are separated by real newlines (the
+ * runner passes them via -EncodedCommand). The process opts into
+ * Per-Monitor-V2 awareness before CopyFromScreen so the capture is in
+ * PHYSICAL pixels, matching the physical Screen.Bounds the display script
+ * reports. Result is framed with the PS_JSON_BEGIN / PS_JSON_END sentinels
+ * (injected as compile-time constants). The sentinel injection sites stay
+ * visible in the script text as escaped `${...}` tokens in an inert comment,
+ * which lets the unit test enforce they are the ONLY `${...}` tokens — i.e.
+ * that no runtime value is ever interpolated into this script.
+ */
+export const CAPTURE_PS_SCRIPT = `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+$cuArgs = @()
+if ($env:CU_ARGS) {
+    $parsed = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($env:CU_ARGS)) | ConvertFrom-Json
+    $cuArgs = @($parsed)
+}
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class CuDpi {
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDPIAware();
+
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    [DllImport("shcore.dll")]
+    public static extern int SetProcessDpiAwareness(int value);
+}
+'@
+# Per-Monitor-V2 first; fall back to per-monitor v1, then legacy awareness.
+# Failures are non-fatal: on very old Windows the capture is DPI-virtualized,
+# which matches the (equally virtualized) bounds the display script reports.
+$dpiAwareSet = $false
+try {
+    $dpiAwareSet = [CuDpi]::SetProcessDpiAwarenessContext([IntPtr]::new(-4))
+} catch {
+    $dpiAwareSet = $false
+}
+if (-not $dpiAwareSet) {
+    try {
+        [void][CuDpi]::SetProcessDpiAwareness(2)
+        $dpiAwareSet = $true
+    } catch {
+        $dpiAwareSet = $false
+    }
+}
+if (-not $dpiAwareSet) {
+    try {
+        [void][CuDpi]::SetProcessDPIAware()
+    } catch {
+        # Best effort only; capture may be DPI-virtualized on legacy systems.
+    }
+}
+Add-Type -AssemblyName System.Drawing
+$x = [int]$cuArgs[0]
+$y = [int]$cuArgs[1]
+$w = [int]$cuArgs[2]
+$h = [int]$cuArgs[3]
+$outPath = [string]$cuArgs[4]
+$bmp = New-Object System.Drawing.Bitmap($w, $h)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+try {
+    $g.CopyFromScreen($x, $y, 0, 0, [System.Drawing.Size]::new($w, $h))
+} finally {
+    $g.Dispose()
+}
+$bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
+$bmp.Dispose()
+# JSON result framed with the compile-time sentinel constants. The escaped
+# spellings below are inert comment text documenting exactly which tokens
+# get interpolated (the unit test enforces these are the only two):
+#   \${PS_JSON_BEGIN} = '${PS_JSON_BEGIN}'
+#   \${PS_JSON_END} = '${PS_JSON_END}'
+Write-Output '${PS_JSON_BEGIN}'
+Write-Output (ConvertTo-Json -InputObject @{ ok = $true } -Depth 3 -Compress)
+Write-Output '${PS_JSON_END}'
+`;

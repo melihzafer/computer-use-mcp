@@ -1,13 +1,17 @@
 import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {z} from 'zod';
 import WebSocket from 'ws';
-import {assertActionAllowed, auditLog} from '../utils/guard.js';
+import {
+	assertActionAllowed, assertActiveAppAllowed, auditLog, hasAppAllowlist,
+} from '../utils/guard.js';
+import {getForegroundProcessExe} from '../utils/foreground.js';
 import {jsonResult} from '../utils/response.js';
 import {
 	buildSnapshotScript,
 	buildClickScript,
 	buildTypeScript,
 	formatSnapshot,
+	validateBrowserUrl,
 	DEFAULT_MAX_ELEMENTS,
 	HARD_CAP_MAX_ELEMENTS,
 	type SnapshotResult,
@@ -172,6 +176,20 @@ async function resolveTarget(tabId?: string): Promise<CdpTarget> {
 	return found;
 }
 
+/**
+ * App allowlist gate for browser writes (COMPUTER_USE_ALLOWED_APPS).
+ * The "window" a browser write acts on is the CDP tab, so the tab title is the
+ * matched title. When an allowlist is configured the FOREGROUND executable is
+ * also resolved (M1 F1) so `exe:`/bare entries match the real process
+ * identity — focus the browser window for those entries to pass; `title:`
+ * entries still match the tab title. Unknown/blank identities fail closed
+ * inside assertActiveAppAllowed.
+ */
+async function assertTabAllowed(tool: string, action: string | undefined, tabTitle: string | null | undefined): Promise<void> {
+	const exe = hasAppAllowlist() ? await getForegroundProcessExe() : undefined;
+	assertActiveAppAllowed(tool, action, tabTitle, exe);
+}
+
 /** Coerce unknown to string safely. */
 function toStr(v: unknown, fallback = ''): string {
 	if (v === null || v === undefined) {
@@ -262,6 +280,15 @@ export function registerBrowser(server: McpServer): void {
 					throw new Error('tab_id is required for action=\'activate\'');
 				}
 
+				// Allowlist: etkinleştirilen sekmenin başlığı biliniyor — kontrol et
+				const pages = await listPageTargets();
+				const found = pages.find((p) => p.id === tab_id);
+				if (!found) {
+					throw new Error(`Tab '${tab_id}' not found. Use browser_tabs action='list' to see available tabs.`);
+				}
+
+				await assertTabAllowed('browser_tabs', action, found.title);
+
 				const resp = await fetch(`${cdpBaseUrl()}/json/activate/${tab_id}`, {signal: AbortSignal.timeout(5_000)});
 				if (!resp.ok) {
 					throw new Error(`Failed to activate tab ${tab_id}: ${resp.status}`);
@@ -274,7 +301,12 @@ export function registerBrowser(server: McpServer): void {
 			}
 
 			// action === 'new'
-			const targetUrl = url ?? 'about:blank';
+			const safeUrl = validateBrowserUrl(url ?? 'about:blank');
+			const targetUrl = safeUrl.toString();
+
+			// Allowlist: yeni sekmenin başlığı henüz yok — fail-closed
+			await assertTabAllowed('browser_tabs', action, null);
+
 			const encoded = encodeURIComponent(targetUrl);
 			let resp: Response | undefined;
 			try {
@@ -318,10 +350,15 @@ export function registerBrowser(server: McpServer): void {
 			const {url, tab_id} = args as {url: string; tab_id?: string};
 			assertActionAllowed('browser_navigate');
 
+			// URL scheme/host allowlist (http/https; file:// opt-in; private hostlar kapalı)
+			const safeUrl = validateBrowserUrl(url);
+
 			const target = await resolveTarget(tab_id);
+			await assertTabAllowed('browser_navigate', undefined, target.title);
+
 			await cdpSend(target.webSocketDebuggerUrl, [{
 				method: 'Page.navigate',
-				params: {url},
+				params: {url: safeUrl.toString()},
 			}]);
 
 			await waitForLoad(target.webSocketDebuggerUrl);
@@ -329,7 +366,7 @@ export function registerBrowser(server: McpServer): void {
 			const title = await pageEval(target.webSocketDebuggerUrl, 'document.title');
 			const finalUrl = await pageEval(target.webSocketDebuggerUrl, 'location.href');
 
-			auditLog({tool: 'browser_navigate', outcome: 'allowed', detail: url});
+			auditLog({tool: 'browser_navigate', outcome: 'allowed', detail: safeUrl.toString()});
 			return jsonResult({url: toStr(finalUrl, url), title: toStr(title)});
 		},
 	);
@@ -400,6 +437,8 @@ export function registerBrowser(server: McpServer): void {
 			assertActionAllowed('browser_click');
 
 			const target = await resolveTarget(tab_id);
+			await assertTabAllowed('browser_click', undefined, target.title);
+
 			const script = buildClickScript(index);
 			const raw = await pageEval(target.webSocketDebuggerUrl, script);
 			const result = JSON.parse(toStr(raw, '{}')) as {ok?: boolean; error?: string};
@@ -451,6 +490,8 @@ export function registerBrowser(server: McpServer): void {
 			const doSubmit = submit === true;
 
 			const target = await resolveTarget(tab_id);
+			await assertTabAllowed('browser_type', undefined, target.title);
+
 			const script = buildTypeScript(index, text, doClear, doSubmit);
 			const raw = await pageEval(target.webSocketDebuggerUrl, script);
 			const result = JSON.parse(toStr(raw, '{}')) as {ok?: boolean; error?: string};
@@ -490,6 +531,8 @@ export function registerBrowser(server: McpServer): void {
 			}
 
 			const target = await resolveTarget(tab_id);
+			await assertTabAllowed('browser_eval', undefined, target.title);
+
 			const [res] = await cdpSend(target.webSocketDebuggerUrl, [{
 				method: 'Runtime.evaluate',
 				params: {expression, returnByValue: true, awaitPromise: true},

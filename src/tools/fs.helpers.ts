@@ -3,7 +3,7 @@
  * Bu dosya child_process/fs import ETMEZ — unit testlerde yan etki olmadan çalışır.
  */
 
-import {isAbsolute, normalize} from 'node:path';
+import {isAbsolute, join, normalize} from 'node:path';
 
 /**
  * COMPUTER_USE_ENABLE_FS=1 olup olmadığını kontrol eder.
@@ -13,9 +13,26 @@ export function isFsEnabled(env: Record<string, string | undefined>): boolean {
 }
 
 /**
+ * UNC (`\\server\share`) ve Win32 device yolları (`\\?\C:\...`) reddedilir.
+ * Bu yollar normalize edilince kök sınırlamasını atlayabilir.
+ */
+export function isUncOrDevicePath(p: string): boolean {
+	return /^[\\/]{2}/.test(p);
+}
+
+/**
+ * NTFS Alternate Data Stream (`file.txt:stream`) gösteren iki nokta var mı?
+ * Sürücü harfinin iki noktası (C:\) meşrudur ve yok sayılır.
+ */
+export function hasAdsSegment(p: string): boolean {
+	const rest = /^[a-zA-Z]:/.test(p) ? p.slice(2) : p;
+	return rest.includes(':');
+}
+
+/**
  * Verilen yolu doğrular ve normalleştirir.
  * - Mutlak yol olmalı.
- * - Null byte içermemeli.
+ * - Null byte, UNC/device yolu veya ADS içermemeli.
  * Başarılı olursa normalleştirilmiş yolu döndürür; aksi hâlde hata fırlatır.
  */
 export function validateAbsolutePath(p: string): string {
@@ -25,6 +42,14 @@ export function validateAbsolutePath(p: string): string {
 
 	if (p.includes('\0')) {
 		throw new Error('Path must not contain null bytes.');
+	}
+
+	if (isUncOrDevicePath(p)) {
+		throw new Error('UNC and Win32 device paths (\\\\server\\share, \\\\?\\...) are not allowed.');
+	}
+
+	if (hasAdsSegment(p)) {
+		throw new Error('Alternate Data Stream paths (file:stream) are not allowed.');
 	}
 
 	if (!isAbsolute(p)) {
@@ -56,4 +81,70 @@ export function isWithinRoot(candidate: string, root: string): boolean {
 	}
 
 	return c === r || c.startsWith(`${r}\\`) || c.startsWith(`${r}/`);
+}
+
+/**
+ * Yazmanın yasak olduğu kökler: denetim kaydı, makro dizini, MCP istemci
+ * yapılandırmaları ve işletim sistemi başlangıç klasörleri.
+ * `file_system` write bu yollara (ve altındaki her şeye) izin vermemeli.
+ */
+export function getWriteDenylist(
+	env: Record<string, string | undefined>,
+	homeDir: string,
+	platform: NodeJS.Platform = process.platform,
+	cwd: string = process.cwd(),
+): string[] {
+	const denied: string[] = [];
+
+	// Denetim kaydının kendisi yazılamaz (sahte kayıt üretmeyi engeller).
+	if (env.COMPUTER_USE_AUDIT_LOG) {
+		denied.push(env.COMPUTER_USE_AUDIT_LOG);
+	}
+
+	// Makro deposu kendi aracımıza ait; fs write ile üzerine yazılmamalı.
+	denied.push(env.COMPUTER_USE_MACRO_DIR ?? join(homeDir, '.computer-use-mcp', 'macros'));
+
+	// MCP istemci yapılandırmaları (ev + proje).
+	denied.push(
+		join(homeDir, '.claude'),
+		join(homeDir, '.claude.json'),
+		join(homeDir, '.config', 'claude'),
+		join(homeDir, '.cursor'),
+		join(homeDir, '.vscode'),
+		join(homeDir, '.gemini'),
+		join(homeDir, '.codex'),
+		join(homeDir, '.mcp.json'),
+		join(cwd, '.claude'),
+		join(cwd, '.mcp.json'),
+	);
+
+	if (platform === 'win32') {
+		const appData = env.APPDATA ?? join(homeDir, 'AppData', 'Roaming');
+		const programData = env.PROGRAMDATA ?? 'C:\\ProgramData';
+		denied.push(
+			join(appData, 'Claude', 'claude_desktop_config.json'),
+			join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup'),
+			join(programData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup'),
+		);
+	} else if (platform === 'darwin') {
+		denied.push(
+			join(homeDir, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json'),
+			join(homeDir, 'Library', 'LaunchAgents'),
+			join('/Library', 'LaunchAgents'),
+			join('/Library', 'LaunchDaemons'),
+		);
+	} else {
+		denied.push(
+			join(homeDir, '.config', 'autostart'),
+			join(homeDir, '.config', 'systemd', 'user'),
+			'/etc/systemd/system',
+		);
+	}
+
+	return denied;
+}
+
+/** Hedef yol yasaklı köklerden birinin içinde mi? */
+export function isWriteDenied(target: string, denylist: string[]): boolean {
+	return denylist.some((denied) => isWithinRoot(target, denied));
 }

@@ -1,7 +1,13 @@
 import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {z} from 'zod';
-import {clipboard} from '@nut-tree-fork/nut-js';
-import {assertActionAllowed, auditLog} from '../utils/guard.js';
+import {clipboard, getActiveWindow} from '@nut-tree-fork/nut-js';
+import {
+	assertActionAllowed,
+	assertActiveAppAllowed,
+	auditLog,
+	hasAppAllowlist,
+} from '../utils/guard.js';
+import {getForegroundProcessExe} from '../utils/foreground.js';
 import {jsonResult} from '../utils/response.js';
 
 export function registerClipboard(server: McpServer): void {
@@ -27,7 +33,7 @@ export function registerClipboard(server: McpServer): void {
 		'clipboard_write',
 		{
 			title: 'Clipboard Write',
-			description: 'Write text to the clipboard. STRONGLY preferred over typing for long text, multi-line text, or text with special characters/unicode — write here then paste with ctrl+v (cmd+v on macOS).',
+			description: 'Write text to the clipboard. STRONGLY preferred over typing for long text, multi-line text, or text with special characters/unicode — write here then paste with ctrl+v (cmd+v on macOS). When COMPUTER_USE_ALLOWED_APPS is set, the write is only permitted while an allowed application is focused (the paste target).',
 			inputSchema: z.object({
 				text: z.string().describe('Text to place on the clipboard'),
 			}).strict(),
@@ -37,6 +43,24 @@ export function registerClipboard(server: McpServer): void {
 			const {text} = args as {text: string};
 
 			assertActionAllowed('clipboard_write');
+
+			// Per-app allowlist gate (WS1.4): clipboard content is pasted into the
+			// focused application, so the write is treated as an input action and
+			// fails closed when the foreground app is not on the allowlist.
+			if (hasAppAllowlist()) {
+				let activeTitle: string | null = null;
+				try {
+					const activeWin = await getActiveWindow();
+					activeTitle = await activeWin.getTitle();
+				} catch {/* null on failure — assertActiveAppAllowed fails closed */}
+
+				// M1 F1: real foreground executable so `exe:`/bare entries match
+				// the process identity, not a spoofable window title. The outer
+				// hasAppAllowlist() gate above guarantees the feature is ON here.
+				const exe = await getForegroundProcessExe();
+				assertActiveAppAllowed('clipboard_write', undefined, activeTitle, exe);
+			}
+
 			await clipboard.setContent(text);
 			auditLog({tool: 'clipboard_write', outcome: 'allowed'});
 

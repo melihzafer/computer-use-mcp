@@ -6,7 +6,14 @@ import {
 	normalizeScrollAmount,
 	clampRegion,
 	parseDpiScale,
+	resolveDpiScale,
+	assertCoordInDisplayBounds,
+	capZoomOutput,
+	PNG_ENCODE_OPTIONS,
+	CAPTURE_PS_SCRIPT,
+	API_MAX_LONG_EDGE,
 } from './computer.helpers.js';
+import {PS_JSON_BEGIN, PS_JSON_END} from '../platform/win/ps.js';
 
 describe('getSizeToApiScale', () => {
 	it('returns 1 for small images', () => {
@@ -182,5 +189,190 @@ describe('parseDpiScale', () => {
 		expect(parseDpiScale('')).toBe(1);
 		expect(parseDpiScale('NaN')).toBe(1);
 		expect(parseDpiScale('Infinity')).toBe(1);
+	});
+});
+
+describe('resolveDpiScale', () => {
+	it('uses an explicit env override when valid', () => {
+		expect(resolveDpiScale('1.5', 1.25)).toBe(1.5);
+		expect(resolveDpiScale('2', 1)).toBe(2);
+	});
+
+	it('falls back to the detected display scale when the env value is invalid', () => {
+		expect(resolveDpiScale('abc', 1.25)).toBe(1.25);
+		expect(resolveDpiScale('0', 1.5)).toBe(1.5);
+		expect(resolveDpiScale('-1', 2)).toBe(2);
+	});
+
+	it('uses the detected display scale when the env var is unset or blank', () => {
+		expect(resolveDpiScale(undefined, 1.25)).toBe(1.25);
+		expect(resolveDpiScale('', 1.5)).toBe(1.5);
+		expect(resolveDpiScale('   ', 1.75)).toBe(1.75);
+	});
+
+	it('defaults to 1 when both sources are missing or invalid', () => {
+		expect(resolveDpiScale(undefined, undefined)).toBe(1);
+		expect(resolveDpiScale(undefined, 0)).toBe(1);
+		expect(resolveDpiScale(undefined, Number.NaN)).toBe(1);
+		expect(resolveDpiScale(undefined, -2)).toBe(1);
+		expect(resolveDpiScale('junk', 0)).toBe(1);
+	});
+
+	it('still honours an explicit env value of 1 (100% override on a scaled monitor)', () => {
+		expect(resolveDpiScale('1', 1.5)).toBe(1);
+	});
+});
+
+describe('assertCoordInDisplayBounds', () => {
+	const display = {id: 1, width: 1920, height: 1080};
+
+	it('accepts coordinates inside the display image bounds', () => {
+		expect(() => {
+			assertCoordInDisplayBounds([0, 0], display);
+		}).not.toThrow();
+		expect(() => {
+			assertCoordInDisplayBounds([959, 539], display);
+		}).not.toThrow();
+		expect(() => {
+			assertCoordInDisplayBounds([1919, 1079], display);
+		}).not.toThrow();
+	});
+
+	it('rejects coordinates at or beyond the image edge', () => {
+		expect(() => {
+			assertCoordInDisplayBounds([1920, 500], display);
+		}).toThrow(/outside the bounds of display 1/);
+		expect(() => {
+			assertCoordInDisplayBounds([500, 1080], display);
+		}).toThrow(/outside the bounds of display 1/);
+	});
+
+	it('rejects negative coordinates', () => {
+		expect(() => {
+			assertCoordInDisplayBounds([-1, 500], display);
+		}).toThrow(/outside the bounds of display 1/);
+		expect(() => {
+			assertCoordInDisplayBounds([500, -0.5], display);
+		}).toThrow(/outside the bounds of display 1/);
+	});
+
+	it('scales the bounds by the API downscale factor', () => {
+		// 3840x2160 → apiScale 0.5 → valid API range is [0, 1920) × [0, 1080)
+		const bigDisplay = {id: 2, width: 3840, height: 2160};
+		expect(() => {
+			assertCoordInDisplayBounds([1919, 1079], bigDisplay);
+		}).not.toThrow();
+		expect(() => {
+			assertCoordInDisplayBounds([1920, 500], bigDisplay);
+		}).toThrow(/outside the bounds of display 2/);
+	});
+
+	it('names the display and its resolution in the error', () => {
+		try {
+			assertCoordInDisplayBounds([5000, 5], display);
+			expect.fail('should have thrown');
+		} catch (err) {
+			const {message} = (err as Error);
+			expect(message).toContain('display 1');
+			expect(message).toContain('1920x1080');
+			expect(message).toContain('get_screenshot');
+		}
+	});
+});
+
+describe('capZoomOutput', () => {
+	it('passes through small images unchanged', () => {
+		expect(capZoomOutput(800, 600)).toEqual({width: 800, height: 600});
+		expect(capZoomOutput(100, 100)).toEqual({width: 100, height: 100});
+	});
+
+	it('caps the long edge at the API limit', () => {
+		const result = capZoomOutput(3136, 100);
+		expect(result).toEqual({width: API_MAX_LONG_EDGE, height: 50});
+	});
+
+	it('caps the total pixel budget without breaking aspect ratio badly', () => {
+		// 1568x1568 upscale = 2.46 MP, above the 1.15 MP budget
+		const result = capZoomOutput(1568, 1568);
+		expect(result.width).toBeLessThanOrEqual(API_MAX_LONG_EDGE);
+		expect(result.height).toBeLessThanOrEqual(API_MAX_LONG_EDGE);
+		expect(result.width * result.height).toBeLessThanOrEqual(1.15 * 1024 * 1024);
+		expect(result.width).toBe(result.height);
+	});
+
+	it('keeps extreme aspect ratios proportional', () => {
+		const result = capZoomOutput(4000, 25);
+		expect(result).toEqual({width: API_MAX_LONG_EDGE, height: 9});
+	});
+
+	it('never returns zero dimensions', () => {
+		expect(capZoomOutput(1, 1)).toEqual({width: 1, height: 1});
+		expect(capZoomOutput(0, 0)).toEqual({width: 1, height: 1});
+		expect(capZoomOutput(Number.NaN, 10)).toEqual({width: 1, height: 1});
+	});
+
+	it('applies the long-edge cap before the pixel cap', () => {
+		// 4000x2000 = 8 MP; the long-edge cap alone would leave 1.23 MP, still
+		// over the 1.15 MP budget, so the pixel cap shrinks the output further.
+		const result = capZoomOutput(4000, 2000);
+		expect(result.width).toBeLessThanOrEqual(API_MAX_LONG_EDGE);
+		expect(result.width * result.height).toBeLessThanOrEqual(1.15 * 1024 * 1024);
+		expect(result.width / result.height).toBeCloseTo(2, 0);
+	});
+});
+
+describe('PNG_ENCODE_OPTIONS', () => {
+	it('uses maximum lossless compression', () => {
+		expect(PNG_ENCODE_OPTIONS.compressionLevel).toBe(9);
+	});
+
+	it('does not request palette/quality encoding (no 256-colour quantization)', () => {
+		// WS1.4: sharp only applies `quality` to palette PNGs, which quantizes
+		// screenshots to 256 colours. Neither option may ever come back.
+		expect(Object.keys(PNG_ENCODE_OPTIONS)).toEqual(['compressionLevel']);
+		expect(PNG_ENCODE_OPTIONS).not.toHaveProperty('quality');
+		expect(PNG_ENCODE_OPTIONS).not.toHaveProperty('palette');
+	});
+});
+
+describe('CAPTURE_PS_SCRIPT (multi-monitor capture script)', () => {
+	it('is fully static: contains no dynamic template interpolation', () => {
+		// The only ${...} tokens allowed are the compile-time sentinel constants.
+		// The expected values deliberately contain template syntax, so the lint
+		// rule guarding against ACCIDENTAL template syntax is disabled here.
+		const tokens = CAPTURE_PS_SCRIPT.match(/\$\{[^}]*\}/g) ?? [];
+		// eslint-disable-next-line no-template-curly-in-string
+		expect(tokens).toEqual(['${PS_JSON_BEGIN}', '${PS_JSON_END}']);
+	});
+
+	it('receives coordinates and output path via CU_ARGS, not the script text', () => {
+		expect(CAPTURE_PS_SCRIPT).toContain('$env:CU_ARGS');
+		expect(CAPTURE_PS_SCRIPT).toContain('[int]$cuArgs[0]');
+		expect(CAPTURE_PS_SCRIPT).toContain('[int]$cuArgs[1]');
+		expect(CAPTURE_PS_SCRIPT).toContain('[int]$cuArgs[2]');
+		expect(CAPTURE_PS_SCRIPT).toContain('[int]$cuArgs[3]');
+		expect(CAPTURE_PS_SCRIPT).toContain('[string]$cuArgs[4]');
+	});
+
+	it('keeps statements on separate lines (runner sends them via -EncodedCommand)', () => {
+		// The old one-liner `powershell -Command "<joined>"` broke multi-statement
+		// scripts; the safe runner preserves newlines.
+		expect(CAPTURE_PS_SCRIPT).toMatch(/CopyFromScreen\(\$x, \$y, 0, 0, \[System\.Drawing\.Size\]::new\(\$w, \$h\)\)\n/);
+	});
+
+	it('is Per-Monitor-V2 aware with graceful fallbacks', () => {
+		expect(CAPTURE_PS_SCRIPT).toContain('SetProcessDpiAwarenessContext([IntPtr]::new(-4))');
+		expect(CAPTURE_PS_SCRIPT).toContain('SetProcessDpiAwareness(2)');
+		expect(CAPTURE_PS_SCRIPT).toContain('SetProcessDPIAware()');
+	});
+
+	it('captures in the physical coordinate space and saves as PNG', () => {
+		expect(CAPTURE_PS_SCRIPT).toContain('CopyFromScreen');
+		expect(CAPTURE_PS_SCRIPT).toContain('[System.Drawing.Imaging.ImageFormat]::Png');
+	});
+
+	it('frames its JSON output with the runner sentinels', () => {
+		expect(CAPTURE_PS_SCRIPT).toContain(`Write-Output '${PS_JSON_BEGIN}'`);
+		expect(CAPTURE_PS_SCRIPT).toContain(`Write-Output '${PS_JSON_END}'`);
 	});
 });

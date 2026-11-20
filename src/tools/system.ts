@@ -3,7 +3,7 @@ import {z} from 'zod';
 import * as os from 'node:os';
 import {screen, getActiveWindow} from '@nut-tree-fork/nut-js';
 import {
-	assertActionAllowed, auditLog, getAllowedApps, isAppAllowed,
+	assertActionAllowed, auditLog, getAllowedApps, getPolicyWarnings, isAppAllowed, isReadOnlyEnabled,
 } from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
 
@@ -45,6 +45,9 @@ export function registerSystem(server: McpServer): void {
 			const inputRestricted = allowedApps.length > 0;
 			const activeWindowAllowed = isAppAllowed(activeWindowTitle);
 
+			// Policy config hataları (bilinmeyen READONLY/BLOCKED_ACTIONS değerleri) sessizce yutulmaz.
+			const policyWarnings = getPolicyWarnings();
+
 			// Kısıtlı mod aktifken pencere izin listesinde değilse model için açıklayıcı not ekle
 			const restrictionNote = (inputRestricted && !activeWindowAllowed)
 				? `Input is currently blocked: the focused window ("${activeWindowTitle ?? 'unknown'}") is not on the allowed-apps list `
@@ -60,11 +63,12 @@ export function registerSystem(server: McpServer): void {
 				screen: {width: screenWidth, height: screenHeight},
 				active_window_title: activeWindowTitle,
 				node_version: process.version,
-				readonly_mode: process.env.COMPUTER_USE_READONLY === '1',
+				readonly_mode: isReadOnlyEnabled(),
 				blocked_actions: process.env.COMPUTER_USE_BLOCKED_ACTIONS ?? null,
 				allowed_apps: allowedApps,
 				input_restricted: inputRestricted,
 				active_window_allowed: activeWindowAllowed,
+				policy_warnings: policyWarnings,
 				...(restrictionNote !== undefined ? {note: restrictionNote} : {}),
 			});
 		},

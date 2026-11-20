@@ -3,6 +3,8 @@
  * No network imports — tamamen unit-testable.
  */
 
+import type {Readable} from 'node:stream';
+
 // ─── HTML → text ──────────────────────────────────────────────────────────────
 
 /**
@@ -171,38 +173,186 @@ const PRIVATE_V4_RANGES = [
 	'169.254.0.0/16', // link-local / cloud metadata (169.254.169.254)
 	'0.0.0.0/8', // "this network"
 	'100.64.0.0/10', // CGNAT
+	'192.0.0.0/24', // IETF protocol assignments (SSRF bypass vector)
+	'198.18.0.0/15', // RFC 2544 benchmarking (SSRF bypass vector)
+	'240.0.0.0/4', // reserved / broadcast (SSRF bypass vector)
 ];
 
+/** Tek bir IPv6 grubunu (0..0xffff) parse et; geçersizse null. */
+function parseIpv6Group(token: string): number | null {
+	if (!/^[0-9a-f]{1,4}$/.test(token)) {
+		return null;
+	}
+
+	return Number.parseInt(token, 16);
+}
+
+/** Gömülü 'a.b.c.d' kuyruğunu iki gruba çevir; geçersizse null. */
+function parseIpv4Tail(token: string): [number, number] | null {
+	const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(token);
+	if (!m) {
+		return null;
+	}
+
+	const parts = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+	if (parts.some((p) => p > 255)) {
+		return null;
+	}
+
+	return [(parts[0]! * 256) + parts[1]!, (parts[2]! * 256) + parts[3]!];
+}
+
 /**
- * True when the IP address (v4 or v6) points at loopback, private, link-local,
- * or otherwise non-public space. Used to block SSRF in web_scrape.
+ * Kolonla ayrılmış grup listesini parse et. Gömülü IPv4 kuyruğu yalnızca
+ * son parçada olabilir. Boş dize → [] (başta/sonda '::' compression).
  */
-export function isPrivateIpAddress(ip: string): boolean {
+function splitIpv6Section(text: string): number[] | null {
+	if (text.length === 0) {
+		return [];
+	}
+
+	const pieces = text.split(':');
+	const groups: number[] = [];
+	for (let i = 0; i < pieces.length; i += 1) {
+		const piece = pieces[i]!;
+		if (piece.includes('.')) {
+			if (i !== pieces.length - 1) {
+				return null; // gömülü IPv4 her zaman sondadır
+			}
+
+			const tail = parseIpv4Tail(piece);
+			if (tail === null) {
+				return null;
+			}
+
+			groups.push(tail[0], tail[1]);
+			continue;
+		}
+
+		const group = parseIpv6Group(piece);
+		if (group === null) {
+			return null;
+		}
+
+		groups.push(group);
+	}
+
+	return groups;
+}
+
+/**
+ * Bir IPv6 adresini 8 grupluk sayı listesine (her biri 0..0xffff) çözümle.
+ * '::' compression ve gömülü dotted-IPv4 kuyruklarını destekler.
+ * Geçerli bir IPv6 değilse null döner (dotted IPv4 ve hostnameler dahil).
+ */
+export function parseIpv6Groups(raw: string): number[] | null {
+	const addr = raw.trim().toLowerCase();
+	if (!addr.includes(':')) {
+		return null;
+	}
+
+	const halves = addr.split('::');
+	if (halves.length > 2) {
+		return null; // '::' en fazla bir kez
+	}
+
+	const left = splitIpv6Section(halves[0]!);
+	if (left === null) {
+		return null;
+	}
+
+	if (halves.length === 2) {
+		const right = splitIpv6Section(halves[1]!);
+		if (right === null) {
+			return null;
+		}
+
+		const total = left.length + right.length;
+		if (total > 7) {
+			return null; // '::' en az bir grubu temsil etmeli
+		}
+
+		return [...left, ...new Array<number>(8 - total).fill(0), ...right];
+	}
+
+	return left.length === 8 ? left : null;
+}
+
+const IPV4_MAPPED_PREFIX = [0, 0, 0, 0, 0, 0xffff]; // ::ffff:0:0/96
+const NAT64_PREFIX = [0x64, 0xff9b, 0, 0, 0, 0]; // 64:ff9b::/96 (well-known NAT64)
+
+function groupsHavePrefix(groups: number[], prefix: number[]): boolean {
+	return groups.slice(0, prefix.length).every((g, i) => g === prefix[i]);
+}
+
+function groupsToIpv4String(groups: number[]): string {
+	const a = Math.floor(groups[6]! / 256);
+	const b = groups[6]! % 256;
+	const c = Math.floor(groups[7]! / 256);
+	const d = groups[7]! % 256;
+	return `${a}.${b}.${c}.${d}`;
+}
+
+/**
+ * Normalize an IP literal for policy checks:
+ * - strips IPv6 brackets and zone ids, lowercases
+ * - hex/dotted IPv4-mapped IPv6 (::ffff:7f00:1, ::ffff:127.0.0.1) → dotted IPv4
+ * - NAT64 (64:ff9b::/96) → embedded dotted IPv4
+ * Everything else (public IPv6, hostnames) returns cleaned as-is.
+ */
+export function normalizeIpAddress(ip: string): string {
 	let candidate = ip.trim().toLowerCase();
 	// IPv6 köşeli parantezleri ve zone id'yi temizle
-	candidate = candidate.replace(/^\[|\]$/g, '').replace(/%.*$/, '');
+	candidate = candidate.replace(/^\[/, '').replace(/\]$/, '').replace(/%.*$/, '');
 
-	// IPv4-mapped IPv6 (::ffff:1.2.3.4)
-	const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(candidate);
-	if (mapped) {
-		candidate = mapped[1]!;
+	if (ipv4ToInt(candidate) !== null) {
+		return candidate;
 	}
+
+	const groups = parseIpv6Groups(candidate);
+	if (groups === null) {
+		return candidate;
+	}
+
+	if (groupsHavePrefix(groups, IPV4_MAPPED_PREFIX) || groupsHavePrefix(groups, NAT64_PREFIX)) {
+		return groupsToIpv4String(groups);
+	}
+
+	return candidate;
+}
+
+/**
+ * True when the IP address (v4 or v6, incl. hex-mapped and NAT64 forms) points
+ * at loopback, private, link-local, benchmarking/reserved, or otherwise
+ * non-public space. Used to block SSRF in web_scrape.
+ */
+export function isPrivateIpAddress(ip: string): boolean {
+	const candidate = normalizeIpAddress(ip);
 
 	const v4 = ipv4ToInt(candidate);
 	if (v4 !== null) {
 		return PRIVATE_V4_RANGES.some((cidr) => inCidr(v4, cidr));
 	}
 
-	// IPv6: loopback, unspecified, unique-local (fc00::/7), link-local (fe80::/10)
-	if (candidate === '::1' || candidate === '::') {
+	const groups = parseIpv6Groups(candidate);
+	if (groups === null) {
+		return false;
+	}
+
+	// ::/96 ve daha kısa ön ekler: '::', '::1' ve deprecated IPv4-compatible
+	// space (::127.0.0.1 gibi) — hiçbiri asla public değildir.
+	if (groups.slice(0, 6).every((g) => g === 0)) {
 		return true;
 	}
 
-	if (/^f[cd]/.test(candidate)) {
+	const first = groups[0]!;
+	// fc00::/7 unique-local
+	if (first >= 0xfc00 && first <= 0xfdff) {
 		return true;
 	}
 
-	if (/^fe[89ab]/.test(candidate)) {
+	// fe80::/10 link-local
+	if (first >= 0xfe80 && first <= 0xfebf) {
 		return true;
 	}
 
@@ -243,4 +393,131 @@ export function applyMaxChars(
 	}
 
 	return {text: text.slice(0, capped), truncated: true};
+}
+
+// ─── Charset decoding ─────────────────────────────────────────────────────────
+
+/**
+ * Extract the charset label from a Content-Type header value.
+ * 'text/html; charset=UTF-8' → 'UTF-8'; none → null.
+ */
+export function charsetFromContentType(contentType: string): string | null {
+	if (!contentType) {
+		return null;
+	}
+
+	const m = /charset\s*=\s*"?([\w-]+)"?/i.exec(contentType);
+	return m ? m[1]! : null;
+}
+
+/**
+ * Sniff an HTML/XML charset declaration from the first bytes of a document.
+ * `head` should be a byte-preserving (latin1) decode of roughly the first 2 KB.
+ * Recognizes <meta charset>, <meta http-equiv content> and <?xml encoding?>.
+ * Returns null when nothing recognizable is found.
+ */
+export function sniffHtmlCharset(head: string): string | null {
+	const slice = head.length > 2048 ? head.slice(0, 2048) : head;
+
+	const simple = /<meta[^>]+charset\s*=\s*["']?([\w-]+)/i.exec(slice);
+	if (simple) {
+		return simple[1]!;
+	}
+
+	const httpEquiv = /<meta[^>]+content\s*=\s*["'][^"']*charset\s*=\s*([\w-]+)/i.exec(slice);
+	if (httpEquiv) {
+		return httpEquiv[1]!;
+	}
+
+	const xmlDecl = /<\?xml[^>]+encoding\s*=\s*["']([\w-]+)/i.exec(slice);
+	if (xmlDecl) {
+		return xmlDecl[1]!;
+	}
+
+	return null;
+}
+
+/**
+ * Decide the charset to decode a body with:
+ * Content-Type header wins, else the HTML sniff, else UTF-8 (per WHATWG).
+ */
+export function resolveCharset(contentType: string, head: string): string {
+	const fromHeader = charsetFromContentType(contentType);
+	if (fromHeader !== null) {
+		return fromHeader;
+	}
+
+	const sniffed = sniffHtmlCharset(head);
+	if (sniffed !== null) {
+		return sniffed;
+	}
+
+	return 'utf-8';
+}
+
+/**
+ * Decode body bytes with the given charset label. Unknown/invalid labels
+ * fall back to UTF-8 (TextDecoder throws RangeError on bad labels).
+ * The BOM is consumed by TextDecoder; invalid sequences become U+FFFD.
+ */
+export function decodeBodyBytes(bytes: Uint8Array, charset: string): string {
+	try {
+		return new TextDecoder(charset, {fatal: false}).decode(bytes);
+	} catch {
+		return new TextDecoder('utf-8', {fatal: false}).decode(bytes);
+	}
+}
+
+// ─── Byte-capped body reading ──────────────────────────────────────────────────
+
+/** Hard cap on downloaded bytes per page — response streaming never exceeds this. */
+export const MAX_DOWNLOAD_BYTES = 2_000_000;
+
+/**
+ * Read a response body stream, accumulating at most `cap` bytes.
+ * Returns the capped bytes (exactly `cap` when truncated) and whether the
+ * stream was cut short. The stream is always destroyed before returning.
+ */
+export async function readBodyCapped(stream: Readable, cap: number): Promise<{bytes: Uint8Array; truncated: boolean}> {
+	return new Promise((resolve, reject) => {
+		const chunks: Uint8Array[] = [];
+		let total = 0;
+		let truncated = false;
+
+		const finish = (err?: Error): void => {
+			try {
+				stream.destroy();
+			} catch {
+				// already destroyed — sorun değil
+			}
+
+			if (err) {
+				reject(err);
+				return;
+			}
+
+			const all = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
+			resolve({bytes: truncated ? all.subarray(0, cap) : all, truncated});
+		};
+
+		stream.on('data', (chunk: Buffer) => {
+			if (truncated) {
+				return;
+			}
+
+			const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+			chunks.push(piece);
+			total += piece.length;
+			if (total >= cap) {
+				truncated = true;
+				finish();
+			}
+		});
+		stream.on('end', () => {
+			finish();
+		});
+		stream.on('error', (err: Error) => {
+			finish(err);
+		});
+	});
 }

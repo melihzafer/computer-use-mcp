@@ -1,3 +1,4 @@
+import {readFileSync} from 'node:fs';
 import {describe, it, expect} from 'vitest';
 import {
 	sanitizeMacroName,
@@ -8,6 +9,11 @@ import {
 	parseRecorderLines,
 	eventsToActions,
 	buildRecorderScript,
+	isRecordingEnabled,
+	RECORDING_ENABLE_ENV,
+	clampRecordingDurationMs,
+	MAX_RECORDING_DURATION_MS,
+	resolveUniqueMacroName,
 	type Macro,
 	type RawEvent,
 } from './macros.helpers.js';
@@ -484,42 +490,122 @@ describe('eventsToActions', () => {
 // ─── buildRecorderScript ──────────────────────────────────────────────────────
 
 describe('buildRecorderScript', () => {
-	it('returns a non-empty string', () => {
-		const script = buildRecorderScript('C:\\events.jsonl', 'C:\\stop', false);
+	it('returns a non-empty STATIC string with no arguments', () => {
+		const script = buildRecorderScript();
 		expect(typeof script).toBe('string');
 		expect(script.length).toBeGreaterThan(100);
+		// Dinamik değerler betik metnine interpolate edilmez
+		expect(script).not.toContain('${');
 	});
 
-	it('includes the events file path', () => {
-		const script = buildRecorderScript('C:\\my\\events.jsonl', 'C:\\stop', false);
-		expect(script).toContain('my');
+	it('reads all runtime values from CU_ARGS (base64 JSON)', () => {
+		const script = buildRecorderScript();
+		expect(script).toContain('$env:CU_ARGS');
+		expect(script).toContain('FromBase64String');
+		expect(script).toContain('ConvertFrom-Json');
+		expect(script).toContain('$cfg.eventsFile');
+		expect(script).toContain('$cfg.sentinelFile');
+		expect(script).toContain('$cfg.captureMoves');
+		expect(script).toContain('$cfg.maxDurationMs');
+		expect(script).toContain('$cfg.targetPid');
 	});
 
-	it('includes the sentinel file path', () => {
-		const script = buildRecorderScript('C:\\events.jsonl', 'C:\\sentinel\\stop.txt', false);
-		expect(script).toContain('sentinel');
+	it('scopes capture to the active app (foreground PID check)', () => {
+		const script = buildRecorderScript();
+		expect(script).toContain('GetForegroundWindow');
+		expect(script).toContain('GetWindowThreadProcessId');
+		expect(script).toContain('Test-TargetFocus');
 	});
 
-	it('includes mouse_move code when captureMoves is true', () => {
-		const script = buildRecorderScript('events', 'stop', true);
+	it('enforces a maximum duration inside the script', () => {
+		const script = buildRecorderScript();
+		expect(script).toContain('$deadline');
+		expect(script).toContain('AddMilliseconds');
+		expect(script).toContain('(Get-Date) -ge $deadline');
+	});
+
+	it('supports mouse_move capture at runtime without interpolating it', () => {
+		const script = buildRecorderScript();
+		expect(script).toContain('if ($captureMoves)');
 		expect(script).toContain('mouse_move');
 	});
 
-	it('omits mouse_move capture when captureMoves is false', () => {
-		const script = buildRecorderScript('events', 'stop', false);
-		// capture_moves=false yorumunu içermeli; mouse_move capture kodu olmamalı
-		expect(script).toContain('capture_moves=false');
-	});
-
-	it('includes left_click and right_click capture code', () => {
-		const script = buildRecorderScript('events', 'stop', false);
+	it('includes click and key capture code, but no screenshot capture', () => {
+		const script = buildRecorderScript();
 		expect(script).toContain('left_click');
 		expect(script).toContain('right_click');
+		expect(script).toContain('keydown');
+		expect(script).not.toContain('CopyFromScreen');
+		expect(script).not.toMatch(/screenshot/i);
+	});
+});
+
+// ─── recording policy ─────────────────────────────────────────────────────────
+
+describe('isRecordingEnabled', () => {
+	it('is enabled only by the exact value "1"', () => {
+		expect(RECORDING_ENABLE_ENV).toBe('COMPUTER_USE_ENABLE_RECORDING');
+		expect(isRecordingEnabled('1')).toBe(true);
+		expect(isRecordingEnabled('0')).toBe(false);
+		expect(isRecordingEnabled('true')).toBe(false);
+		expect(isRecordingEnabled(undefined)).toBe(false);
+		expect(isRecordingEnabled(' 1 ')).toBe(false);
+	});
+});
+
+describe('clampRecordingDurationMs', () => {
+	it('defaults to the hard maximum for missing/invalid values', () => {
+		expect(clampRecordingDurationMs(undefined)).toBe(MAX_RECORDING_DURATION_MS);
+		expect(clampRecordingDurationMs(Number.NaN)).toBe(MAX_RECORDING_DURATION_MS);
+		expect(clampRecordingDurationMs(-5)).toBe(MAX_RECORDING_DURATION_MS);
+		expect(clampRecordingDurationMs(0)).toBe(MAX_RECORDING_DURATION_MS);
 	});
 
-	it('handles paths with single quotes safely', () => {
-		// Tek tırnak kaçırma: '' şeklinde PowerShell'de güvenli
-		const script = buildRecorderScript('C:\\user\'s\\events', 'stop', false);
-		expect(script).toContain('\'\'');
+	it('caps requested durations at 5 minutes', () => {
+		expect(clampRecordingDurationMs(60_000)).toBe(60_000);
+		expect(clampRecordingDurationMs(MAX_RECORDING_DURATION_MS * 10)).toBe(MAX_RECORDING_DURATION_MS);
+	});
+
+	it('floors fractional values', () => {
+		expect(clampRecordingDurationMs(1234.9)).toBe(1234);
+	});
+});
+
+describe('resolveUniqueMacroName', () => {
+	it('keeps the original name when no file exists', () => {
+		expect(resolveUniqueMacroName('login', () => false)).toEqual({name: 'login', suffix: 0});
+	});
+
+	it('adds -2, -3 ... suffix instead of overwriting', () => {
+		const taken = new Set(['login', 'login-2']);
+		const result = resolveUniqueMacroName('login', (name) => taken.has(name));
+		expect(result).toEqual({name: 'login-3', suffix: 3});
+	});
+
+	it('skips gaps and handles many collisions', () => {
+		const taken = new Set(['flow', 'flow-2', 'flow-4']);
+		expect(resolveUniqueMacroName('flow', (name) => taken.has(name)).name).toBe('flow-3');
+	});
+});
+
+// ─── Kayıt bildirimleri attribution (M1 F6) ───────────────────────────────────
+
+describe('record notifications carry attribution (M1 F6)', () => {
+	const source = readFileSync(new URL('./macros.ts', import.meta.url), 'utf8');
+
+	it('imports attributedTitle from notify.js', () => {
+		expect(source).toContain('attributedTitle} from \'./notify.js\'');
+	});
+
+	it('wraps EVERY showNotification title with attributedTitle()', () => {
+		// F6: record_start/record_stop bildirimleri artık "Computer Use MCP:"
+		// önekini taşır — showNotification attribution eklemez, çağıran ekler.
+		// Her çağrının İLK argümanı attributedTitle(...) ile sarılı olmalı.
+		const calls = [...source.matchAll(/showNotification\(\s*([^,\n]+?),/g)];
+		expect(calls.length).toBeGreaterThanOrEqual(2);
+
+		for (const call of calls) {
+			expect(call[1]).toMatch(/^attributedTitle\(/);
+		}
 	});
 });

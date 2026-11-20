@@ -1,23 +1,34 @@
 import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
-import {execFile} from 'node:child_process';
-import {promisify} from 'node:util';
 import {z} from 'zod';
+import {runPowerShellJson} from '../platform/win/ps.js';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
 
-const execFileAsync = promisify(execFile);
+/** Tüm bildirimlerin başına konan attribution öneki. */
+export const NOTIFY_ATTRIBUTION = 'Computer Use MCP:';
 
-/** Toast bildirimi için PowerShell WinRT scripti. */
-function buildToastScript(title: string, message: string): string {
-	// Tek tırnak kaçış: ' → ''
-	const safeTitle = title.replace(/'/g, '\'\'');
-	const safeMessage = message.replace(/'/g, '\'\'');
+/** Başlığa attribution öneki ekler (boş başlık güvenli şekilde ele alınır). */
+export function attributedTitle(title: string): string {
+	const trimmed = typeof title === 'string' ? title.trim() : '';
+	return trimmed === '' ? NOTIFY_ATTRIBUTION : `${NOTIFY_ATTRIBUTION} ${trimmed}`;
+}
 
-	// ocr.ts'teki WinRT yükleme kalıbını takip et
-	return `
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
+/** STATIC WinRT toast script — başlık/mesaj CU_ARGS ile gelir. */
+const TOAST_SCRIPT = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$cuArgs = @()
+if ($env:CU_ARGS) {
+    $parsed = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($env:CU_ARGS)) | ConvertFrom-Json
+    $cuArgs = @($parsed)
+}
+try {
+    $req = $cuArgs[0]
+    $titleText = [string]$req.title
+    $messageText = [string]$req.message
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
 
-$helperSource = @"
+    $helperSource = @"
 using System;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading.Tasks;
@@ -28,68 +39,111 @@ public static class WinRTHelper2 {
     }
 }
 "@
+    try {
+        Add-Type -TypeDefinition $helperSource -Language CSharp -IgnoreWarnings -ErrorAction Stop 2>$null
+    } catch { }
+
+    [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+    [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+
+    $template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(
+        [Windows.UI.Notifications.ToastTemplateType]::ToastText02
+    )
+
+    $toastXml = [xml]$template.GetXml()
+    $toastXml.toast.visual.binding.text[0].InnerText = $titleText
+    $toastXml.toast.visual.binding.text[1].InnerText = $messageText
+
+    $finalXml = [Windows.Data.Xml.Dom.XmlDocument]::new()
+    $finalXml.LoadXml($toastXml.OuterXml)
+
+    $toast = [Windows.UI.Notifications.ToastNotification]::new($finalXml)
+    $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('computer-use-mcp')
+    $notifier.Show($toast)
+    $payload = [pscustomobject]@{ ok = $true }
+} catch {
+    $payload = [pscustomobject]@{ ok = $false; error = $_.Exception.Message }
+}
+Write-Output '<<CU_PS_JSON_BEGIN_V1>>'
+Write-Output (ConvertTo-Json $payload -Compress -Depth 5)
+Write-Output '<<CU_PS_JSON_END_V1>>'
+`;
+
+/** STATIC NotifyIcon balloon fallback — başlık/mesaj CU_ARGS ile gelir. */
+const BALLOON_SCRIPT = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$cuArgs = @()
+if ($env:CU_ARGS) {
+    $parsed = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($env:CU_ARGS)) | ConvertFrom-Json
+    $cuArgs = @($parsed)
+}
 try {
-    Add-Type -TypeDefinition $helperSource -Language CSharp -IgnoreWarnings -ErrorAction Stop 2>$null
-} catch { }
-
-[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
-
-$template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(
-    [Windows.UI.Notifications.ToastTemplateType]::ToastText02
-)
-
-$toastXml = [xml]$template.GetXml()
-$toastXml.toast.visual.binding.text[0].InnerText = '${safeTitle}'
-$toastXml.toast.visual.binding.text[1].InnerText = '${safeMessage}'
-
-$finalXml = [Windows.Data.Xml.Dom.XmlDocument]::new()
-$finalXml.LoadXml($toastXml.OuterXml)
-
-$toast = [Windows.UI.Notifications.ToastNotification]::new($finalXml)
-$notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('computer-use-mcp')
-$notifier.Show($toast)
-Write-Output (ConvertTo-Json @{ ok = $true } -Compress)
-`;
+    $req = $cuArgs[0]
+    $titleText = [string]$req.title
+    $messageText = [string]$req.message
+    Add-Type -AssemblyName System.Windows.Forms
+    $notify = [System.Windows.Forms.NotifyIcon]::new()
+    $notify.Icon = [System.Drawing.SystemIcons]::Information
+    $notify.Visible = $true
+    $notify.ShowBalloonTip(5000, $titleText, $messageText, [System.Windows.Forms.ToolTipIcon]::Info)
+    Start-Sleep -Seconds 1
+    $notify.Dispose()
+    $payload = [pscustomobject]@{ ok = $true }
+} catch {
+    $payload = [pscustomobject]@{ ok = $false; error = $_.Exception.Message }
 }
-
-/** Yedek: System.Windows.Forms.NotifyIcon balon bildirimi. */
-function buildBalloonScript(title: string, message: string): string {
-	const safeTitle = title.replace(/'/g, '\'\'');
-	const safeMessage = message.replace(/'/g, '\'\'');
-
-	return `
-Add-Type -AssemblyName System.Windows.Forms
-$notify = [System.Windows.Forms.NotifyIcon]::new()
-$notify.Icon = [System.Drawing.SystemIcons]::Information
-$notify.Visible = $true
-$notify.ShowBalloonTip(5000, '${safeTitle}', '${safeMessage}', [System.Windows.Forms.ToolTipIcon]::Info)
-Start-Sleep -Seconds 1
-$notify.Dispose()
-Write-Output (ConvertTo-Json @{ ok = $true } -Compress)
+Write-Output '<<CU_PS_JSON_BEGIN_V1>>'
+Write-Output (ConvertTo-Json $payload -Compress -Depth 5)
+Write-Output '<<CU_PS_JSON_END_V1>>'
 `;
-}
 
-async function runScript(script: string): Promise<{ok: boolean; error?: string}> {
+export type NotifyResult = {
+	ok: boolean;
+	method?: 'toast' | 'balloon';
+	note?: string;
+};
+
+async function runNotifyScript(script: string, title: string, message: string): Promise<{ok: boolean; error?: string}> {
 	try {
-		const {stdout} = await execFileAsync(
-			'powershell.exe',
-			['-NoProfile', '-NonInteractive', '-STA', '-Command', script],
-			{maxBuffer: 4 * 1024 * 1024, timeout: 10_000, windowsHide: true},
-		);
-		const raw = (stdout ?? '').trim();
-		let parsed: Record<string, unknown> = {ok: true};
-		try {
-			parsed = JSON.parse(raw) as Record<string, unknown>;
-		} catch {
-			// Çıktı parse edilemese de başarılı say
-		}
-
-		return {ok: parsed.ok !== false};
+		const payload = await runPowerShellJson<{ok?: boolean; error?: string}>(script, [{title, message}]);
+		return {ok: payload?.ok !== false};
 	} catch (err: unknown) {
 		const msg = err instanceof Error ? err.message : String(err);
 		return {ok: false, error: msg};
 	}
+}
+
+/**
+ * Masaüstü bildirimi gösterir. Attribution eklemeyi KAPSAZ — çağıranlar
+ * `attributedTitle()` ile başlığı hazırlamalıdır (notify aracı bunu yapar).
+ * record_start / record_stop gibi diğer WS1.3 araçları da bunu kullanır.
+ */
+export async function showNotification(title: string, message: string): Promise<NotifyResult> {
+	if (process.platform !== 'win32') {
+		return {
+			ok: false,
+			note: 'Desktop notifications are currently only supported on Windows (uses Windows.UI.Notifications WinRT API). On other platforms, display the message text directly.',
+		};
+	}
+
+	const toastResult = await runNotifyScript(TOAST_SCRIPT, title, message);
+	if (toastResult.ok) {
+		return {ok: true, method: 'toast'};
+	}
+
+	const balloonResult = await runNotifyScript(BALLOON_SCRIPT, title, message);
+	if (balloonResult.ok) {
+		return {ok: true, method: 'balloon'};
+	}
+
+	return {
+		ok: false,
+		note: `Toast failed: ${toastResult.error ?? 'unknown'}. `
+			+ `Balloon also failed: ${balloonResult.error ?? 'unknown'}. `
+			+ 'The notification could not be shown. '
+			+ 'Ensure the server has a desktop session (not headless) and Windows notifications are enabled.',
+	};
 }
 
 export function registerNotify(server: McpServer): void {
@@ -99,6 +153,7 @@ export function registerNotify(server: McpServer): void {
 			title: 'Send Notification',
 			description:
 				'Show a desktop notification (toast) on Windows. '
+				+ 'The title is prefixed with "Computer Use MCP:" for attribution. '
 				+ 'Falls back to a tray balloon if the toast API is unavailable. '
 				+ 'Windows only.',
 			inputSchema: z.object({
@@ -112,36 +167,13 @@ export function registerNotify(server: McpServer): void {
 
 			assertActionAllowed('notify');
 
-			// Windows dışında nazik hata dön
-			if (process.platform !== 'win32') {
-				return jsonResult({
-					ok: false,
-					note: 'Desktop notifications are currently only supported on Windows (uses Windows.UI.Notifications WinRT API). On other platforms, display the message text directly.',
-				});
-			}
-
-			// Toast dene
-			const toastResult = await runScript(buildToastScript(title, message));
-			if (toastResult.ok) {
+			const result = await showNotification(attributedTitle(title), message);
+			if (result.ok) {
 				auditLog({tool: 'notify', outcome: 'allowed', detail: title.slice(0, 100)});
-				return jsonResult({ok: true, method: 'toast'});
+				return jsonResult({ok: true, method: result.method});
 			}
 
-			// Balon yedek
-			const balloonResult = await runScript(buildBalloonScript(title, message));
-			if (balloonResult.ok) {
-				auditLog({tool: 'notify', outcome: 'allowed', detail: title.slice(0, 100)});
-				return jsonResult({ok: true, method: 'balloon'});
-			}
-
-			return jsonResult({
-				ok: false,
-				note:
-					`Toast failed: ${toastResult.error ?? 'unknown'}. `
-					+ `Balloon also failed: ${balloonResult.error ?? 'unknown'}. `
-					+ 'The notification could not be shown. '
-					+ 'Ensure the server has a desktop session (not headless) and Windows notifications are enabled.',
-			});
+			return jsonResult({ok: false, note: result.note});
 		},
 	);
 }

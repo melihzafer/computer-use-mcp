@@ -102,4 +102,51 @@ describe('toKeys', () => {
 	it('should handle fn key', () => {
 		expect(toKeys('fn')).toEqual([Key.Fn]);
 	});
+
+	it('should handle the apostrophe alias for the quote key', () => {
+		expect(toKeys('apostrophe')).toEqual([Key.Quote]);
+		expect(toKeys('Apostrophe')).toEqual([Key.Quote]);
+	});
+
+	it('should handle AltGr (X11 Alt_R)', () => {
+		expect(toKeys('altgr')).toEqual([Key.RightAlt]);
+		expect(toKeys('Alt_Gr')).toEqual([Key.RightAlt]);
+		expect(toKeys('ctrl+altgr+a')).toEqual([Key.LeftControl, Key.RightAlt, Key.A]);
+	});
+
+	it('should handle the Clear key', () => {
+		expect(toKeys('clear')).toEqual([Key.Clear]);
+	});
+
+	it('should handle volume aliases', () => {
+		expect(toKeys('volume_mute')).toEqual([Key.AudioMute]);
+		expect(toKeys('volume_down')).toEqual([Key.AudioVolDown]);
+		expect(toKeys('volume_up')).toEqual([Key.AudioVolUp]);
+	});
+
+	it('should handle the remaining media keys', () => {
+		expect(toKeys('audio_rewind')).toEqual([Key.AudioRewind]);
+		expect(toKeys('audio_forward')).toEqual([Key.AudioForward]);
+		expect(toKeys('audio_repeat')).toEqual([Key.AudioRepeat]);
+		expect(toKeys('audio_random')).toEqual([Key.AudioRandom]);
+	});
+
+	it('should handle XF86 keysym spellings case-insensitively', () => {
+		expect(toKeys('XF86AudioPlay')).toEqual([Key.AudioPlay]);
+		expect(toKeys('XF86AudioPause')).toEqual([Key.AudioPause]);
+		expect(toKeys('XF86AudioStop')).toEqual([Key.AudioStop]);
+		expect(toKeys('XF86AudioPrev')).toEqual([Key.AudioPrev]);
+		expect(toKeys('XF86AudioNext')).toEqual([Key.AudioNext]);
+		expect(toKeys('XF86AudioMute')).toEqual([Key.AudioMute]);
+		expect(toKeys('XF86AudioRaiseVolume')).toEqual([Key.AudioVolUp]);
+		expect(toKeys('XF86AudioLowerVolume')).toEqual([Key.AudioVolDown]);
+		expect(toKeys('XF86AudioRewind')).toEqual([Key.AudioRewind]);
+		expect(toKeys('XF86AudioForward')).toEqual([Key.AudioForward]);
+		expect(toKeys('XF86AudioRepeat')).toEqual([Key.AudioRepeat]);
+		expect(toKeys('XF86AudioRandom')).toEqual([Key.AudioRandom]);
+	});
+
+	it('should combine XF86 keys with modifiers', () => {
+		expect(toKeys('ctrl+XF86AudioNext')).toEqual([Key.LeftControl, Key.AudioNext]);
+	});
 });
