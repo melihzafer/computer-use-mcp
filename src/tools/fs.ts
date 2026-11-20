@@ -7,10 +7,11 @@ import {
 	join, dirname, basename, resolve,
 } from 'node:path';
 import {z} from 'zod';
-import {assertActionAllowed, auditLog} from '../utils/guard.js';
+import {assertActionAllowed, auditLog, getAuditLogPath} from '../utils/guard.js';
+import {fencedJsonResult, sanitizeUntrustedText} from '../safety/untrusted.js';
 import {jsonResult} from '../utils/response.js';
 import {
-	isFsEnabled, validateAbsolutePath, clampMaxBytes, isWithinRoot, getWriteDenylist, isWriteDenied,
+	isFsEnabled, validateAbsolutePath, clampMaxBytes, isWithinRoot, getWriteDenylist, isWriteDenied, isAuditPathDenied,
 } from './fs.helpers.js';
 
 type DirEntry = {
@@ -260,9 +261,14 @@ export function registerFileSystem(server: McpServer): void {
 					auditLog({
 						tool: 'file_system', action, outcome: 'allowed', detail: normalizedPath.slice(0, 200),
 					});
-					return jsonResult({
-						path: normalizedPath, content: text, bytes_read: Math.min(bytesRead, maxB), truncated,
-					});
+					// M6: dosya içeriği güvenilmeyen metindir — fence içinde döner,
+					// gizli kalıntılar redakte edilir; structuredContent şeması aynı kalır.
+					return fencedJsonResult({
+						path: normalizedPath,
+						content: sanitizeUntrustedText(text),
+						bytes_read: Math.min(bytesRead, maxB),
+						truncated,
+					}, 'file_system:read');
 				} catch (err: unknown) {
 					const msg = err instanceof Error ? err.message : String(err);
 					throw new Error(`file_system read failed for "${normalizedPath}": ${msg}`);
@@ -341,7 +347,12 @@ export function registerFileSystem(server: McpServer): void {
 					process.env as Record<string, string | undefined>,
 					homedir(),
 				);
-				if (isWriteDenied(normalizedPath, denylist) || (realTarget && isWriteDenied(realTarget, denylist))) {
+				// M6: ETKİN denetim kaydı yolu (env YA policy dosyası) ve döndürülmüş
+				// audit.log.N kardeşleri de yazılamaz — kayıt geçmişi değiştirilemez.
+				const auditLogPath = getAuditLogPath();
+				if (isWriteDenied(normalizedPath, denylist)
+					|| isAuditPathDenied(normalizedPath, auditLogPath)
+					|| (realTarget && (isWriteDenied(realTarget, denylist) || isAuditPathDenied(realTarget, auditLogPath)))) {
 					auditLog({
 						tool: 'file_system', action, outcome: 'blocked',
 						detail: `write-denylist: ${normalizedPath.slice(0, 200)}`,

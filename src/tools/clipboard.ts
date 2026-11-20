@@ -9,6 +9,7 @@ import {
 } from '../utils/guard.js';
 import {getForegroundProcessExe} from '../utils/foreground.js';
 import {jsonResult} from '../utils/response.js';
+import {fencedJsonResult, sanitizeUntrustedText} from '../safety/untrusted.js';
 
 export function registerClipboard(server: McpServer): void {
 	// ─── clipboard_read ────────────────────────────────────────────────────────
@@ -24,7 +25,10 @@ export function registerClipboard(server: McpServer): void {
 			assertActionAllowed('clipboard_read');
 			const text = await clipboard.getContent();
 			auditLog({tool: 'clipboard_read', outcome: 'allowed'});
-			return jsonResult({text});
+			// M6: pano içeriği herhangi bir kaynaktan gelebilir — güvenilmeyen
+			// metin olarak fence'lenir, olası gizli kalıntılar redakte edilir.
+			// Şema aynı kalır: {text: string}.
+			return fencedJsonResult({text: sanitizeUntrustedText(text)}, 'clipboard_read');
 		},
 	);
 

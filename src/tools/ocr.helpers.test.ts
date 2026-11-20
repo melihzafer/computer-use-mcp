@@ -131,9 +131,31 @@ describe('mapOcrLinesToApi', () => {
 			text: 'Hello',
 			coordinate: [75, 120],
 			box: [55, 110, 40, 20],
+			// Windows satırı güven bildirmez — şema yine de null taşır.
+			confidence: null,
 		}]);
 		expect(mapped.line_count).toBe(1);
 		expect(mapped.note).toBeUndefined();
+	});
+
+	it('carries the engine-reported line confidence through the mapping', () => {
+		// Deep (chrome) satırları motorun değerini aynen taşırlar; değer
+		// bildirmeyen satırlar (windows) null'a normalize olur.
+		const lines: OcrLineRaw[] = [
+			{
+				text: 'dense', x: 0, y: 0, width: 40, height: 10, confidence: 0.87,
+			},
+			{
+				text: 'no report', x: 0, y: 10, width: 40, height: 10,
+			},
+			{
+				text: 'explicit null', x: 0, y: 20, width: 40, height: 10, confidence: null,
+			},
+		];
+		const mapped = mapOcrLinesToApi(lines, 0, 0, 1, 300);
+		expect(mapped.lines.map((line) => line.confidence)).toEqual([0.87, null, null]);
+		// Kutu/koordinat eşlemesi confidenceten bağımsız kalır.
+		expect(mapped.lines[0]).toMatchObject({text: 'dense', coordinate: [20, 5], box: [0, 0, 40, 10]});
 	});
 
 	it('caps at maxLines and reports the dropped lines in the note', () => {

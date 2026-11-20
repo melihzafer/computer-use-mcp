@@ -41,12 +41,12 @@
  * profiles now enforce the tier gates (network/shell/fs/recording/browser)
  * that v1 only checked inside the gated tools themselves.
  */
-import {appendFileSync} from 'node:fs';
 import {TOOL_CATALOG} from '../core/catalog.js';
 import {toolError} from '../core/errors.js';
 import type {ActionTier, PolicyConfig, ToolCatalogEntry} from '../core/types.js';
 import {loadPolicy} from '../policy/engine.js';
 import {isActionAllowed} from '../policy/target.js';
+import {appendAuditRecord} from '../audit/writer.js';
 
 export type GuardEvent = {
 	tool: string;
@@ -214,20 +214,29 @@ export function getPolicyErrors(): string[] {
 /**
  * Append a JSONL audit record when the effective policy configures an
  * audit log path (COMPUTER_USE_AUDIT_LOG passthrough or the policy file's
- * auditLog). Auditing must never block or fail the actual action, so
- * errors are swallowed.
+ * auditLog). Thin delegate over the M6 audit writer (audit/writer.ts):
+ *
+ * - `best-effort` (default): the record is queued and written
+ *   asynchronously; write failures are swallowed and never fail the
+ *   action (v1 parity).
+ * - `required` (COMPUTER_USE_AUDIT_MODE=required or the policy file's
+ *   auditMode): the record is written synchronously and an unwritable or
+ *   unconfigured log THROWS — the action being audited is refused (fail
+ *   closed, nothing silently dropped).
  */
 export function auditLog(event: GuardEvent): void {
-	const path = loadPolicy().policy.auditLog;
-	if (!path) {
-		return;
-	}
+	const {auditLog: path, auditMode} = loadPolicy().policy;
+	appendAuditRecord(path, event, auditMode);
+}
 
-	try {
-		appendFileSync(path, `${JSON.stringify({ts: new Date().toISOString(), ...event})}\n`);
-	} catch {
-		// Audit hatası asla aksiyonu engellememeli
-	}
+/**
+ * The effective audit log path (COMPUTER_USE_AUDIT_LOG or the policy
+ * file's auditLog; undefined when no audit log is configured). Used by
+ * the file_system write gate to keep the log — and its rotated
+ * `audit.log.N` siblings — off the writable surface.
+ */
+export function getAuditLogPath(): string | undefined {
+	return loadPolicy().policy.auditLog;
 }
 
 // ─── Action enforcement (engine + catalog tiers) ─────────────────────────────

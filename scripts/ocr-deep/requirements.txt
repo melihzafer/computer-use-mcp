@@ -1,0 +1,8 @@
+# Deep OCR Python dependencies (see README.md for the full install walkthrough).
+#
+# clv-locro wraps Chrome's Screen AI engine (chrome_screen_ai.dll) via ctypes;
+# it requires Python 3.12+. Install into a dedicated virtual environment:
+#   py -3.14 -m venv .venv-ocr
+#   .venv-ocr\Scripts\pip install -r scripts/ocr-deep/requirements.txt
+git+https://github.com/sergiocorreia/clv-locro.git
+Pillow

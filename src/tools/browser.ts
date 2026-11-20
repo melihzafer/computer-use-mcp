@@ -6,11 +6,13 @@ import {
 } from '../utils/guard.js';
 import {getForegroundProcessExe} from '../utils/foreground.js';
 import {jsonResult} from '../utils/response.js';
+import {fenceUntrusted} from '../safety/untrusted.js';
 import {
 	buildSnapshotScript,
 	buildClickScript,
 	buildTypeScript,
 	formatSnapshot,
+	sanitizeSnapshotResult,
 	validateBrowserUrl,
 	DEFAULT_MAX_ELEMENTS,
 	HARD_CAP_MAX_ELEMENTS,
@@ -407,12 +409,15 @@ export function registerBrowser(server: McpServer): void {
 				throw new Error(`Snapshot error: ${parsed.error}`);
 			}
 
-			const formatted = formatSnapshot(parsed);
+			// M6: sayfa bu dizgilerin hepsini yazdı — listing fence içinde döner,
+			// structuredContent kopyası sanitise edilir; şema aynı kalır.
+			const sanitized = sanitizeSnapshotResult(parsed);
+			const formatted = formatSnapshot(sanitized);
 			auditLog({tool: 'browser_snapshot', outcome: 'allowed', detail: target.url});
 
 			return {
-				content: [{type: 'text' as const, text: formatted}],
-				structuredContent: parsed,
+				content: [{type: 'text' as const, text: fenceUntrusted(formatted, 'browser_snapshot')}],
+				structuredContent: sanitized,
 			};
 		},
 	);

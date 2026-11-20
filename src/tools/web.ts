@@ -6,7 +6,7 @@ import {request as httpRequest} from 'node:http';
 import {request as httpsRequest} from 'node:https';
 import {z} from 'zod';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
-import {jsonResult} from '../utils/response.js';
+import {fencedJsonResult, sanitizeUntrustedField, sanitizeUntrustedText} from '../safety/untrusted.js';
 import {
 	applyMaxChars,
 	decodeBodyBytes,
@@ -265,12 +265,15 @@ export function registerWebScrape(server: McpServer): void {
 
 			auditLog({tool: 'web_scrape', outcome: 'allowed', detail: finalUrl});
 
-			return jsonResult({
+			// M6: kazınmış sayfa metni saldırgan kontrollüdür — fence içinde döner,
+			// gizli kalıntılar redakte edilir, başlık tek satırlık alan olarak
+			// sanitise edilir. structuredContent şeması aynı kalır.
+			return fencedJsonResult({
 				url: finalUrl,
-				title,
-				text,
+				title: sanitizeUntrustedField(title),
+				text: sanitizeUntrustedText(text),
 				truncated,
-			});
+			}, 'web_scrape');
 		},
 	);
 }

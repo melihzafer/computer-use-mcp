@@ -17,6 +17,11 @@
  * skip steps it knows cannot fit the budget. Time comes from an injectable
  * `clock` so tests never depend on real timers.
  *
+ * M6 adds the operator's e-stop as a THIRD stop source: an optional
+ * `checkpoint` hook that `throwIfAborted()` runs FIRST — before the
+ * signal and the deadline — so an engaged e-stop is always the reported
+ * stop cause instead of losing a classification race.
+ *
  * Framework-free: imports nothing.
  */
 
@@ -31,6 +36,15 @@ export type RunControlOptions = {
 	signal?: AbortSignal | undefined;
 	/** Millisecond clock for the deadline; defaults to `Date.now`. */
 	clock?: (() => number) | undefined;
+	/**
+	 * E-stop checkpoint (M6): called FIRST inside
+	 * {@link RunControl.throwIfAborted}, before the abort signal and the
+	 * deadline, so an engaged operator stop is always the reported cause.
+	 * A checkpoint that throws (an EstopError from the process e-stop)
+	 * stops the run before any later check can race it; absent = no
+	 * e-stop hook, the historical two-signal behaviour.
+	 */
+	checkpoint?: (() => void) | undefined;
 };
 
 /** The cooperative stop/checkpoint surface handed to a multi-step runner. */
@@ -43,6 +57,8 @@ export type RunControl = {
 	readonly deadlineAt: number | undefined;
 	/**
 	 * Stop check. Throws when the run must not continue:
+	 * - the e-stop checkpoint, if any, ran FIRST and may throw its own
+	 *   stop error (an engaged operator halt wins every race);
 	 * - the signal aborted → the signal's reason (a defensive default
 	 *   when the host never set one);
 	 * - the deadline, if any, expired → {@link DeadlineExceededError}.
@@ -86,7 +102,7 @@ function abortReason(signal: AbortSignal): unknown {
  */
 export function createRunControl(options: RunControlOptions = {}): RunControl {
 	const clock = options.clock ?? Date.now;
-	const {deadlineMs} = options;
+	const {deadlineMs, checkpoint} = options;
 	if (deadlineMs !== undefined && (!Number.isFinite(deadlineMs) || deadlineMs < 0)) {
 		throw new TypeError(`createRunControl: deadlineMs must be a finite number of at least zero, got ${String(deadlineMs)}`);
 	}
@@ -100,6 +116,11 @@ export function createRunControl(options: RunControlOptions = {}): RunControl {
 		startedAt,
 		deadlineAt,
 		throwIfAborted(): void {
+			// The e-stop checkpoint runs FIRST: an engaged operator stop
+			// must be the reported cause, never a racing host abort or a
+			// deadline. A throwing checkpoint ends the run right here.
+			checkpoint?.();
+
 			if (signal?.aborted === true) {
 				throw abortReason(signal);
 			}

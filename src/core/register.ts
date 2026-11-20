@@ -14,11 +14,14 @@
  *   title/description, merges the four MCP hints with any caller hints
  *   (the catalog wins on all four), and hands the caller's input schema to
  *   the SDK untouched.
- * - The wrapped handler routes every call through the confirm-broker option
- *   (an always-allow stub until M6 — v1 parity), maps thrown or returned
- *   `ToolError`s to compact `isError` results, and compactifies plain-object
- *   returns. A handler that built a full `CallToolResult` gets it back
- *   unchanged — no double encoding.
+ * - The wrapped handler guards every call (M6): the per-tier rate limiter
+ *   first (when one is installed), then the confirm broker — the default
+ *   is the real M6 broker from safety/confirm.ts (policy-driven
+ *   elicitation, fail closed), with the v1 all-allow stub still
+ *   injectable for tests. The wrapper maps verdicts to compact
+ *   `isError` results, maps thrown or returned `ToolError`s the same
+ *   way, and compactifies plain-object returns. A handler that built a
+ *   full `CallToolResult` gets it back unchanged — no double encoding.
  *
  * Framework-light: no zod (the caller's schema is passed through, only its
  * SDK type alias is referenced), no catalog import, no env or fs access.
@@ -28,15 +31,26 @@ import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import type {AnySchema, ZodRawShapeCompat} from '@modelcontextprotocol/sdk/server/zod-compat.js';
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
 import {isToolEnabled} from '../policy/target.js';
+import {
+	createConfirmBroker, type ConfirmGrants, elicitationSurfaceOf, type ConfirmFn,
+} from '../safety/confirm.js';
+import {type RateLimitDecision, type RateLimiter, rateLimitTierFor} from '../safety/rateLimit.js';
 import {isToolError, toToolErrorResult, toolError} from './errors.js';
 import type {
+	ActionTier,
 	JsonObject,
 	McpToolAnnotations,
 	Platform,
 	PolicyConfig,
 	ToolCatalogEntry,
-	ToolName,
 } from './types.js';
+
+// The confirm contract lives in safety/confirm.ts since M6 (the broker
+// owns the verdict shape); re-exported here so the registration surface
+// keeps its historical one-stop import point.
+export type {
+	ConfirmDenialCode, ConfirmFn, ConfirmRequest, ConfirmVerdict,
+} from '../safety/confirm.js';
 
 // ─── Registration inputs the catalog cannot supply ───────────────────────────
 
@@ -56,28 +70,11 @@ export type ToolInputSchema = ZodRawShapeCompat | AnySchema;
  */
 export type CatalogToolHandler = (args: Record<string, unknown>, extra: unknown) => unknown;
 
-/** What the confirm broker is asked about one call (M6 replaces the stub). */
-export type ConfirmRequest = {
-	/** Catalogued tool being called. */
-	tool: ToolName;
-	/** The call's `action` argument, when the tool has one. */
-	action?: string | undefined;
-};
-
-/** Broker verdict: only `allow` lets the call run. */
-export type ConfirmVerdict = {
-	allow: boolean;
-	/** Human-readable denial reason, surfaced as the error hint. */
-	reason?: string | undefined;
-};
-
-/** Consent broker (M6): receives every call's tool + action and decides. */
-export type ConfirmFn = (request: ConfirmRequest) => Promise<ConfirmVerdict>;
-
 /**
- * v1-parity stub: every call is allowed, matching today's no-confirmation
- * behaviour until the M6 broker arrives. The wrapper always consults the
- * broker, so M6 only swaps this default for a deciding implementation.
+ * v1-parity stub: every call is allowed, matching the pre-M6
+ * no-confirmation behaviour. The wrapper consults it only when it is
+ * explicitly injected ({@link CatalogToolRegistrationOptions.confirm});
+ * the M6 default is the real broker from safety/confirm.ts.
  */
 export const allowAllConfirm: ConfirmFn = async () => ({allow: true});
 
@@ -91,8 +88,25 @@ export type CatalogToolRegistrationOptions = {
 	inputSchema: ToolInputSchema;
 	/** Extra annotation hints; the catalog wins on the four MCP hint keys. */
 	annotations?: McpToolAnnotations | undefined;
-	/** Consent broker; {@link allowAllConfirm} (v1 parity) until M6. */
+	/**
+	 * Consent broker override (tests inject {@link allowAllConfirm} or a
+	 * scripted verdict). Default since M6: the real broker
+	 * (safety/confirm.ts) driven by `policy.confirmMode` and the
+	 * registration `server`'s elicitation surface.
+	 */
 	confirm?: ConfirmFn | undefined;
+	/**
+	 * Grant store the default broker remembers in; share one instance
+	 * across registrations to share grants. A fresh per-tool store when
+	 * absent (production always routes through the proxy, which owns one
+	 * store per server).
+	 */
+	grants?: ConfirmGrants | undefined;
+	/**
+	 * Per-tier token buckets consumed before the handler; absent = v1
+	 * parity (no limits). Share one instance across registrations.
+	 */
+	rateLimiter?: RateLimiter | undefined;
 };
 
 // ─── Visibility ────────────────────────────────────────────────────────────────
@@ -159,37 +173,84 @@ function mergeAnnotations(caller: McpToolAnnotations | undefined, catalog: McpTo
 // ─── The interceptor ────────────────────────────────────────────────────────────
 
 /**
- * Wrap a catalogued handler. Per call:
+ * The action's policy tier for one call: the explicit `action` row when
+ * the catalog has one, else the reserved `'*'` row. `undefined` on
+ * catalog drift — the rate limiter then skips the call (it is a safety
+ * net; the confirm broker and the call-time guard stay the boundaries).
+ */
+function actionTierOf(entry: ToolCatalogEntry, action: string | undefined): ActionTier | undefined {
+	return (action === undefined ? undefined : entry.actionTiers[action]) ?? entry.actionTiers['*'];
+}
+
+/**
+ * The retry hint for a throttled call: concrete wait when the bucket
+ * reports one, a general refill note otherwise.
+ */
+function rateLimitHint(decision: RateLimitDecision): string {
+	if (decision.retryAfterMs === undefined) {
+		return 'The tier budget refills over time; retry later or continue with other work first.';
+	}
+
+	const seconds = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
+	return `Wait about ${seconds}s and retry, or continue with actions in other tiers; the budget refills over time.`;
+}
+
+/**
+ * Wrap a catalogued handler. Per call, all inside one protective
+ * try/catch so a guard failure can never throw past the wrapper:
  *
- * 1. Confirm broker — always consulted (M6 swaps the stub for a real
- *    decision; today every verdict is allow, v1 parity). A denial becomes
- *    a `CONFIRM_REQUIRED` error result and the handler never runs.
- * 2. The handler itself; a returned `ToolError` maps exactly like a
+ * 1. Rate limiter (when one is installed): the call's tier bucket is
+ *    consumed BEFORE anything runs; an over-budget call becomes a
+ *    `POLICY_DENIED` result with a retry hint and the handler never
+ *    runs. Tiers without a bucket (browser/registry/process/recording)
+ *    and an absent limiter allow freely — v1 parity.
+ * 2. Confirm broker: a denial becomes a `CONFIRM_REQUIRED` result (or
+ *    `POLICY_DENIED` when the verdict says the policy refused) and the
+ *    handler never runs.
+ * 3. The handler itself; a returned `ToolError` maps exactly like a
  *    thrown one.
- * 3. Failures map through `toToolErrorResult`: `ToolError`s keep their
- *    code/hint/suggestedNext, anything else becomes `INTERNAL` with fixed
- *    copy — never a stack.
- * 4. Normal results: a full `CallToolResult` passes through untouched;
+ * 4. Any failure (broker, limiter, handler) maps through
+ *    `toToolErrorResult`: `ToolError`s keep their code/hint/
+ *    suggestedNext, anything else becomes `INTERNAL` with fixed copy —
+ *    never a stack, and never an accidental allow.
+ * 5. Normal results: a full `CallToolResult` passes through untouched;
  *    plain data becomes compact JSON.
  */
 function wrapCataloguedHandler(
 	entry: ToolCatalogEntry,
 	handler: CatalogToolHandler,
 	confirm: ConfirmFn,
+	rateLimiter: RateLimiter | undefined,
 ): (args: Record<string, unknown>, extra: unknown) => Promise<CallToolResult> {
 	return async (args: Record<string, unknown>, extra: unknown): Promise<CallToolResult> => {
 		const action = typeof args.action === 'string' ? args.action : undefined;
-		const verdict = await confirm({tool: entry.name, action});
-		if (!verdict.allow) {
-			const target = action === undefined ? `'${entry.name}'` : `'${entry.name}:${action}'`;
-			return toToolErrorResult(toolError(
-				'CONFIRM_REQUIRED',
-				`${target} needs user confirmation, which was not granted.`,
-				{hint: verdict.reason},
-			));
-		}
+		const target = action === undefined ? `'${entry.name}'` : `'${entry.name}:${action}'`;
 
 		try {
+			if (rateLimiter !== undefined) {
+				const tier = actionTierOf(entry, action);
+				const limitTier = tier === undefined ? undefined : rateLimitTierFor(tier);
+				if (limitTier !== undefined) {
+					const decision = rateLimiter.tryConsume(limitTier);
+					if (!decision.allowed) {
+						return toToolErrorResult(toolError(
+							'POLICY_DENIED',
+							`${target} is over the '${limitTier}' action-tier rate budget for this server.`,
+							{hint: rateLimitHint(decision)},
+						));
+					}
+				}
+			}
+
+			const verdict = await confirm({tool: entry.name, action, args});
+			if (!verdict.allow) {
+				const code = verdict.code ?? 'CONFIRM_REQUIRED';
+				const message = code === 'POLICY_DENIED'
+					? `${target} was denied by the effective policy.`
+					: `${target} needs user confirmation, which was not granted.`;
+				return toToolErrorResult(toolError(code, message, {hint: verdict.reason}));
+			}
+
 			const result = await handler(args, extra);
 			if (isToolError(result)) {
 				return toToolErrorResult(result);
@@ -209,6 +270,11 @@ function wrapCataloguedHandler(
  * Visible entries register with the catalog's title/description, the
  * merged four-hint annotations (catalog wins) and the caller's untouched
  * input schema.
+ *
+ * Call-time guards since M6: the optional per-tier rate limiter, and the
+ * confirm broker — `options.confirm` when injected, else the real M6
+ * broker bound to `policy.confirmMode`, the registration server's
+ * elicitation surface and the shared (or a fresh) grant store.
  */
 export function registerCataloguedTool(
 	server: McpServer,
@@ -220,6 +286,12 @@ export function registerCataloguedTool(
 		return;
 	}
 
+	const confirm = options.confirm ?? createConfirmBroker({
+		server: elicitationSurfaceOf(server),
+		policy: options.policy,
+		grants: options.grants,
+	});
+
 	server.registerTool(
 		entry.name,
 		{
@@ -228,6 +300,6 @@ export function registerCataloguedTool(
 			annotations: mergeAnnotations(options.annotations, entry.annotations),
 			inputSchema: options.inputSchema,
 		},
-		wrapCataloguedHandler(entry, handler, options.confirm ?? allowAllConfirm),
+		wrapCataloguedHandler(entry, handler, confirm, options.rateLimiter),
 	);
 }

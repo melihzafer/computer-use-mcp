@@ -9,7 +9,8 @@
  *   guard (assertActionAllowed + the per-app allowlist: the foreground
  *     gate for input actions, the M4.4 window-at-point gate for
  *     coordinate-based input)
- *     → e-stop checkpoint (a no-op hook until the e-stop milestone lands)
+ *     → e-stop checkpoint (the process estop; a no-op until serve arms
+ *       it — an engaged stop refuses the action as POLICY_DENIED)
  *     → InputLock.runExclusive for input actions
  *     → PlatformBackend (injectable; production wires the lazy nut
  *       augmentation below)
@@ -48,6 +49,7 @@ import {computePresetSize, encodeCapture, isLegacyCaptureEnabled} from '../core/
 import {InputLock} from '../core/inputLock.js';
 import {desktopToImage, imageToDesktop, type Frame} from '../core/screenspace.js';
 import {FrameStore} from '../core/session.js';
+import {EstopError, getProcessEstop} from '../safety/estop.js';
 import type {
 	CaptureOptions, CaptureResult, DisplayInfo, MouseButton, PlatformPoint,
 } from '../platform/backend.js';
@@ -195,9 +197,11 @@ export type ComputerExecutorDeps = {
 	/** Injectable wait; default: `timers/promises` setTimeout. */
 	sleep?: ((ms: number) => Promise<void>) | undefined;
 	/**
-	 * E-stop checkpoint (no-op hook): consulted after the guard, before the
-	 * lock. The e-stop milestone swaps this for a throwing implementation;
-	 * tests inject their own to verify nothing runs past a stop.
+	 * E-stop checkpoint (M6): consulted after the guard, before the lock.
+	 * The process executor wires the process estop's checkpoint (a no-op
+	 * until serve arms it); an {@link EstopError} it throws converts to a
+	 * POLICY_DENIED {@link ToolError} at this action boundary. Tests
+	 * inject their own to verify nothing runs past a stop.
 	 */
 	eStopCheckpoint?: (() => void | Promise<void>) | undefined;
 };
@@ -288,8 +292,26 @@ export class ComputerExecutor {
 		// 1. Global action allowlist / read-only guard
 		assertActionAllowed('computer', action);
 
-		// 2. E-stop checkpoint — no-op hook until the e-stop milestone
-		await this.eStopCheckpoint();
+		// 2. E-stop checkpoint — the action boundary (M6): an engaged stop
+		// refuses the call as a POLICY_DENIED ToolError. The message never
+		// coaches file manipulation — resuming is the operator's job
+		// (`estop resume`), not the model's.
+		try {
+			await this.eStopCheckpoint();
+		} catch (err) {
+			if (err instanceof EstopError) {
+				auditLog({
+					tool: 'computer',
+					action,
+					outcome: 'blocked',
+					detail: `e-stop engaged by ${err.stop.source}`,
+				});
+				// eslint-disable-next-line @typescript-eslint/only-throw-error
+				throw toolError('POLICY_DENIED', estopDeniedMessage(err));
+			}
+
+			throw err;
+		}
 
 		// 3. Per-app allowlist gate (input actions only, zero-overhead when off)
 		if (!READ_ONLY_ACTIONS.has(action)) {
@@ -1228,6 +1250,19 @@ function clampNumber(value: number, min: number, max: number): number {
 	return Math.min(Math.max(value, min), max);
 }
 
+/**
+ * The POLICY_DENIED message for an engaged e-stop (M6): names the trigger,
+ * tells the model not to retry, and points at the USER as the only one who
+ * can resume — deliberately no stop-file coaching (deleting the stop file
+ * does not resume anyway; renaming it is the operator's `estop resume`).
+ */
+function estopDeniedMessage(error: EstopError): string {
+	const {stop} = error;
+	const trigger = stop.detail === undefined ? stop.source : `${stop.source} (${stop.detail})`;
+	return `E-stop engaged by ${trigger}: the operator halted this server, so this action was refused. `
+		+ 'Do not retry; ask the user to resume the server when they are ready.';
+}
+
 /** Parse a frame's display id back into a capture displayId; undefined = primary. */
 function parseDisplayId(displayId: string): number | undefined {
 	const parsed = Number.parseInt(displayId, 10);
@@ -1550,12 +1585,20 @@ let defaultExecutorPromise: Promise<ComputerExecutor> | undefined;
 
 /**
  * The process-wide executor: constructed on first use over the production
- * backend, with the default frame store, input lock, clock and sleep. M3.6
- * consumers (forms, macros) keep using {@link executeComputerAction}; tests
- * and the batch inject their own instances.
+ * backend, with the default frame store, input lock, clock and sleep, and
+ * the PROCESS e-stop as its action-boundary checkpoint (M6) — fetched per
+ * call so an `installProcessEstop` replacement applies immediately; the
+ * unarmed placeholder before serve arms it is a no-op. M3.6 consumers
+ * (forms, macros) keep using {@link executeComputerAction}; tests and the
+ * batch inject their own instances.
  */
 export async function getComputerExecutor(): Promise<ComputerExecutor> {
-	defaultExecutorPromise ??= getProductionBackend().then((backend) => new ComputerExecutor({backend}));
+	defaultExecutorPromise ??= getProductionBackend().then((backend) => new ComputerExecutor({
+		backend,
+		eStopCheckpoint() {
+			getProcessEstop().checkpoint();
+		},
+	}));
 	return defaultExecutorPromise;
 }
 

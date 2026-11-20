@@ -6,6 +6,7 @@ import {join} from 'node:path';
 import {
 	afterEach, beforeEach, describe, expect, it,
 } from 'vitest';
+import {flushAuditLog} from '../audit/writer.js';
 import {isToolError, type ToolError} from '../core/errors.js';
 import {
 	getAllowedApps, hasAppAllowlist, isAppAllowed, assertActiveAppAllowed, assertPointAppAllowed,
@@ -15,6 +16,7 @@ import {
 const ENV_KEYS = [
 	'COMPUTER_USE_ALLOWED_APPS',
 	'COMPUTER_USE_AUDIT_LOG',
+	'COMPUTER_USE_AUDIT_MODE',
 ] as const;
 
 type EnvSnapshot = Partial<Record<(typeof ENV_KEYS)[number], string | undefined>>;
@@ -57,6 +59,7 @@ describe('getAllowedApps', () => {
 		envSnap = snapshotEnv();
 		delete process.env.COMPUTER_USE_ALLOWED_APPS;
 		delete process.env.COMPUTER_USE_AUDIT_LOG;
+		delete process.env.COMPUTER_USE_AUDIT_MODE;
 	});
 
 	afterEach(() => {
@@ -108,6 +111,7 @@ describe('isAppAllowed', () => {
 		envSnap = snapshotEnv();
 		delete process.env.COMPUTER_USE_ALLOWED_APPS;
 		delete process.env.COMPUTER_USE_AUDIT_LOG;
+		delete process.env.COMPUTER_USE_AUDIT_MODE;
 	});
 
 	afterEach(() => {
@@ -235,9 +239,11 @@ describe('assertActiveAppAllowed', () => {
 		envSnap = snapshotEnv();
 		delete process.env.COMPUTER_USE_ALLOWED_APPS;
 		delete process.env.COMPUTER_USE_AUDIT_LOG;
+		delete process.env.COMPUTER_USE_AUDIT_MODE;
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		await flushAuditLog();
 		restoreEnv(envSnap);
 		for (const f of tempFiles) {
 			try {
@@ -359,7 +365,7 @@ describe('assertActiveAppAllowed', () => {
 
 	// Audit log — blocked event written
 	describe('audit log — blocked', () => {
-		it('appends a JSONL record with outcome \'blocked\' when app is not allowed', () => {
+		it('appends a JSONL record with outcome \'blocked\' when app is not allowed', async () => {
 			const logPath = tmpLogPath();
 			tempFiles.push(logPath);
 			process.env.COMPUTER_USE_ALLOWED_APPS = 'notepad';
@@ -371,6 +377,8 @@ describe('assertActiveAppAllowed', () => {
 				// beklenen hata
 			}
 
+			await flushAuditLog();
+
 			expect(existsSync(logPath)).toBe(true);
 			const content = readFileSync(logPath, 'utf8').trim();
 			const record = JSON.parse(content) as Record<string, unknown>;
@@ -381,7 +389,7 @@ describe('assertActiveAppAllowed', () => {
 			expect((record.detail as string).toLowerCase()).toContain('google chrome');
 		});
 
-		it('appends a JSONL record when title is null (fail-closed block)', () => {
+		it('appends a JSONL record when title is null (fail-closed block)', async () => {
 			const logPath = tmpLogPath();
 			tempFiles.push(logPath);
 			process.env.COMPUTER_USE_ALLOWED_APPS = 'notepad';
@@ -393,12 +401,14 @@ describe('assertActiveAppAllowed', () => {
 				// beklenen hata
 			}
 
+			await flushAuditLog();
+
 			expect(existsSync(logPath)).toBe(true);
 			const record = JSON.parse(readFileSync(logPath, 'utf8').trim()) as Record<string, unknown>;
 			expect(record.outcome).toBe('blocked');
 		});
 
-		it('audit record is valid JSON with a ts field', () => {
+		it('audit record is valid JSON with a ts field', async () => {
 			const logPath = tmpLogPath();
 			tempFiles.push(logPath);
 			process.env.COMPUTER_USE_ALLOWED_APPS = 'notepad';
@@ -410,6 +420,8 @@ describe('assertActiveAppAllowed', () => {
 				// beklenen hata
 			}
 
+			await flushAuditLog();
+
 			const record = JSON.parse(readFileSync(logPath, 'utf8').trim()) as Record<string, unknown>;
 			expect(record).toHaveProperty('ts');
 			expect(() => new Date(record.ts as string)).not.toThrow();
@@ -418,13 +430,15 @@ describe('assertActiveAppAllowed', () => {
 
 	// Audit log — no blocked record when allowed or feature off
 	describe('audit log — no blocked record when allowed', () => {
-		it('does NOT write a blocked record when title is on the allowlist', () => {
+		it('does NOT write a blocked record when title is on the allowlist', async () => {
 			const logPath = tmpLogPath();
 			tempFiles.push(logPath);
 			process.env.COMPUTER_USE_ALLOWED_APPS = 'notepad';
 			process.env.COMPUTER_USE_AUDIT_LOG = logPath;
 
 			assertActiveAppAllowed('computer', 'left_click', 'Untitled - Notepad');
+
+			await flushAuditLog();
 
 			// Dosya oluşmamalı (blocked kaydı yok)
 			if (existsSync(logPath)) {
@@ -439,13 +453,15 @@ describe('assertActiveAppAllowed', () => {
 			// Herhangi bir throw da olmamış olmalı
 		});
 
-		it('does NOT write a blocked record when feature is off', () => {
+		it('does NOT write a blocked record when feature is off', async () => {
 			const logPath = tmpLogPath();
 			tempFiles.push(logPath);
 			// Allowlist ayarlı değil
 			process.env.COMPUTER_USE_AUDIT_LOG = logPath;
 
 			assertActiveAppAllowed('computer', 'left_click', 'Google Chrome');
+
+			await flushAuditLog();
 
 			// Dosya oluşmamalı
 			if (existsSync(logPath)) {
@@ -469,6 +485,7 @@ describe('executable identity matching (M1 F1)', () => {
 		envSnap = snapshotEnv();
 		delete process.env.COMPUTER_USE_ALLOWED_APPS;
 		delete process.env.COMPUTER_USE_AUDIT_LOG;
+		delete process.env.COMPUTER_USE_AUDIT_MODE;
 	});
 
 	afterEach(() => {
@@ -568,9 +585,11 @@ describe('assertPointAppAllowed (M4.4 point allowlist)', () => {
 		envSnap = snapshotEnv();
 		delete process.env.COMPUTER_USE_ALLOWED_APPS;
 		delete process.env.COMPUTER_USE_AUDIT_LOG;
+		delete process.env.COMPUTER_USE_AUDIT_MODE;
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		await flushAuditLog();
 		restoreEnv(envSnap);
 		for (const file of tempFiles) {
 			try {
@@ -716,7 +735,7 @@ describe('assertPointAppAllowed (M4.4 point allowlist)', () => {
 
 	// Audit — reddedilen nokta kaydı
 	describe('audit log — blocked point', () => {
-		it('appends a JSONL record naming the denied point window', () => {
+		it('appends a JSONL record naming the denied point window', async () => {
 			const logPath = tmpLogPath();
 			tempFiles.push(logPath);
 			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:notepad';
@@ -725,6 +744,8 @@ describe('assertPointAppAllowed (M4.4 point allowlist)', () => {
 			expectPointDenied(() => {
 				assertPointAppAllowed('computer', 'left_click', 'Google Chrome', 'chrome.exe');
 			});
+
+			await flushAuditLog();
 
 			expect(existsSync(logPath)).toBe(true);
 			const record = JSON.parse(readFileSync(logPath, 'utf8').trim()) as Record<string, unknown>;
@@ -736,7 +757,7 @@ describe('assertPointAppAllowed (M4.4 point allowlist)', () => {
 			expect(detail).toContain('chrome.exe');
 		});
 
-		it('appends a blocked record for the unknown-identity denial too', () => {
+		it('appends a blocked record for the unknown-identity denial too', async () => {
 			const logPath = tmpLogPath();
 			tempFiles.push(logPath);
 			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:notepad';
@@ -746,18 +767,22 @@ describe('assertPointAppAllowed (M4.4 point allowlist)', () => {
 				assertPointAppAllowed('computer', 'type', 'Some Window', undefined);
 			});
 
+			await flushAuditLog();
+
 			const record = JSON.parse(readFileSync(logPath, 'utf8').trim()) as Record<string, unknown>;
 			expect(record.outcome).toBe('blocked');
 			expect(record.action).toBe('type');
 		});
 
-		it('writes NO blocked record when the point app is allowed', () => {
+		it('writes NO blocked record when the point app is allowed', async () => {
 			const logPath = tmpLogPath();
 			tempFiles.push(logPath);
 			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:notepad';
 			process.env.COMPUTER_USE_AUDIT_LOG = logPath;
 
 			assertPointAppAllowed('computer', 'left_click', 'Untitled - Notepad', 'notepad.exe');
+
+			await flushAuditLog();
 
 			expect(existsSync(logPath)).toBe(false);
 		});

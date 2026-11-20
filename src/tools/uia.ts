@@ -3,6 +3,7 @@ import {z} from 'zod';
 import {screen} from '@nut-tree-fork/nut-js';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
+import {fencedJsonResult, sanitizeUntrustedField} from '../safety/untrusted.js';
 import {deriveDpiScale, physicalScreenshotFrame} from './screenspace.helpers.js';
 import {PowerShellError, runPowerShellJson} from '../platform/win/ps.js';
 import {isSidecarTransportFailure, perception} from '../platform/win/perceptionClient.js';
@@ -14,7 +15,27 @@ import {
 	toProcessedElement,
 	sidecarElementsToRaw,
 	DEFAULT_CONTROL_TYPES,
+	type ProcessedElement,
 } from './uia.helpers.js';
+
+/**
+ * M6: işlenmiş elemanın güvenilmeyen dizgilerini (isim, automation_id,
+ * control_type — hepsi ekranı kontrol eden uygulamanın yazdığı metin) tek
+ * satırlık alan olarak sanitise et. Koordinat/enabled sunucu üretimlidir.
+ */
+function sanitizeProcessedElement(el: ProcessedElement): ProcessedElement {
+	return {
+		...el,
+		name: sanitizeUntrustedField(el.name),
+		control_type: sanitizeUntrustedField(el.control_type),
+		...(el.automation_id !== undefined ? {automation_id: sanitizeUntrustedField(el.automation_id)} : {}),
+	};
+}
+
+/** M6: pencere başlığı ekran içeriğidir — null korumalı sanitise. */
+function sanitizeWindowTitle(title: string | null): string | null {
+	return title === null ? null : sanitizeUntrustedField(title);
+}
 
 export function registerUia(server: McpServer): void {
 	server.registerTool(
@@ -94,20 +115,23 @@ export function registerUia(server: McpServer): void {
 				auditLog({tool: 'list_ui_elements', outcome: 'allowed'});
 
 				if (elements.length === 0) {
-					return jsonResult({
-						window_title: value.windowTitle,
+					// M6: başlık hâlâ gerçek ekran içeriği — boş liste bile fence içinde.
+					return fencedJsonResult({
+						window_title: sanitizeWindowTitle(value.windowTitle),
 						element_count: 0,
 						elements: [],
 						note: 'No matching UI elements found. Try: (1) use list_windows to verify the window title and pass it as the title parameter; (2) broaden control_types; (3) use get_screenshot from the computer tool to see the current screen.',
-					});
+					}, 'list_ui_elements');
 				}
 
-				return jsonResult({
-					window_title: value.windowTitle,
+				// M6: eleman listesi güvenilmeyen metindir — fence içinde döner,
+				// structuredContent kopyası sanitise edilir; şema aynı kalır.
+				return fencedJsonResult({
+					window_title: sanitizeWindowTitle(value.windowTitle),
 					element_count: elements.length,
-					elements,
+					elements: elements.map(sanitizeProcessedElement),
 					note: 'Coordinates are in the same space as screenshots — pass them to the computer tool\'s left_click. Verify with a screenshot after the first click on DPI-scaled or multi-monitor displays.',
-				});
+				}, 'list_ui_elements');
 			}
 
 			// Soft başlık hatası — M1 betiğinin Error yolunun karşılığı.
@@ -187,20 +211,23 @@ export function registerUia(server: McpServer): void {
 				const noElementsNote = errorMsg
 					? `PowerShell reported: ${errorMsg}. `
 					: '';
-				return jsonResult({
-					window_title: parsed.WindowTitle ?? null,
+				// M6: PowerShell yolu da aynı sözleşmeye tabi — başlık gerçek
+				// ekran içeriği olduğu sürece fence içinde döner.
+				return fencedJsonResult({
+					window_title: sanitizeWindowTitle(parsed.WindowTitle ?? null),
 					element_count: 0,
 					elements: [],
 					note: `${noElementsNote}No matching UI elements found. Try: (1) use list_windows to verify the window title and pass it as the title parameter; (2) broaden control_types; (3) use get_screenshot from the computer tool to see the current screen.`,
-				});
+				}, 'list_ui_elements');
 			}
 
-			return jsonResult({
-				window_title: parsed.WindowTitle ?? null,
+			// M6: iki arka uçtan gelen başarı şekli bayt düzeyinde aynıdır.
+			return fencedJsonResult({
+				window_title: sanitizeWindowTitle(parsed.WindowTitle ?? null),
 				element_count: elements.length,
-				elements,
+				elements: elements.map(sanitizeProcessedElement),
 				note: 'Coordinates are in the same space as screenshots — pass them to the computer tool\'s left_click. Verify with a screenshot after the first click on DPI-scaled or multi-monitor displays.',
-			});
+			}, 'list_ui_elements');
 		},
 	);
 }

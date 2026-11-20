@@ -21,6 +21,12 @@ export type OcrLineRaw = {
 	y: number;
 	width: number;
 	height: number;
+	/**
+	 * Engine-reported line confidence in [0, 1]; absent (or null) when the
+	 * engine reports none — the Windows engine never does, the deep chrome
+	 * engine always does. `mapOcrLinesToApi` normalises absence to null.
+	 */
+	confidence?: number | null;
 };
 
 export type OcrResult = {
@@ -104,6 +110,8 @@ export type OcrOutputLine = {
 	text: string;
 	coordinate: [number, number];
 	box: [number, number, number, number];
+	/** null when the engine reports no confidence (windows); the engine's value otherwise. */
+	confidence?: number | null;
 };
 
 /** Result of {@link mapOcrLinesToApi}. */
@@ -118,8 +126,9 @@ export type MappedOcrLines = {
 /**
  * Map recognized OCR lines (pixels of the OCR input image — the cropped
  * capture) into API-image space, capping at `maxLines`. Shared by the M1
- * PowerShell pipeline and the M5a sidecar pipeline so both produce exactly
- * the same output rows: text, center coordinate, box.
+ * PowerShell pipeline, the M5a sidecar pipeline and the deep (chrome)
+ * pipeline so all three produce exactly the same output rows: text, center
+ * coordinate, box, confidence (null when the engine reports none).
  */
 export function mapOcrLinesToApi(
 	lines: readonly OcrLineRaw[],
@@ -142,6 +151,8 @@ export function mapOcrLinesToApi(
 			text: line.text,
 			coordinate: center,
 			box: [apiBox.x, apiBox.y, apiBox.width, apiBox.height] as [number, number, number, number],
+			// Windows satırları güven bildirmez → null; deep satırları motor değeri.
+			confidence: line.confidence ?? null,
 		};
 	});
 

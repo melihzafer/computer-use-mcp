@@ -6,6 +6,7 @@ import {join} from 'node:path';
 import {
 	afterEach, beforeEach, describe, expect, it,
 } from 'vitest';
+import {flushAuditLog} from '../audit/writer.js';
 import {assertActionAllowed, auditLog} from './guard.js';
 
 // Yedeklenen env değerlerini saklayan yardımcı
@@ -13,6 +14,7 @@ const ENV_KEYS = [
 	'COMPUTER_USE_READONLY',
 	'COMPUTER_USE_BLOCKED_ACTIONS',
 	'COMPUTER_USE_AUDIT_LOG',
+	'COMPUTER_USE_AUDIT_MODE',
 ] as const;
 
 type EnvSnapshot = Partial<Record<(typeof ENV_KEYS)[number], string | undefined>>;
@@ -54,6 +56,7 @@ describe('assertActionAllowed', () => {
 		delete process.env.COMPUTER_USE_READONLY;
 		delete process.env.COMPUTER_USE_BLOCKED_ACTIONS;
 		delete process.env.COMPUTER_USE_AUDIT_LOG;
+		delete process.env.COMPUTER_USE_AUDIT_MODE;
 	});
 
 	afterEach(() => {
@@ -193,9 +196,11 @@ describe('auditLog', () => {
 		delete process.env.COMPUTER_USE_READONLY;
 		delete process.env.COMPUTER_USE_BLOCKED_ACTIONS;
 		delete process.env.COMPUTER_USE_AUDIT_LOG;
+		delete process.env.COMPUTER_USE_AUDIT_MODE;
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		await flushAuditLog();
 		restoreEnv(envSnap);
 		// Geçici dosyaları temizle
 		for (const f of tempFiles) {
@@ -211,12 +216,13 @@ describe('auditLog', () => {
 		tempFiles.length = 0;
 	});
 
-	it('writes a parseable JSONL line with ts, tool, and outcome when env is set', () => {
+	it('writes a parseable JSONL line with ts, tool, and outcome when env is set', async () => {
 		const logPath = tmpLogPath();
 		tempFiles.push(logPath);
 		process.env.COMPUTER_USE_AUDIT_LOG = logPath;
 
 		auditLog({tool: 'computer', action: 'left_click', outcome: 'allowed'});
+		await flushAuditLog();
 
 		const content = readFileSync(logPath, 'utf8').trim();
 		const record = JSON.parse(content) as Record<string, unknown>;
@@ -228,7 +234,7 @@ describe('auditLog', () => {
 		expect(() => new Date(record.ts as string)).not.toThrow();
 	});
 
-	it('appends multiple records as separate JSONL lines', () => {
+	it('appends multiple records as separate JSONL lines', async () => {
 		const logPath = tmpLogPath();
 		tempFiles.push(logPath);
 		process.env.COMPUTER_USE_AUDIT_LOG = logPath;
@@ -237,6 +243,7 @@ describe('auditLog', () => {
 		auditLog({
 			tool: 'computer', action: 'type', outcome: 'blocked', detail: 'COMPUTER_USE_BLOCKED_ACTIONS',
 		});
+		await flushAuditLog();
 
 		const lines = readFileSync(logPath, 'utf8').trim().split('\n');
 		expect(lines).toHaveLength(2);
@@ -276,8 +283,28 @@ describe('auditLog', () => {
 		}).not.toThrow();
 	});
 
+	describe('required audit mode (fail closed)', () => {
+		it('throws when the audit log path is unwritable', () => {
+			process.env.COMPUTER_USE_AUDIT_MODE = 'required';
+			// Bir dizin, günlük dosyası olamaz: appendFileSync EISDIR verir.
+			process.env.COMPUTER_USE_AUDIT_LOG = tmpdir();
+
+			expect(() => {
+				auditLog({tool: 'computer', outcome: 'allowed'});
+			}).toThrow(/fail closed/i);
+		});
+
+		it('throws when no audit log path is configured', () => {
+			process.env.COMPUTER_USE_AUDIT_MODE = 'required';
+
+			expect(() => {
+				auditLog({tool: 'computer', outcome: 'allowed'});
+			}).toThrow(/no audit log path is configured/i);
+		});
+	});
+
 	describe('blocked/readonly violations write audit records', () => {
-		it('writes an audit record when action is blocked via BLOCKED_ACTIONS', () => {
+		it('writes an audit record when action is blocked via BLOCKED_ACTIONS', async () => {
 			const logPath = tmpLogPath();
 			tempFiles.push(logPath);
 			process.env.COMPUTER_USE_AUDIT_LOG = logPath;
@@ -289,13 +316,15 @@ describe('auditLog', () => {
 				// beklenen hata
 			}
 
+			await flushAuditLog();
+
 			const content = readFileSync(logPath, 'utf8').trim();
 			const record = JSON.parse(content) as Record<string, unknown>;
 			expect(record.outcome).toBe('blocked');
 			expect(record.tool).toBe('computer');
 		});
 
-		it('writes an audit record when action is blocked in readonly mode', () => {
+		it('writes an audit record when action is blocked in readonly mode', async () => {
 			const logPath = tmpLogPath();
 			tempFiles.push(logPath);
 			process.env.COMPUTER_USE_AUDIT_LOG = logPath;
@@ -306,6 +335,8 @@ describe('auditLog', () => {
 			} catch {
 				// beklenen hata
 			}
+
+			await flushAuditLog();
 
 			const content = readFileSync(logPath, 'utf8').trim();
 			const record = JSON.parse(content) as Record<string, unknown>;
@@ -324,9 +355,11 @@ describe('assertActionAllowed - creates audit records for allowed actions via di
 		delete process.env.COMPUTER_USE_READONLY;
 		delete process.env.COMPUTER_USE_BLOCKED_ACTIONS;
 		delete process.env.COMPUTER_USE_AUDIT_LOG;
+		delete process.env.COMPUTER_USE_AUDIT_MODE;
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		await flushAuditLog();
 		restoreEnv(envSnap);
 		for (const f of tempFiles) {
 			try {
@@ -341,7 +374,7 @@ describe('assertActionAllowed - creates audit records for allowed actions via di
 		tempFiles.length = 0;
 	});
 
-	it('auditLog can be called manually for allowed events and is parseable', () => {
+	it('auditLog can be called manually for allowed events and is parseable', async () => {
 		const logPath = tmpLogPath();
 		tempFiles.push(logPath);
 		process.env.COMPUTER_USE_AUDIT_LOG = logPath;
@@ -349,6 +382,7 @@ describe('assertActionAllowed - creates audit records for allowed actions via di
 		// assertActionAllowed itself does not log allowed events — call auditLog directly
 		assertActionAllowed('computer', 'left_click');
 		auditLog({tool: 'computer', action: 'left_click', outcome: 'allowed'});
+		await flushAuditLog();
 
 		const content = readFileSync(logPath, 'utf8').trim();
 		const record = JSON.parse(content) as Record<string, unknown>;

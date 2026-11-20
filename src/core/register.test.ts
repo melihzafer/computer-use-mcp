@@ -1,10 +1,12 @@
 import {describe, expect, it} from 'vitest';
 import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
+import type {ElicitationSurface} from '../safety/confirm.js';
+import {createRateLimiter} from '../safety/rateLimit.js';
 import {TOOL_CATALOG} from './catalog.js';
 import {isToolError, toToolErrorResult, toolError} from './errors.js';
 import type {ConfirmFn, ConfirmRequest, ToolInputSchema} from './register.js';
-import {registerCataloguedTool, visibleCatalogEntries} from './register.js';
+import {allowAllConfirm, registerCataloguedTool, visibleCatalogEntries} from './register.js';
 import type {
 	McpToolAnnotations,
 	PolicyConfig,
@@ -17,7 +19,11 @@ import type {
  * M2.2 / WS2.2 expectations: the error layer maps failures to compact
  * isError results without ever leaking internals, and the registration
  * layer filters by platform and policy, merges the four MCP hints with the
- * catalog winning, and passes everything else through untouched.
+ * catalog winning, and passes everything else through untouched. The M6
+ * block locks the call-time guards: the default confirm broker fails
+ * closed without an elicitation surface, POLICY_DENIED verdicts map to the
+ * policy-denied result, and a shared per-tier limiter throttles across
+ * tools.
  *
  * The server is a recording fake — no SDK instance is spun up, and the
  * catalog/policy under test are the real frozen modules.
@@ -26,7 +32,7 @@ import type {
 // ─── Fixtures ───────────────────────────────────────────────────────────────────
 
 /** Minimal policy literal; only the fields under test vary. */
-function makePolicy({toolsets, enableShell = false}: {toolsets: readonly Toolset[]; enableShell?: boolean}): PolicyConfig {
+function makePolicy({toolsets, enableShell = false, confirmMode = 'elicit'}: {toolsets: readonly Toolset[]; enableShell?: boolean; confirmMode?: PolicyConfig['confirmMode']}): PolicyConfig {
 	return {
 		profile: 'standard',
 		toolsets,
@@ -39,7 +45,7 @@ function makePolicy({toolsets, enableShell = false}: {toolsets: readonly Toolset
 		auditMode: 'best-effort',
 		allowLocalUrls: false,
 		allowPrivateHosts: false,
-		confirmMode: 'elicit',
+		confirmMode,
 		warnings: [],
 	};
 }
@@ -86,16 +92,36 @@ type FakeRegistration = {
 	handler: (args: Record<string, unknown>, extra: unknown) => Promise<CallToolResult>;
 };
 
-/** A server that just records registrations instead of serving them. */
-function makeFakeServer(): {server: McpServer; registrations: FakeRegistration[]} {
+/**
+ * A server that just records registrations instead of serving them. The
+ * optional `surface` is exposed as the McpServer-shaped `.server` inner
+ * object, so the M6 default broker finds an elicitation surface when one
+ * is given — and provably fails closed when none is.
+ */
+function makeFakeServer(surface?: ElicitationSurface): {server: McpServer; registrations: FakeRegistration[]} {
 	const registrations: FakeRegistration[] = [];
 	const server = {
 		registerTool(name: string, config: FakeRegistration['config'], handler: FakeRegistration['handler']) {
 			registrations.push({name, config, handler});
 		},
+		...(surface === undefined ? {} : {server: surface}),
 	};
 
 	return {server: server as unknown as McpServer, registrations};
+}
+
+/** An elicitation-capable surface that records and accepts every ask. */
+function acceptingSurface(): {surface: ElicitationSurface; count: () => number} {
+	let asks = 0;
+	const surface: ElicitationSurface = {
+		async elicitInput() {
+			asks += 1;
+			return {action: 'accept', content: {approve: true}};
+		},
+		getClientCapabilities: () => ({elicitation: {}}),
+	};
+
+	return {surface, count: () => asks};
 }
 
 /** The single registration a successful registerCataloguedTool produced. */
@@ -104,6 +130,16 @@ function soleRegistration(registrations: FakeRegistration[]): FakeRegistration {
 	const [registration] = registrations;
 	if (registration === undefined) {
 		throw new Error('expected exactly one registration');
+	}
+
+	return registration;
+}
+
+/** The recorded registration for one tool name; fails loudly on drift. */
+function registrationByName(registrations: FakeRegistration[], name: string): FakeRegistration {
+	const registration = registrations.find((candidate) => candidate.name === name);
+	if (registration === undefined) {
+		throw new Error(`no registration recorded for '${name}'`);
 	}
 
 	return registration;
@@ -412,6 +448,130 @@ describe('registerCataloguedTool', () => {
 		});
 
 		await soleRegistration(registrations).handler({action: 'close'}, {});
-		expect(requests).toEqual([{tool: 'manage_window', action: 'close'}]);
+		expect(requests).toEqual([{tool: 'manage_window', action: 'close', args: {action: 'close'}}]);
+	});
+});
+
+// ─── registerCataloguedTool: M6 call-time guards ────────────────────────────────
+
+describe('registerCataloguedTool M6 call-time guards', () => {
+	it('fails closed through the default broker when the server cannot elicit', async () => {
+		// The recording fake has no elicitation surface: the M6 default
+		// broker must deny the confirm set instead of assuming consent.
+		const {server, registrations} = makeFakeServer();
+		const {handler, calls} = recordingHandler();
+		registerCataloguedTool(server, catalogEntry('run_powershell'), handler, {
+			policy: makePolicy({toolsets: ['all'], enableShell: true}),
+			platform: 'win32',
+			inputSchema: INPUT_SCHEMA,
+		});
+
+		const result = await soleRegistration(registrations).handler({command: 'Get-Process'}, {});
+		expect(calls).toHaveLength(0);
+		expect(result.isError).toBe(true);
+		expect(errorPayload(result)).toEqual({
+			code: 'CONFIRM_REQUIRED',
+			message: '\'run_powershell\' needs user confirmation, which was not granted.',
+			hint: 'the connected client cannot be asked for confirmation (no elicitation support), and confirmMode \'elicit\' denies instead of assuming consent.'
+				+ ' Use an elicitation-capable client, or set confirmMode \'allow\' only if unattended destructive actions are acceptable.',
+		});
+	});
+
+	it('allows through the default broker when the elicited user accepts', async () => {
+		const {surface, count} = acceptingSurface();
+		const {server, registrations} = makeFakeServer(surface);
+		const {handler, calls} = recordingHandler();
+		registerCataloguedTool(server, catalogEntry('run_powershell'), handler, {
+			policy: makePolicy({toolsets: ['all'], enableShell: true}),
+			platform: 'win32',
+			inputSchema: INPUT_SCHEMA,
+		});
+
+		const result = await soleRegistration(registrations).handler({command: 'Get-Process'}, {});
+		expect(result.isError).toBeUndefined();
+		expect(calls).toHaveLength(1);
+		// The broker really elicited; the allow is not a v1 stub.
+		expect(count()).toBe(1);
+	});
+
+	it('maps a scripted POLICY_DENIED verdict to the policy-denied result', async () => {
+		const {server, registrations} = makeFakeServer();
+		const {handler, calls} = recordingHandler();
+		const refuse: ConfirmFn = async () => ({allow: false, code: 'POLICY_DENIED', reason: 'the profile forbids shell'});
+		registerCataloguedTool(server, catalogEntry('run_powershell'), handler, {
+			policy: makePolicy({toolsets: ['all'], enableShell: true}),
+			platform: 'win32',
+			inputSchema: INPUT_SCHEMA,
+			confirm: refuse,
+		});
+
+		const result = await soleRegistration(registrations).handler({command: 'Get-Process'}, {});
+		expect(calls).toHaveLength(0);
+		expect(errorPayload(result)).toEqual({
+			code: 'POLICY_DENIED',
+			message: '\'run_powershell\' was denied by the effective policy.',
+			hint: 'the profile forbids shell',
+		});
+	});
+
+	it('denies the confirm set through the default broker under confirmMode deny', async () => {
+		const {server, registrations} = makeFakeServer();
+		const {handler, calls} = recordingHandler();
+		registerCataloguedTool(server, catalogEntry('run_powershell'), handler, {
+			policy: makePolicy({toolsets: ['all'], enableShell: true, confirmMode: 'deny'}),
+			platform: 'win32',
+			inputSchema: INPUT_SCHEMA,
+		});
+
+		const result = await soleRegistration(registrations).handler({command: 'Get-Process'}, {});
+		expect(calls).toHaveLength(0);
+		expect(errorPayload(result)).toEqual({
+			code: 'POLICY_DENIED',
+			message: '\'run_powershell\' was denied by the effective policy.',
+			hint: 'the effective policy sets confirmMode \'deny\', which refuses this destructive action without asking.'
+				+ ' Enable it via the policy file (confirmMode elicit on an elicitation-capable client), or run a profile that permits it.',
+		});
+	});
+
+	it('throttles behind a shared per-tier limiter across tools (the proxy wiring)', async () => {
+		const {server, registrations} = makeFakeServer();
+		const now = 0;
+		const limiter = createRateLimiter({config: {write: {capacity: 1, refillIntervalMs: 60_000}}, now: () => now});
+		const policy = makePolicy({toolsets: ['all']});
+		registerCataloguedTool(server, catalogEntry('clipboard_write'), () => ({ok: 'clipboard'}), {
+			policy, platform: 'win32', inputSchema: INPUT_SCHEMA, rateLimiter: limiter,
+		});
+		registerCataloguedTool(server, catalogEntry('notify'), () => ({ok: 'notify'}), {
+			policy, platform: 'win32', inputSchema: INPUT_SCHEMA, rateLimiter: limiter,
+		});
+		expect(registrations).toHaveLength(2);
+
+		// The single 'write' token goes to whichever tool calls first…
+		const first = await registrationByName(registrations, 'clipboard_write').handler({text: 'hi'}, {});
+		expect(first.isError).toBeUndefined();
+
+		// …so the OTHER tool is over the shared budget, not its own.
+		const second = await registrationByName(registrations, 'notify').handler({title: 'hi', message: 'done'}, {});
+		expect(second.isError).toBe(true);
+		expect(errorPayload(second)).toEqual({
+			code: 'POLICY_DENIED',
+			message: '\'notify\' is over the \'write\' action-tier rate budget for this server.',
+			hint: 'Wait about 60s and retry, or continue with actions in other tiers; the budget refills over time.',
+		});
+	});
+
+	it('still lets a test inject the v1 all-allow stub', async () => {
+		const {server, registrations} = makeFakeServer();
+		const {handler, calls} = recordingHandler();
+		registerCataloguedTool(server, catalogEntry('run_powershell'), handler, {
+			policy: makePolicy({toolsets: ['all'], enableShell: true}),
+			platform: 'win32',
+			inputSchema: INPUT_SCHEMA,
+			confirm: allowAllConfirm,
+		});
+
+		const result = await soleRegistration(registrations).handler({command: 'Get-Process'}, {});
+		expect(calls).toHaveLength(1);
+		expect(result.isError).toBeUndefined();
 	});
 });

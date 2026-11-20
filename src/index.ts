@@ -6,6 +6,7 @@ import type {PolicyConfig} from './core/types.js';
 import {SERVER_INSTRUCTIONS} from './instructions.js';
 import {type PolicyLoadResult, loadPolicy} from './policy/engine.js';
 import {registerAll} from './tools/index.js';
+import {estopStatus} from './tools/system.js';
 
 // Read version from package.json at runtime so it stays in sync automatically
 let packageVersion = '0.0.0';
@@ -51,7 +52,7 @@ function authModeFromEnv(env: NodeJS.ProcessEnv): string {
 	return 'stdio';
 }
 
-/** The status resource payload: platform, auth mode, effective policy. */
+/** The status resource payload: platform, auth mode, effective policy, e-stop. */
 function statusPayload(loaded: PolicyLoadResult, registration: 'legacy-default' | 'policy'): JsonObject {
 	return {
 		server: 'computer-use-mcp',
@@ -65,6 +66,9 @@ function statusPayload(loaded: PolicyLoadResult, registration: 'legacy-default' 
 		// vocabulary type, not for runtime safety.
 		policy: {...loaded.policy} as unknown as JsonObject,
 		policyErrors: [...loaded.errors] as unknown as JsonObject[],
+		// The e-stop block (M6): the same read `system_info` serves, so
+		// a host can poll the operator's OFF switch without a tool call.
+		estop: estopStatus(),
 	};
 }
 
@@ -89,7 +93,7 @@ function registerStatusResources(server: McpServer, loaded: PolicyLoadResult, re
 
 	server.registerResource('status', STATUS_URI, {
 		title: 'Server status',
-		description: 'Server status JSON: platform, transport auth mode, the registration surface, the effective policy (with warnings) and fatal policy errors.',
+		description: 'Server status JSON: platform, transport auth mode, the registration surface, the effective policy (with warnings), fatal policy errors, and the e-stop block (latch, hotkey, stop file) reporting whether the operator halted this server.',
 		mimeType: 'application/json',
 	}, async () => ({
 		contents: [{

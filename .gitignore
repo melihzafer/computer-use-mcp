@@ -125,6 +125,10 @@ computer-use-mcp.dxt
 test-mcpb-client/
 .github/tmp/
 
+# Python bytecode caches (scripts/ocr-deep)
+__pycache__/
+*.pyc
+
 # Native sidecar build artifacts
 native/win-sidecar/*.exe
 native/win-sidecar/*.pdb

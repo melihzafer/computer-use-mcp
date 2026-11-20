@@ -22,7 +22,10 @@
  * - **Untrusted text stays fenced.** Names, values and titles are
  *   sanitised by the renderer (bidi/zero-width stripped, quotes
  *   normalised, `[eN]` spoofs neutralised) and secret fields render as
- *   `[secret]` with no value; this tool never bypasses the renderer.
+ *   `[secret]` with no value; this tool never bypasses the renderer. The
+ *   rendered listing is additionally wrapped in the M6 untrusted fence
+ *   (`safety/untrusted.ts`) so the model sees one explicit data
+ *   boundary; the structuredContent carries only server-made metadata.
  * - **`since` diffs against the registry.** A previous snapshot_id's
  *   recorded elements feed the renderer's Added/Removed/Changed sections;
  *   an unknown/expired id is an INVALID_INPUT, never a silent no-diff.
@@ -44,6 +47,7 @@ import {
 	type SidecarUiaSnapshotResult,
 } from '../platform/win/sidecarClient.js';
 import {isSidecarTransportFailure} from '../platform/win/perceptionClient.js';
+import {fenceUntrusted} from '../safety/untrusted.js';
 import {auditLog} from '../utils/guard.js';
 import {toolError, type ToolError} from '../core/errors.js';
 import {TAKE_FRESH_SNAPSHOT_NEXT, assignRefs, type PerceptionElement} from '../perception/refs.js';
@@ -302,8 +306,11 @@ export async function runSnapshot(input: SnapshotToolInput, deps: SnapshotToolDe
 	});
 
 	auditLog({tool: 'snapshot', outcome: 'allowed'});
+	// M6: listing ekranı kontrol eden uygulamanın yazdığı metindir — render
+	// sonrası TEK bir untrusted fence'e sarılır; structuredContent yalnızca
+	// sunucu üretimli metadata taşır (snapshot_id/count/truncated).
 	return {
-		content: [{type: 'text', text}],
+		content: [{type: 'text', text: fenceUntrusted(text, 'snapshot')}],
 		structuredContent: {
 			snapshot_id: assignment.snapshotId,
 			count: total,

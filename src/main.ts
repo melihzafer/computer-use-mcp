@@ -21,6 +21,17 @@ import express from 'express';
 import {createServer} from './index.js';
 import {type PolicyLoadResult, loadPolicy} from './policy/engine.js';
 import {
+	createSidecarHotkeyWiring,
+	estopResumeMarkerPath,
+	Estop,
+	installProcessEstop,
+	type EstopOptions,
+	type EstopSidecarClient,
+} from './safety/estop.js';
+import {SidecarClient} from './platform/win/sidecarClient.js';
+import {getComputerExecutor} from './tools/computer.execute.js';
+import {estopStatus, type EstopStatus} from './tools/system.js';
+import {
 	createHttpSecurityMiddleware,
 	resolveHttpSecurityConfig,
 	type ResolvedHttpSecurityConfig,
@@ -75,6 +86,92 @@ export function policyCheckOk(result: PolicyLoadResult): boolean {
 	return result.errors.length === 0;
 }
 
+// ─── CLI: e-stop commands (M6; pure helpers exported for tests) ────────────────
+
+/** One parsed CLI invocation; `error` carries the operator-facing message. */
+export type CliCommand =
+	| {kind: 'serve'}
+	| {kind: 'policy-print'}
+	| {kind: 'policy-check'}
+	| {kind: 'estop-resume'}
+	| {kind: 'estop-status'}
+	| {kind: 'error'; message: string};
+
+/**
+ * Pure argv parse for the CLI: `[serve]`, `policy print|check` and
+ * `estop resume|status`. Unknown commands and subcommands resolve to
+ * `{kind: 'error'}` with the historical message, so {@link runCli}
+ * only dispatches and never re-derives diagnostics.
+ */
+export function parseCliCommand(argv: readonly string[]): CliCommand {
+	const [command, subcommand] = argv;
+	switch (command) {
+		case undefined:
+		case 'serve':
+			return {kind: 'serve'};
+
+		case 'policy':
+			if (subcommand === 'print') {
+				return {kind: 'policy-print'};
+			}
+
+			if (subcommand === 'check') {
+				return {kind: 'policy-check'};
+			}
+
+			return {kind: 'error', message: `Unknown policy subcommand: ${subcommand ?? '(none)'}.`};
+
+		case 'estop':
+			if (subcommand === 'resume') {
+				return {kind: 'estop-resume'};
+			}
+
+			if (subcommand === 'status') {
+				return {kind: 'estop-status'};
+			}
+
+			return {kind: 'error', message: `Unknown estop subcommand: ${subcommand ?? '(none)'}.`};
+
+		default:
+			return {kind: 'error', message: `Unknown command: ${command}.`};
+	}
+}
+
+/**
+ * `estop status` output: pure formatting of an {@link EstopStatus} —
+ * the latch (clear / ENGAGED by source), the hotkey (disabled when the
+ * keys resolve to null, "not registered" when the wiring never armed),
+ * the stop file, the resume path while ENGAGED, and — when the file
+ * sits on disk without a latched stop — the note that the next
+ * checkpoint still engages it.
+ */
+export function formatEstopStatus(status: EstopStatus): string {
+	const lines: string[] = [
+		status.stopped
+			? `E-stop: ENGAGED by ${status.stopped_source ?? 'unknown'}`
+			: 'E-stop: clear',
+	];
+
+	if (status.hotkey === null) {
+		lines.push('Hotkey: disabled (COMPUTER_USE_ESTOP_HOTKEY)');
+	} else {
+		lines.push(`Hotkey: ${status.hotkey}${status.hotkey_registered ? '' : ' (not registered)'}`);
+	}
+
+	lines.push(`Stop file: ${status.stop_file_present ? 'present' : 'absent'} (${status.stop_file})`);
+
+	if (status.stopped) {
+		lines.push(`Resume: rename the stop file to ${estopResumeMarkerPath(status.stop_file)}`
+			+ ' (deleting it does NOT resume), or run: computer-use-mcp estop resume');
+	}
+
+	if (!status.stopped && status.stop_file_present) {
+		lines.push('Pending: the stop file is on disk but the latch is still clear — the server engages it at its next checkpoint. Delete the file before then to cancel the stop.');
+	}
+
+	return lines.join('\n');
+}
+
 /**
  * True when this module is the process entry point (`node dist/main.js`).
  * Guards the CLI bootstrap so importing main.ts for its pure helpers (the
@@ -103,6 +200,68 @@ export function isMainModule(argv: readonly string[] = process.argv, selfUrl: st
 }
 
 // ─── serve (default subcommand; behaviour identical to the pre-CLI main) ───────
+
+/** Injectable seams of {@link armServeEstop}; every default is the production one. */
+export type ServeEstopDeps = {
+	/** Platform gate for the sidecar hotkey and SIGBREAK; defaults to process.platform. */
+	platform?: NodeJS.Platform | undefined;
+	/** Sidecar client adapted into the hotkey wiring (win32 only); defaults to a fresh SidecarClient. */
+	client?: EstopSidecarClient | undefined;
+	/** Construct-and-arm hook; defaults to {@link installProcessEstop}. */
+	install?: ((options: EstopOptions) => Estop) | undefined;
+	/** Held-input release the engage observer runs; defaults to the process executor's cleanup. */
+	release?: (() => Promise<void>) | undefined;
+};
+
+/** The default engage cleanup: whatever the process executor holds, release. */
+async function releaseProcessHeldInput(): Promise<void> {
+	await (await getComputerExecutor()).releaseHeldInput();
+}
+
+/**
+ * Arm the process e-stop for serve (M6): win32 wires the sidecar hotkey
+ * (the provided client, else a fresh {@link SidecarClient}) whose fire
+ * engages the stop by `hotkey`; every platform installs an ARMED estop
+ * as the process singleton via {@link installProcessEstop}; and the
+ * engage observer releases held input through the process executor —
+ * best-effort, a failing release never undoes the latch. Returns the
+ * armed estop; `close()` belongs to the caller (serve's signal cleanup).
+ */
+export function armServeEstop(deps: ServeEstopDeps = {}): Estop {
+	const platform = deps.platform ?? process.platform;
+	const install = deps.install ?? installProcessEstop;
+	const releaseHeld = deps.release ?? releaseProcessHeldInput;
+
+	// The sidecar hotkey is a win32 trigger: no client is even
+	// constructed on any other platform.
+	const client = platform === 'win32' ? deps.client ?? new SidecarClient() : undefined;
+
+	// The wiring's onHotkey closes over the estop install returns below.
+	// A holder keeps the binding `const` while staying populated before a
+	// fire can ever reach engage.
+	const estopRef: {current: Estop | undefined} = {current: undefined};
+	const hotkey = client === undefined
+		? undefined
+		: createSidecarHotkeyWiring(client, {
+			onHotkey(keys) {
+				estopRef.current?.engage('hotkey', keys);
+			},
+		});
+
+	const armed = install({
+		platform,
+		hotkey,
+		onStop() {
+			// Best-effort by contract: the latch is the source of truth.
+			void releaseHeld().catch(() => {
+				// A broken release path never breaks (or undoes) the stop.
+			});
+		},
+	});
+	estopRef.current = armed;
+
+	return armed;
+}
 
 function setupSignalHandlers(cleanup: () => Promise<void>): void {
 	process.on('SIGINT', async () => {
@@ -134,11 +293,18 @@ function resolveHttpSecurityOrExit(input: {host: string; port: number}): Resolve
 }
 
 async function serve(): Promise<void> {
+	// M6: arm the operator's e-stop FIRST — the hotkey (win32 sidecar),
+	// the stop-file backstop and SIGBREAK latch the process singleton
+	// every step and action checkpoint consults from here on.
+	const estop = armServeEstop();
 	const transport = process.env.MCP_TRANSPORT || 'stdio';
 
 	if (transport === 'stdio') {
 		const server = createServer();
-		setupSignalHandlers(async () => server.close());
+		setupSignalHandlers(async () => {
+			estop.close();
+			await server.close();
+		});
 
 		const stdioTransport = new StdioServerTransport();
 		await server.connect(stdioTransport);
@@ -185,6 +351,7 @@ async function serve(): Promise<void> {
 		});
 
 		setupSignalHandlers(async () => {
+			estop.close();
 			httpServer.close();
 		});
 	} else {
@@ -195,29 +362,27 @@ async function serve(): Promise<void> {
 
 // ─── CLI dispatch ───────────────────────────────────────────────────────────────
 
-const USAGE = `Usage: computer-use-mcp [serve] | policy print | policy check
+const USAGE = `Usage: computer-use-mcp [serve] | policy print | policy check | estop resume | estop status
   serve          Start the MCP server (default). MCP_TRANSPORT=stdio|http; HOST, PORT, MCP_HTTP_TOKEN and MCP_HTTP_ALLOWED_HOSTS for HTTP.
   policy print   Print the effective policy JSON (plus fatal loader errors) and exit.
-  policy check   Report policy warnings and fatal errors; exit 1 on fatal errors.`;
+  policy check   Report policy warnings and fatal errors; exit 1 on fatal errors.
+  estop resume   Rename the e-stop stop file onto its .resumed marker so a stopped server can resume. Exit 1 when there is no stop file.
+  estop status   Print the e-stop status (latch, hotkey, stop file, resume path) and exit.`;
 
 /** Handle one CLI invocation. Exits the process on every path except `serve`. */
 function runCli(): void {
-	const [command, subcommand] = process.argv.slice(2);
+	const command = parseCliCommand(process.argv.slice(2));
 
-	// No arguments (or an explicit `serve`) keeps the historical behaviour:
-	// stdio by default, HTTP per the MCP_TRANSPORT/HOST/PORT env handling.
-	if (command === undefined || command === 'serve') {
-		void serve();
-		return;
-	}
+	switch (command.kind) {
+		case 'serve':
+			void serve();
+			return;
 
-	if (command === 'policy') {
-		if (subcommand === 'print') {
+		case 'policy-print':
 			console.log(formatPolicyPrint(loadPolicy()));
 			return;
-		}
 
-		if (subcommand === 'check') {
+		case 'policy-check': {
 			const result = loadPolicy();
 			if (policyCheckOk(result)) {
 				console.log(formatPolicyCheck(result));
@@ -226,16 +391,35 @@ function runCli(): void {
 
 			console.error(formatPolicyCheck(result));
 			process.exit(1);
+			return;
 		}
 
-		console.error(`Unknown policy subcommand: ${subcommand ?? '(none)'}.`);
-		console.error(USAGE);
-		process.exit(1);
-	}
+		case 'estop-resume': {
+			// Resume is HUMAN-ONLY and out of band: a fresh unarmed estop
+			// resolves the same env stop file, and the rename is its whole job.
+			const estop = new Estop();
+			try {
+				estop.resumeByRenamingStopFile();
+			} catch (error) {
+				console.error(error instanceof Error ? error.message : String(error));
+				process.exit(1);
+				return;
+			}
 
-	console.error(`Unknown command: ${command}.`);
-	console.error(USAGE);
-	process.exit(1);
+			console.log(`E-stop resume: renamed ${estop.stopFile} to ${estop.markerFile}.`);
+			console.log('A running server picks the marker up at its next checkpoint; a stopped one on its next start.');
+			return;
+		}
+
+		case 'estop-status':
+			console.log(formatEstopStatus(estopStatus()));
+			return;
+
+		case 'error':
+			console.error(command.message);
+			console.error(USAGE);
+			process.exit(1);
+	}
 }
 
 // Bootstrap only as the entry module: importing main.ts (the CLI tests, or

@@ -35,6 +35,7 @@ import {
 } from './computer.helpers.js';
 import {PS_JSON_BEGIN, PS_JSON_END} from '../platform/win/ps.js';
 import {DeadlineExceededError, createRunControl} from '../core/stepRunner.js';
+import {EstopError, type EstopSource, type EstopStopState} from '../safety/estop.js';
 import {FrameStore} from '../core/session.js';
 import {InputLock, type RunExclusiveOptions} from '../core/inputLock.js';
 import {isToolError} from '../core/errors.js';
@@ -47,6 +48,7 @@ import type {
 import {
 	batchProgressForwarder,
 	runComputerBatch,
+	type BatchEStop,
 	type BatchExecutor,
 	type BatchOnProgress,
 	type BatchStepRecord,
@@ -1399,6 +1401,42 @@ describe('ComputerExecutor (M3.5 data flow)', () => {
 		expect(backend.captureCalls).toEqual([]);
 		expect(backend.listDisplaysCalls).toBe(0);
 	});
+
+	it('maps an EstopError at the boundary into a frozen POLICY_DENIED without file coaching', async () => {
+		const backend = new FakeBgraBackend();
+		const executor = makeExecutor(backend, {
+			eStopCheckpoint() {
+				throw new EstopError({source: 'stop-file', at: TEST_CLOCK_MS, detail: 'C:\\stops\\STOP'});
+			},
+		});
+
+		let caught: unknown;
+		try {
+			await executor.execute({action: 'type', text: 'x'});
+		} catch (error) {
+			caught = error;
+		}
+
+		// the frozen tool-error contract, not the raw estop error
+		expect(isToolError(caught)).toBe(true);
+		if (isToolError(caught)) {
+			expect(Object.isFrozen(caught)).toBe(true);
+			expect(caught.code).toBe('POLICY_DENIED');
+			expect(caught.message).toContain('E-stop engaged by stop-file (C:\\stops\\STOP)');
+			expect(caught.message).toContain('Do not retry');
+			expect(caught.message).toContain('ask the user to resume the server');
+			// resuming is the OPERATOR's job (estop resume): the message never
+			// coaches stop-file manipulation
+			expect(caught.message).not.toMatch(/rename|delete|remove|unlink/i);
+			expect(caught.message).not.toContain('.resumed');
+		}
+
+		// zero backend calls: the refusal precedes every input effect
+		expect(backend.getCalls()).toEqual([]);
+		expect(backend.captureCalls).toEqual([]);
+		expect(backend.keyDownCalls).toEqual([]);
+		expect(backend.listDisplaysCalls).toBe(0);
+	});
 });
 
 // ─── Batch runner ──────────────────────────────────────────────────────────────
@@ -1720,6 +1758,125 @@ describe('runComputerBatch (M3.5)', () => {
 		expect(run.summary.ok).toBe(true);
 		expect(run.summary.completed).toBe(2);
 		expect(executor.calls).toHaveLength(2);
+	});
+});
+
+// ─── Batch runner: e-stop halts (M6) ───────────────────────────────────────────
+
+/**
+ * A fake e-stop whose latch flips once from the outside (the operator
+ * presses the hotkey): `checkpoint` throws the frozen {@link EstopError}
+ * while latched, `isStopped` reports the latch.
+ */
+function latchableEStop(): BatchEStop & {stop: (source: EstopSource, detail?: string) => void} {
+	let engaged: EstopStopState | null = null;
+	return {
+		stop(source, detail) {
+			engaged = detail === undefined ? {source, at: 1_234_567} : {source, at: 1_234_567, detail};
+		},
+		checkpoint() {
+			if (engaged !== null) {
+				throw new EstopError(engaged);
+			}
+		},
+		isStopped: () => engaged !== null,
+	};
+}
+
+describe('runComputerBatch e-stop halts (M6)', () => {
+	it('halts a 50-step run at step 20 while the deadline is still live', async () => {
+		// 50 steps burning 5 ms each of fake time; the e-stop engages
+		// right after step 20 completes, at now=100 — under the 200 ms
+		// deadline, proving the checkpoint classified the halt first.
+		let now = 0;
+		const executor = fakeBatchExecutor(() => {
+			now += 5;
+			return jsonOk();
+		});
+		const eStop = latchableEStop();
+		const actions: ComputerActionArgs[] = Array.from({length: 50}, () => ({action: 'wait'}));
+
+		const run = await runComputerBatch({
+			actions,
+			eStop,
+			deadlineMs: 200,
+			clock: () => now,
+			executor,
+			onProgress(progress) {
+				if (progress.index === 19) {
+					eStop.stop('hotkey', 'ctrl+alt+q');
+				}
+			},
+		});
+
+		expect(now).toBe(100); // 20 steps ran; the deadline (200) never expired
+		expect(run.summary.status).toBe('aborted');
+		expect(run.summary.ok).toBe(false);
+		expect(run.summary.completed).toBe(20);
+		expect(run.summary.failed).toBe(0);
+		expect(run.summary.stopped_at_step).toBe(20);
+		expect(run.summary.remaining).toBe(30);
+		expect(run.summary.note).toContain('E-stop engaged before step 20');
+		expect(run.summary.note).toContain('30 step(s) not executed');
+		expect(run.summary.error).toContain('e-stop engaged by hotkey');
+		expect(executor.calls).toHaveLength(20);
+		expect(executor.released).toBe(1);
+	});
+
+	it('releases a held mouse button when the e-stop engages mid-sequence', async () => {
+		const backend = new FakeBgraBackend();
+		const executor = makeExecutor(backend);
+		const eStop = latchableEStop();
+
+		const run = await runComputerBatch({
+			actions: [{action: 'left_mouse_down'}, {action: 'left_mouse_up'}],
+			eStop,
+			executor,
+			onProgress() {
+				eStop.stop('stop-file', 'STOP');
+			},
+		});
+
+		expect(run.summary.status).toBe('aborted');
+		expect(run.summary.stopped_at_step).toBe(1);
+		expect(run.summary.note).toContain('E-stop engaged');
+		expect(run.summary.error).toContain('e-stop engaged by stop-file');
+
+		// the press ran, then the early-stop cleanup released it
+		const calls = backend.getCalls();
+		expect(calls.map((call) => call.method)).toEqual(['down', 'up']);
+		expect(calls.at(1)?.args).toEqual(['left']);
+		expect(backend.getHeldButtons()).toEqual([]);
+	});
+
+	it('lets an in-flight hold_key finish (paired down/up) when the stop lands mid-step', async () => {
+		const backend = new FakeBgraBackend();
+		const eStop = latchableEStop();
+		// the injected sleep IS the hold_key's mid-step moment: the stop
+		// lands while the step is running, and a started step still
+		// finishes — its own finally releases the combo.
+		const executor = makeExecutor(backend, {
+			async sleep() {
+				eStop.stop('signal', 'SIGBREAK');
+			},
+		});
+
+		const run = await runComputerBatch({
+			actions: [{action: 'hold_key', text: 'shift', duration: 1}, {action: 'type', text: 'x'}],
+			eStop,
+			executor,
+		});
+
+		expect(run.summary.status).toBe('aborted');
+		expect(run.summary.stopped_at_step).toBe(1);
+		expect(run.summary.note).toContain('E-stop engaged');
+
+		// paired keyDown/keyUp from the step itself; nothing held after
+		expect(backend.keyDownCalls).toEqual([['shift']]);
+		expect(backend.keyUpCalls).toEqual([['shift']]);
+		await executor.releaseHeldInput();
+		expect(backend.keyUpCalls).toEqual([['shift']]); // no second release
+		expect(backend.getHeldButtons()).toEqual([]);
 	});
 });
 

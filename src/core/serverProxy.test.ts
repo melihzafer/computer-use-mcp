@@ -1,9 +1,11 @@
 import {describe, expect, it} from 'vitest';
 import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
+import {createConfirmGrants, type ElicitationSurface} from '../safety/confirm.js';
+import {createRateLimiter} from '../safety/rateLimit.js';
 import {TOOL_CATALOG} from './catalog.js';
 import {toolError} from './errors.js';
-import type {ToolInputSchema} from './register.js';
+import {allowAllConfirm, type ToolInputSchema} from './register.js';
 import {createPolicyAwareServer, LEGACY_DEFAULT_POLICY, type ToolRegistrar} from './serverProxy.js';
 import {
 	TOOL_NAMES, type McpToolAnnotations, type PolicyConfig, type Toolset,
@@ -19,6 +21,10 @@ import {
  *   (confirm stub allows; ToolErrors map to isError results);
  * - the legacy default policy keeps all 34 catalogued tools registered;
  * - uncatalogued names fail closed.
+ *
+ * The M6 block locks the shared wiring: one confirm-grant store and one
+ * optional rate limiter reach EVERY registration through the proxy, and
+ * an injected confirm override still wins over the default broker.
  *
  * The server is a recording fake; the catalog and policy modules under
  * test are the real frozen ones. Platform is pinned per test so the
@@ -58,16 +64,36 @@ type FakeRegistration = {
 	handler: (args: Record<string, unknown>, extra: unknown) => Promise<CallToolResult>;
 };
 
-/** A server that just records registrations instead of serving them. */
-function makeFakeServer(): {server: McpServer; registrations: FakeRegistration[]} {
+/**
+ * A server that just records registrations instead of serving them. The
+ * optional `surface` is exposed as the McpServer-shaped `.server` inner
+ * object, so the M6 default broker finds an elicitation surface when one
+ * is given — and provably fails closed when none is.
+ */
+function makeFakeServer(surface?: ElicitationSurface): {server: McpServer; registrations: FakeRegistration[]} {
 	const registrations: FakeRegistration[] = [];
 	const server = {
 		registerTool(name: string, config: FakeRegistration['config'], handler: FakeRegistration['handler']) {
 			registrations.push({name, config, handler});
 		},
+		...(surface === undefined ? {} : {server: surface}),
 	};
 
 	return {server: server as unknown as McpServer, registrations};
+}
+
+/** An elicitation-capable surface that records and accepts every ask. */
+function acceptingSurface(): {surface: ElicitationSurface; count: () => number} {
+	let asks = 0;
+	const surface: ElicitationSurface = {
+		async elicitInput() {
+			asks += 1;
+			return {action: 'accept', content: {approve: true}};
+		},
+		getClientCapabilities: () => ({elicitation: {}}),
+	};
+
+	return {surface, count: () => asks};
 }
 
 /**
@@ -94,6 +120,26 @@ function soleRegistration(registrations: FakeRegistration[]): FakeRegistration {
 	const [registration] = registrations;
 	if (registration === undefined) {
 		throw new Error('expected exactly one registration');
+	}
+
+	return registration;
+}
+
+/** The recorded registration for one tool name; fails loudly on drift. */
+function registrationByName(registrations: FakeRegistration[], name: string): FakeRegistration {
+	const registration = registrations.find((candidate) => candidate.name === name);
+	if (registration === undefined) {
+		throw new Error(`no registration recorded for '${name}'`);
+	}
+
+	return registration;
+}
+
+/** The nth recorded registration; fails loudly on drift. */
+function registrationAt(registrations: FakeRegistration[], index: number): FakeRegistration {
+	const registration = registrations.at(index);
+	if (registration === undefined) {
+		throw new Error(`no registration recorded at index ${index}`);
 	}
 
 	return registration;
@@ -243,6 +289,131 @@ describe('createPolicyAwareServer handler interception', () => {
 		});
 
 		await soleRegistration(registrations).handler({text: 'hi'}, {requestId: 'r1'});
+		expect(calls).toBe(1);
+	});
+});
+
+// ─── M6 wiring: shared grants, shared limiter, confirm override ──────────────────
+
+describe('createPolicyAwareServer M6 wiring', () => {
+	it('fails closed through the default broker when the server cannot elicit', async () => {
+		// The recording fake has no elicitation surface, and the policy's
+		// confirmMode is 'elicit': the confirm set must be refused.
+		const {server, registrations} = makeFakeServer();
+		const register = registerOn(createPolicyAwareServer(server, {policy: makePolicy({toolsets: ['all'], enableShell: true}), platform: 'win32'}));
+
+		let calls = 0;
+		register('run_powershell', {inputSchema: INPUT_SCHEMA}, () => {
+			calls += 1;
+			return {ok: true};
+		});
+
+		const result = await soleRegistration(registrations).handler({command: 'Get-Process'}, {});
+		expect(calls).toBe(0);
+		expect(result.isError).toBe(true);
+		expect(errorPayload(result).code).toBe('CONFIRM_REQUIRED');
+	});
+
+	it('allows a confirm-set call when the inner-server fake elicits an accept', async () => {
+		const {surface, count} = acceptingSurface();
+		const {server, registrations} = makeFakeServer(surface);
+		const register = registerOn(createPolicyAwareServer(server, {policy: makePolicy({toolsets: ['all'], enableShell: true}), platform: 'win32'}));
+
+		register('run_powershell', {inputSchema: INPUT_SCHEMA}, () => ({ok: true}));
+
+		const result = await soleRegistration(registrations).handler({command: 'Get-Process'}, {});
+		expect(result.isError).toBeUndefined();
+		// The broker really elicited through the unwrapped inner server.
+		expect(count()).toBe(1);
+	});
+
+	it('passes one shared grant store to every registration', async () => {
+		const {surface, count} = acceptingSurface();
+		const {server, registrations} = makeFakeServer(surface);
+		const register = registerOn(createPolicyAwareServer(server, {policy: makePolicy({toolsets: ['all'], enableShell: true}), platform: 'win32'}));
+
+		// The same name registered twice is fine for the fake: what
+		// matters is that both registrations consult ONE store.
+		register('run_powershell', {inputSchema: INPUT_SCHEMA}, () => ({ok: 1}));
+		register('run_powershell', {inputSchema: INPUT_SCHEMA}, () => ({ok: 2}));
+		expect(registrations).toHaveLength(2);
+
+		const first = await registrationAt(registrations, 0).handler({command: 'Get-Process', remember: true}, {});
+		expect(first.isError).toBeUndefined();
+		expect(count()).toBe(1);
+
+		// The grant the first call earned is visible to the second
+		// registration's broker — no fresh store, no second question.
+		const second = await registrationAt(registrations, 1).handler({command: 'Get-Process'}, {});
+		expect(second.isError).toBeUndefined();
+		expect(count()).toBe(1);
+	});
+
+	it('honors an explicitly provided grant store', async () => {
+		const {surface, count} = acceptingSurface();
+		const {server, registrations} = makeFakeServer(surface);
+		const grants = createConfirmGrants();
+		grants.remember('run_powershell', undefined, 'Get-Process');
+		const register = registerOn(createPolicyAwareServer(server, {
+			policy: makePolicy({toolsets: ['all'], enableShell: true}),
+			platform: 'win32',
+			grants,
+		}));
+
+		register('run_powershell', {inputSchema: INPUT_SCHEMA}, () => ({ok: true}));
+
+		const result = await soleRegistration(registrations).handler({command: 'Get-Process'}, {});
+		expect(result.isError).toBeUndefined();
+		// The pre-remembered grant short-circuits the elicitation.
+		expect(count()).toBe(0);
+	});
+
+	it('shares one rate limiter across tools via the proxy', async () => {
+		const {server, registrations} = makeFakeServer();
+		const now = 0;
+		const limiter = createRateLimiter({config: {write: {capacity: 1, refillIntervalMs: 60_000}}, now: () => now});
+		const register = registerOn(createPolicyAwareServer(server, {
+			policy: makePolicy({toolsets: ['all']}),
+			platform: 'win32',
+			rateLimiter: limiter,
+		}));
+
+		register('clipboard_write', {inputSchema: INPUT_SCHEMA}, () => ({ok: 'clipboard'}));
+		register('notify', {inputSchema: INPUT_SCHEMA}, () => ({ok: 'notify'}));
+		expect(registrations).toHaveLength(2);
+
+		// The single 'write' token goes to the first tool…
+		const first = await registrationByName(registrations, 'clipboard_write').handler({text: 'hi'}, {});
+		expect(first.isError).toBeUndefined();
+
+		// …so the OTHER tool is over the shared per-server budget.
+		const second = await registrationByName(registrations, 'notify').handler({title: 'hi', message: 'done'}, {});
+		expect(second.isError).toBe(true);
+		expect(errorPayload(second)).toEqual({
+			code: 'POLICY_DENIED',
+			message: '\'notify\' is over the \'write\' action-tier rate budget for this server.',
+			hint: 'Wait about 60s and retry, or continue with actions in other tiers; the budget refills over time.',
+		});
+	});
+
+	it('still lets a caller inject the v1 all-allow stub through the proxy', async () => {
+		// Without the override this exact setup fails closed (no elicitation
+		// surface, confirmMode 'elicit'); the injected stub must win.
+		const {server, registrations} = makeFakeServer();
+		const register = registerOn(createPolicyAwareServer(server, {
+			policy: makePolicy({toolsets: ['all'], enableShell: true}),
+			platform: 'win32',
+			confirm: allowAllConfirm,
+		}));
+
+		let calls = 0;
+		register('run_powershell', {inputSchema: INPUT_SCHEMA}, () => {
+			calls += 1;
+			return {ok: true};
+		});
+
+		const result = await soleRegistration(registrations).handler({command: 'Get-Process'}, {});
+		expect(result.isError).toBeUndefined();
 		expect(calls).toBe(1);
 	});
 });

@@ -10,7 +10,10 @@
  *   `throwIfAborted()` is the checkpoint BETWEEN steps (a started step
  *   always finishes, so the executor's own `finally` blocks release
  *   what they hold), and every stop classifies as `completed |
- *   aborted | deadline_exceeded | stopped_on_error`.
+ *   aborted | deadline_exceeded | stopped_on_error`. The process
+ *   e-stop (M6) rides the same checkpoint: its hook runs first inside
+ *   `throwIfAborted`, and an engaged stop classifies as `aborted`
+ *   with an "E-stop engaged" note.
  * - The host's request signal (`extra.signal`) is forwarded into every
  *   `executor.execute(step, {signal})`, so a QUEUED input-lock
  *   acquisition cancels the moment the host cancels the call.
@@ -27,6 +30,7 @@ import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {ProgressNotificationSchema, type CallToolResult, type ProgressNotification} from '@modelcontextprotocol/sdk/types.js';
 import {z} from 'zod';
 import {DeadlineExceededError, createRunControl} from '../core/stepRunner.js';
+import {EstopError, getProcessEstop} from '../safety/estop.js';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
 import {
 	ActionEnum,
@@ -132,6 +136,38 @@ export type BatchProgress = {
 export type BatchOnProgress = (progress: BatchProgress) => void | Promise<void>;
 
 /**
+ * The e-stop surface the batch consumes (M6): structural so the process
+ * estop (through {@link processBatchEStop}) and plain test fakes both
+ * fit. `checkpoint` throws {@link EstopError} while the stop is engaged;
+ * `isStopped` is the latch read used to classify a mid-step failure
+ * during a stop; an optional `signal` is composed into the run's abort
+ * signal so queued lock acquisitions cancel on the injected stop too.
+ */
+export type BatchEStop = {
+	/** Optional signal composed into the run's abort signal. */
+	signal?: AbortSignal | undefined;
+	/** Step-boundary gate; throws EstopError while the stop is engaged. */
+	checkpoint(): void;
+	/** True while the e-stop latch is on. */
+	isStopped(): boolean;
+};
+
+/**
+ * The default eStop: the process singleton, fetched per call so an
+ * `installProcessEstop` replacement applies immediately. The unarmed
+ * placeholder (before serve arms the estop) checkpoints as a no-op, so
+ * batches behave exactly as before the e-stop milestone.
+ */
+function processBatchEStop(): BatchEStop {
+	return {
+		checkpoint() {
+			getProcessEstop().checkpoint();
+		},
+		isStopped: () => getProcessEstop().isEngaged(),
+	};
+}
+
+/**
  * The executor surface the batch needs: the structural subset of
  * `ComputerExecutor` (execute + releaseHeldInput), so production can
  * pass the process-wide executor while tests inject a plain fake.
@@ -153,6 +189,12 @@ export type BatchRunOptions = {
 	deadlineMs?: number | undefined;
 	/** Executor; defaults to the process-wide `getComputerExecutor()`. */
 	executor?: BatchExecutor | undefined;
+	/**
+	 * E-stop consulted between steps (M6); defaults to the process
+	 * singleton (an unarmed no-op until serve arms it). An engaged stop
+	 * classifies the run as `aborted` with an "E-stop engaged" note.
+	 */
+	eStop?: BatchEStop | undefined;
 	/** Injectable clock for the deadline; defaults to `Date.now`. */
 	clock?: (() => number) | undefined;
 	/** Best-effort per-step progress sink. */
@@ -213,6 +255,15 @@ export function batchProgressForwarder(
 /** v1 note for a completed run whose response carries an image. */
 const FINAL_IMAGE_NOTE = 'The final screenshot is included in the response. If multiple get_screenshot/zoom actions ran, only the last image is included to keep the payload small.';
 
+/**
+ * The early-stop note for an engaged e-stop (M6): the run halted because
+ * the operator stopped the server, not because the host cancelled.
+ */
+function estopStopNote(stoppedAt: number, remaining: number): string {
+	return `E-stop engaged before step ${stoppedAt}: ${remaining} step(s) not executed. `
+		+ 'Held keys and mouse buttons were released. Ask the user to resume the server before retrying.';
+}
+
 /** Repo-standard error text extraction. */
 function errorMessage(err: unknown): string {
 	return err instanceof Error ? err.message : String(err);
@@ -268,15 +319,18 @@ async function reportProgress(onProgress: BatchOnProgress | undefined, progress:
 /**
  * Run a batch of computer actions sequentially under cooperative stop
  * control. Each step goes to `executor.execute(step, {signal})` — the
- * forwarded signal cancels QUEUED lock acquisitions, while a STARTED
- * step always finishes so held input is released by the executor's own
- * `finally` blocks. Between steps the run control's checkpoint
- * classifies the stop:
+ * forwarded signal (the host's, composed with the e-stop's when the
+ * injected estop carries one) cancels QUEUED lock acquisitions, while a
+ * STARTED step always finishes so held input is released by the
+ * executor's own `finally` blocks. Between steps the run control's
+ * checkpoint classifies the stop:
  *
  * - `completed` — every step ran (failures included when `stopOnError`
  *   is false);
- * - `aborted` — the host cancelled (`signal`), or a queued acquisition
- *   was cancelled mid-run;
+ * - `aborted` — the host cancelled (`signal`), a queued acquisition was
+ *   cancelled mid-run, or the E-STOP engaged (its checkpoint runs first
+ *   inside `throwIfAborted`, and a latched stop classifies a mid-step
+ *   failure the same way — the note says which);
  * - `deadline_exceeded` — the whole-batch budget ran out;
  * - `stopped_on_error` — a step failed with `stopOnError` on.
  *
@@ -288,10 +342,25 @@ async function reportProgress(onProgress: BatchOnProgress | undefined, progress:
 export async function runComputerBatch(options: BatchRunOptions): Promise<BatchRunResult> {
 	const {actions, stopOnError, signal, deadlineMs, clock, onProgress} = options;
 	const executor: BatchExecutor = options.executor ?? await getComputerExecutor();
+	const eStop: BatchEStop = options.eStop ?? processBatchEStop();
 	const stopAtFirstError = stopOnError ?? true;
 
-	// Between-steps checkpoint bundle: abort signal + deadline + clock.
-	const control = createRunControl({deadlineMs, signal, clock});
+	// The run's abort signal: the host's cancel composed with the e-stop's
+	// own signal when the injected estop carries one (the process estop
+	// does not), so a queued lock acquisition cancels on either.
+	const runSignal = eStop.signal === undefined
+		? signal
+		: signal === undefined
+			? eStop.signal
+			: AbortSignal.any([signal, eStop.signal]);
+
+	// Between-steps checkpoint bundle: e-stop checkpoint FIRST, then the
+	// composed abort signal, then the deadline.
+	const control = createRunControl({
+		deadlineMs, signal: runSignal, clock, checkpoint() {
+			eStop.checkpoint();
+		},
+	});
 
 	const steps: BatchStepRecord[] = [];
 	let image: BatchImage | undefined;
@@ -326,22 +395,29 @@ export async function runComputerBatch(options: BatchRunOptions): Promise<BatchR
 	};
 
 	for (let index = 0; index < actions.length; index++) {
-		// Checkpoint between steps: an already-aborted signal stops
-		// before step 0; a started step is always allowed to finish.
+		// Checkpoint between steps: an engaged e-stop or an
+		// already-aborted signal stops before step 0; a started step is
+		// always allowed to finish.
 		try {
 			control.throwIfAborted();
 		} catch (err) {
 			const remaining = actions.length - index;
 			const deadline = err instanceof DeadlineExceededError;
+			// The e-stop wins the classification race: its checkpoint ran
+			// first, and a latched stop explains the halt better than a
+			// deadline ever could.
+			const estopped = err instanceof EstopError || eStop.isStopped();
 			// eslint-disable-next-line no-await-in-loop
 			const stopped = await stopEarly(
-				deadline ? 'deadline_exceeded' : 'aborted',
+				estopped || !deadline ? 'aborted' : 'deadline_exceeded',
 				index,
 				remaining,
 				err,
-				deadline
-					? `Deadline exceeded before step ${index}: ${remaining} step(s) not executed.`
-					: `Aborted before step ${index}: ${remaining} step(s) not executed. Held keys and mouse buttons were released.`,
+				estopped
+					? estopStopNote(index, remaining)
+					: deadline
+						? `Deadline exceeded before step ${index}: ${remaining} step(s) not executed.`
+						: `Aborted before step ${index}: ${remaining} step(s) not executed. Held keys and mouse buttons were released.`,
 			);
 			return stopped;
 		}
@@ -353,7 +429,7 @@ export async function runComputerBatch(options: BatchRunOptions): Promise<BatchR
 		try {
 			// Sequential execution is intentional — actions must run in order.
 			// eslint-disable-next-line no-await-in-loop
-			const result = await executor.execute(step, {signal});
+			const result = await executor.execute(step, {signal: runSignal});
 
 			const data = parseStepResult(result);
 			const stepFrameId = frameIdOf(data);
@@ -373,10 +449,12 @@ export async function runComputerBatch(options: BatchRunOptions): Promise<BatchR
 				...(data !== undefined ? {result: data} : {}),
 			};
 		} catch (err) {
-			// A queued lock acquisition cancelled by the signal means the
-			// step never ran — classify the stop as an abort rather than
-			// recording a phantom failed step.
-			if (signal?.aborted === true) {
+			// A queued lock acquisition cancelled by the composed signal
+			// means the step never ran, and a latched e-stop refused it at
+			// the executor's own boundary — both classify as an abort
+			// rather than recording a phantom failed step.
+			const estopped = err instanceof EstopError || eStop.isStopped();
+			if (runSignal?.aborted === true || estopped) {
 				const remaining = actions.length - index;
 				// eslint-disable-next-line no-await-in-loop
 				const stopped = await stopEarly(
@@ -384,7 +462,9 @@ export async function runComputerBatch(options: BatchRunOptions): Promise<BatchR
 					index,
 					remaining,
 					err,
-					`Aborted before step ${index}: ${remaining} step(s) not executed. Held keys and mouse buttons were released.`,
+					estopped
+						? estopStopNote(index, remaining)
+						: `Aborted before step ${index}: ${remaining} step(s) not executed. Held keys and mouse buttons were released.`,
 				);
 				return stopped;
 			}

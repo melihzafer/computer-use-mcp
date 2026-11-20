@@ -4,6 +4,7 @@
  */
 
 import {isBlockedHostname} from './web.helpers.js';
+import {sanitizeUntrustedField} from '../safety/untrusted.js';
 
 // ─── Snapshot script ──────────────────────────────────────────────────────────
 
@@ -172,6 +173,32 @@ export function formatSnapshot(snapshot: SnapshotResult): string {
 	lines.push('');
 	lines.push('Indexes stay valid until the page navigates.');
 	return lines.join('\n');
+}
+
+// ─── Snapshot sanitisation (M6) ────────────────────────────────────────────────
+
+/**
+ * M6: sanitise every page-authored string of a SnapshotResult for BOTH
+ * output channels — the fenced listing the model reads and the
+ * structuredContent copy programmatic consumers read. Title, url and each
+ * element's text/value/href/role/type are single-line untrusted fields:
+ * bidi/zero-width characters stripped, control characters collapsed, a
+ * fake line can never be injected. Redacted elements keep their marker
+ * and never carried a value. Schema unchanged.
+ */
+export function sanitizeSnapshotResult(snapshot: SnapshotResult): SnapshotResult {
+	return {
+		title: sanitizeUntrustedField(snapshot.title),
+		url: sanitizeUntrustedField(snapshot.url),
+		elements: snapshot.elements.map((el) => ({
+			...el,
+			text: sanitizeUntrustedField(el.text),
+			...(el.role !== undefined ? {role: sanitizeUntrustedField(el.role)} : {}),
+			...(el.type !== undefined ? {type: sanitizeUntrustedField(el.type)} : {}),
+			...(el.value !== undefined ? {value: sanitizeUntrustedField(el.value)} : {}),
+			...(el.href !== undefined ? {href: sanitizeUntrustedField(el.href)} : {}),
+		})),
+	};
 }
 
 // ─── Click script builder ─────────────────────────────────────────────────────

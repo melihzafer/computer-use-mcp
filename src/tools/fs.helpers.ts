@@ -148,3 +148,32 @@ export function getWriteDenylist(
 export function isWriteDenied(target: string, denylist: string[]): boolean {
 	return denylist.some((denied) => isWithinRoot(target, denied));
 }
+
+/**
+ * True when `target` is the audit log itself, anything under it (the
+ * path may be configured as a directory), or one of the writer's rotated
+ * siblings (`audit.log.1`, `audit.log.2`, …) — M6: the JSONL audit log
+ * must stay unwritable through file_system so audit records cannot be
+ * forged, and rotation-by-rename means the history in `.N` files is as
+ * sensitive as the active log.
+ *
+ * `auditLogPath` is the EFFECTIVE path (guard.getAuditLogPath — env var
+ * or policy file), not just the env var, and both sides are normalised
+ * case-insensitively like every other path comparison here.
+ */
+export function isAuditPathDenied(target: string, auditLogPath: string | undefined): boolean {
+	if (auditLogPath === undefined || auditLogPath === '' || typeof target !== 'string' || target === '') {
+		return false;
+	}
+
+	const normalizedTarget = normalize(target).toLowerCase();
+	const normalizedAudit = normalize(auditLogPath).toLowerCase();
+	if (normalizedTarget === normalizedAudit || isWithinRoot(normalizedTarget, normalizedAudit)) {
+		return true;
+	}
+
+	// Rotated sibling: exactly `${auditLogPath}.${digits}` (bounded to the
+	// writer's MAX_ROTATED_AUDIT_FILES). 'audit.log.bak' is NOT denied.
+	return normalizedTarget.startsWith(normalizedAudit)
+		&& /^\.\d{1,4}$/.test(normalizedTarget.slice(normalizedAudit.length));
+}
