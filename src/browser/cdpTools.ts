@@ -39,25 +39,47 @@
  * DIALOG_OPEN, EVAL_ERROR, …) propagates unchanged: it is already a
  * typed, LLM-facing failure with a stable code and suggestedNext.
  *
- * Pure/injectable: everything is a function of its arguments. The
- * session, the ref store, the origin allowlist and the poll clock are
- * all injectable; defaults are the process singletons, the real
- * environment and wall time. The poll loop is local (same contract as
- * tools/waitfor.helpers) so src/browser never imports from src/tools.
- * Nothing here registers MCP tools — the browser tool layer consumes
- * this module.
+ * Pure/injectable: everything above the registration seam is a
+ * function of its arguments. The session, the ref store, the origin
+ * allowlist and the poll clock are all injectable; defaults are the
+ * process singletons, the real environment and wall time. The poll
+ * loop is local (same contract as tools/waitfor.helpers) so the
+ * adapters never import from src/tools.
+ *
+ * The seam at the bottom (the WS8.3 wiring layer) is the one place
+ * with real I/O: {@link getSharedCdpSession} lazily attaches ONE
+ * process-wide CdpSession — target discovery over /json/list on the
+ * COMPUTER_USE_CDP_PORT port (default 9222), single-flight,
+ * reuse/resume, and no I/O at import time — {@link sharedCdpStatus}
+ * reports it without connecting, and {@link registerCdpTools}
+ * registers cdp_snapshot / cdp_act / cdp_wait with strict zod schemas
+ * and injectable session/refs. The seam mirrors registerWait /
+ * registerWorkflowTools: NOT wired into registerAll; a registration
+ * owner that owns the catalog calls it. Handlers guard through
+ * assertActionAllowed, audit allowed calls, map a CdpError to a
+ * BACKEND_UNAVAILABLE ToolError (adapter ToolErrors pass through
+ * untouched) and fence every page-authored payload — the catalog's
+ * untrustedOutput judgment for all three tools.
  */
 
+import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {setTimeout as sleep} from 'node:timers/promises';
-import {toolError} from '../core/errors.js';
+import {z} from 'zod';
+import {isToolError, toolError} from '../core/errors.js';
 import {sanitizeUntrusted} from '../perception/refs.js';
+import {fenceUntrusted, fencedJsonResult} from '../safety/untrusted.js';
+import {assertActionAllowed, auditLog} from '../utils/guard.js';
 import {
 	type CdpClickOptions,
 	ALLOWED_ORIGINS_ENV,
 	allowedOriginsFromEnv,
+	CdpError,
+	CdpSession,
+	DEFAULT_CONNECT_TIMEOUT_MS,
 	isCdpError,
 	isOriginAllowed,
 	originOfUrl,
+	type CdpSessionStatus,
 } from './cdpSession.js';
 import {
 	assignCdpRefs,
@@ -1342,4 +1364,394 @@ export async function cdpWait(options: CdpWaitOptions): Promise<CdpWaitResult> {
 		attempts: poll.attempts,
 		hint: `No element text containing ${JSON.stringify(wait.value)} appeared within ${wait.timeoutMs} ms. Take a fresh CDP snapshot to see the current state, or raise timeout_ms.`,
 	};
+}
+
+// ─── The shared CDP session (lazy, single-flight) ──────────────────────────────
+
+/** Default CDP debug port when COMPUTER_USE_CDP_PORT is unset or unusable. */
+export const DEFAULT_CDP_PORT = 9222;
+
+/** Highest port a debug endpoint can sit on. */
+const MAX_CDP_PORT = 65_535;
+
+/** Launch guidance attached to every discovery/connect failure. */
+const CDP_LAUNCH_HINT
+	= 'Launch a CDP-enabled browser first, e.g. chrome or msedge with '
+		+ '--remote-debugging-port=9222 (and a separate --user-data-dir when an everyday Chrome is already running), then retry.';
+
+/**
+ * The debug port for the shared session: `COMPUTER_USE_CDP_PORT` when it
+ * parses as an integer in 1-65535, otherwise the default 9222 — the same
+ * fallback the legacy env layer applies: an invalid value defaults rather
+ * than breaking the discovery URL.
+ */
+function cdpPortFromEnv(env: NodeJS.ProcessEnv = process.env): number {
+	const raw = env.COMPUTER_USE_CDP_PORT;
+	if (raw === undefined || raw.trim() === '') {
+		return DEFAULT_CDP_PORT;
+	}
+
+	const port = Number(raw.trim());
+	return Number.isInteger(port) && port >= 1 && port <= MAX_CDP_PORT ? port : DEFAULT_CDP_PORT;
+}
+
+/**
+ * Discover the first page target's webSocketDebuggerUrl over
+ * `GET /json/list`. Every failure mode — socket unreachable, HTTP
+ * error, a non-JSON body, no page target — is a CdpError CONNECT_FAILED
+ * carrying launch guidance, so the tool layer maps one uniform
+ * BACKEND_UNAVAILABLE instead of a raw transport error.
+ */
+async function discoverFirstPageWsUrl(port: number): Promise<string> {
+	const endpoint = `http://127.0.0.1:${port}/json/list`;
+	let response: Response;
+	try {
+		response = await fetch(endpoint, {signal: AbortSignal.timeout(DEFAULT_CONNECT_TIMEOUT_MS)});
+	} catch (error) {
+		throw new CdpError('CONNECT_FAILED', `Could not reach the browser debug endpoint ${endpoint}: ${error instanceof Error ? error.message : String(error)}.`, {suggestedNext: CDP_LAUNCH_HINT});
+	}
+
+	if (!response.ok) {
+		throw new CdpError('CONNECT_FAILED', `The browser debug endpoint ${endpoint} answered HTTP ${response.status}.`, {suggestedNext: CDP_LAUNCH_HINT});
+	}
+
+	let listings: unknown;
+	try {
+		listings = await response.json();
+	} catch {
+		throw new CdpError('CONNECT_FAILED', `The browser debug endpoint ${endpoint} returned a body that is not JSON.`, {suggestedNext: CDP_LAUNCH_HINT});
+	}
+
+	if (!Array.isArray(listings)) {
+		throw new CdpError('CONNECT_FAILED', `The browser debug endpoint ${endpoint} returned a non-array target listing.`, {suggestedNext: CDP_LAUNCH_HINT});
+	}
+
+	for (const listing of listings) {
+		if (!isRecord(listing) || listing.type !== 'page') {
+			continue;
+		}
+
+		const wsUrl = listing.webSocketDebuggerUrl;
+		if (typeof wsUrl === 'string' && wsUrl !== '') {
+			return wsUrl;
+		}
+	}
+
+	throw new CdpError('CONNECT_FAILED', 'No open page target was found on the browser debug endpoint. Open a tab in the CDP-enabled browser first.', {suggestedNext: 'Open or focus a page in the CDP-enabled browser, then retry.'});
+}
+
+/** The process-wide CDP session; null until the first tool call. No I/O happens at import. */
+let sharedCdpSession: CdpSession | null = null;
+
+/** The in-flight attach; concurrent callers share it instead of racing a second connect. */
+let sharedCdpSessionPromise: Promise<CdpSession> | null = null;
+
+/**
+ * Attach the shared session: resume a dropped one when possible, else
+ * discover the first page target and connect fresh. A session that
+ * cannot resume (the browser restarted, so its target id is gone) is
+ * closed and replaced within the same call — a resume failure is never
+ * the final answer while a fresh discovery might still succeed.
+ */
+async function attachSharedCdpSession(): Promise<CdpSession> {
+	const existing = sharedCdpSession;
+	if (existing !== null && existing.status !== 'closed') {
+		try {
+			await existing.resume();
+			return existing;
+		} catch {
+			// Yeniden bağlanılamadı: hedef gitmiştir (tarayıcı yeniden
+			// başladı); eski oturumu kapat, aynı çağrıda taze keşifle devam.
+			existing.close();
+			if (sharedCdpSession === existing) {
+				sharedCdpSession = null;
+			}
+		}
+	}
+
+	const wsUrl = await discoverFirstPageWsUrl(cdpPortFromEnv());
+	const allowedOrigins = allowedOriginsFromEnv();
+	const session = await CdpSession.connect({
+		wsUrl,
+		...(allowedOrigins !== undefined ? {allowedOrigins} : {}),
+	});
+	sharedCdpSession = session;
+	return session;
+}
+
+/**
+ * The process-wide CDP session: attach on first call, reuse the
+ * connected one afterwards, resume a dropped one, replace a closed one.
+ * Single-flight — concurrent callers share one in-flight attach — and a
+ * failed attach clears the in-flight promise, so the NEXT call retries
+ * instead of caching the rejection. Rejects with a CdpError on failure.
+ */
+export async function getSharedCdpSession(): Promise<CdpSession> {
+	const existing = sharedCdpSession;
+	if (existing !== null && existing.status === 'connected') {
+		return existing;
+	}
+
+	if (sharedCdpSessionPromise === null) {
+		sharedCdpSessionPromise = attachSharedCdpSession().finally(() => {
+			sharedCdpSessionPromise = null;
+		});
+	}
+
+	return sharedCdpSessionPromise;
+}
+
+/** The shared session's observable state — a pure read, never connects. */
+export type SharedCdpStatus =
+	| {state: 'idle'}
+	| {
+		state: CdpSessionStatus;
+		/** The target's webSocketDebuggerUrl the session is attached to. */
+		target: string;
+		/** Last known page URL (undefined until the first probe/navigation). */
+		currentUrl: string | undefined;
+		/** Whether a JavaScript dialog is currently open on the page. */
+		dialogOpen: boolean;
+	};
+
+/**
+ * Report the shared CDP session without connecting: {state:'idle'}
+ * before the first use, otherwise the session's lifecycle state, its
+ * target, the last known page URL and whether a JavaScript dialog is
+ * open. Pure and synchronous — safe for status surfaces at any time.
+ */
+export function sharedCdpStatus(): SharedCdpStatus {
+	const session = sharedCdpSession;
+	if (session === null) {
+		return {state: 'idle'};
+	}
+
+	return {
+		state: session.status,
+		target: session.targetWebSocketUrl,
+		currentUrl: session.currentUrl,
+		dialogOpen: session.pendingDialog !== null,
+	};
+}
+
+// ─── Registration seam: registerCdpTools ───────────────────────────────────────
+
+/**
+ * Map a seam-layer failure to the thrown-ToolError voice: adapter
+ * ToolErrors (INVALID_INPUT, STALE_REF, POLICY_DENIED, …) pass through
+ * untouched — frozen shapes the registration wrapper already knows; a
+ * CdpError becomes BACKEND_UNAVAILABLE carrying the session's own
+ * LLM-facing message and guidance (the adapter contract above lets
+ * CdpErrors propagate typed — this is where they become ToolErrors);
+ * anything else rethrows for the wrapper's fixed INTERNAL copy. The
+ * mirror of the adapters' {@link backendUnavailable}, from the other
+ * side of the boundary.
+ */
+function cdpFailureToToolError(error: unknown, context: string): never {
+	if (isToolError(error)) {
+		// eslint-disable-next-line @typescript-eslint/only-throw-error
+		throw error;
+	}
+
+	if (isCdpError(error)) {
+		// eslint-disable-next-line @typescript-eslint/only-throw-error
+		throw toolError('BACKEND_UNAVAILABLE', `${context} failed: ${sanitizeCdpUntrusted(error.message)}.`, {
+			...(error.hint !== undefined ? {hint: error.hint} : {}),
+			...(error.suggestedNext !== undefined ? {suggestedNext: error.suggestedNext} : {}),
+		});
+	}
+
+	throw error;
+}
+
+/** Options accepted by {@link registerCdpTools}. */
+export type CdpToolRegistrationOptions = {
+	/**
+	 * A live session every call uses directly (tests, or a registration
+	 * owner that manages its own connection). Takes precedence over
+	 * {@link CdpToolRegistrationOptions.getSession}.
+	 */
+	session?: CdpToolSession | undefined;
+	/** Async session provider; default: the lazy {@link getSharedCdpSession}. */
+	getSession?: (() => Promise<CdpToolSession>) | undefined;
+	/** Ref memory the tools resolve through; default: {@link cdpRefStore}. */
+	refs?: CdpRefStore | undefined;
+};
+
+/**
+ * Register the CDP tool trio on an MCP server — the WS8.3 seam, with
+ * the same contract as registerWait / registerWorkflowTools: NOT wired
+ * into registerAll; a registration owner that owns the catalog calls
+ * this directly. The three entries already live in the tool catalog;
+ * titles, descriptions and annotations below repeat it verbatim so the
+ * seam never drifts from the published copy. Handlers guard through
+ * assertActionAllowed (cdp_act passes its action so the per-action
+ * tiers apply), audit allowed calls, map a CdpError to
+ * BACKEND_UNAVAILABLE through {@link cdpFailureToToolError}, and fence
+ * every page-authored payload — the cdp_snapshot listing through
+ * {@link fenceUntrusted}, the cdp_act / cdp_wait results through
+ * {@link fencedJsonResult} (the adapters already sanitise every
+ * untrusted field those results carry).
+ */
+export function registerCdpTools(server: McpServer, options: CdpToolRegistrationOptions = {}): void {
+	const {session} = options;
+	const refs = options.refs ?? cdpRefStore;
+	const getSession: () => Promise<CdpToolSession> = session !== undefined
+		? async () => session
+		: options.getSession ?? getSharedCdpSession;
+
+	// ── cdp_snapshot ──────────────────────────────────────────────────────────
+	server.registerTool(
+		'cdp_snapshot',
+		{
+			title: 'CDP Snapshot',
+			description: 'Capture a compact, ref-addressable snapshot of the current page through a persistent CDP session: indexed interactive elements, a stable snapshot_id and sanitised untrusted DOM text. Use the refs with cdp_act and cdp_wait. Windows-only; requires a CDP-enabled Chrome/Edge browser.',
+			inputSchema: z.object({
+				max_elements: z
+					.number()
+					.int()
+					.min(1)
+					.max(CDP_HARD_CAP_MAX_ELEMENTS)
+					.optional()
+					.describe(`Max interactive elements to return (default ${CDP_DEFAULT_MAX_ELEMENTS}, cap ${CDP_HARD_CAP_MAX_ELEMENTS})`),
+			}).strict(),
+			annotations: {
+				readOnlyHint: true, idempotentHint: false, destructiveHint: false, openWorldHint: true,
+			},
+		},
+		async (args) => {
+			const {max_elements} = args as {max_elements?: number};
+			assertActionAllowed('cdp_snapshot');
+			try {
+				const result = await cdpSnapshot({
+					session: await getSession(),
+					refs,
+					...(max_elements !== undefined ? {maxElements: max_elements} : {}),
+				});
+
+				auditLog({tool: 'cdp_snapshot', outcome: 'allowed', detail: result.url});
+				// Sayfa metni fence içinde döner; structuredContent kopyası
+				// adapter'in zaten sanitise ettiği alanları taşır (entries
+				// bilinçli olarak dışlanır — ham DOM tutamaçları ve sanitise
+				// edilmemiş metin içerirler).
+				return {
+					content: [{type: 'text' as const, text: fenceUntrusted(result.text, 'cdp_snapshot')}],
+					structuredContent: {
+						snapshotId: result.snapshotId,
+						title: result.title,
+						url: result.url,
+						elements: [...result.elements],
+					},
+				};
+			} catch (error) {
+				cdpFailureToToolError(error, 'Taking a CDP snapshot');
+			}
+		},
+	);
+
+	// ── cdp_act ───────────────────────────────────────────────────────────────
+	server.registerTool(
+		'cdp_act',
+		{
+			title: 'CDP Act',
+			description: 'Drive one CDP element by its cdp_snapshot ref: click, type, set_value or focus, or wait for a condition. The ref is re-verified against the live page before anything runs — a stale ref returns STALE_REF, so take a fresh cdp_snapshot and re-select. Windows-only; requires a CDP-enabled Chrome/Edge browser.',
+			inputSchema: z.object({
+				ref: z.string()
+					.regex(CDP_REF_PATTERN)
+					.describe('Element ref from the last cdp_snapshot, e.g. "c3".'),
+				action: z.enum(['click', 'type', 'set_value', 'focus', 'wait'])
+					.describe('click = real mouse event at the element centre; type = focus then type (appends); set_value = replace the value and verify the readback; focus = in-page focus; wait = poll the element until it re-matches (and, with value, until its text contains value).'),
+				value: z.string()
+					.optional()
+					.describe('type: the text to type; set_value: the replacement value ("" clears); wait: the case-insensitive substring to await in the element text.'),
+				timeout_ms: z.number()
+					.int()
+					.min(0)
+					.max(CDP_WAIT_MAX_TIMEOUT_MS)
+					.optional()
+					.describe(`Wait budget in milliseconds for action "wait" only (default ${CDP_WAIT_DEFAULT_TIMEOUT_MS}).`),
+			}).strict(),
+			annotations: {
+				readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: true,
+			},
+		},
+		async (args) => {
+			const {ref, action, value, timeout_ms} = args as {ref: string; action: CdpActAction; value?: string; timeout_ms?: number};
+			assertActionAllowed('cdp_act', action);
+			try {
+				const result = await cdpAct({
+					session: await getSession(),
+					refs,
+					ref,
+					action,
+					...(value !== undefined ? {value} : {}),
+					...(timeout_ms !== undefined ? {timeout_ms} : {}),
+				});
+
+				// Girilen metin denetim kaydına asla yazılmaz — parola olabilir.
+				auditLog({
+					tool: 'cdp_act', action, outcome: 'allowed', detail: `ref=${ref}`,
+				});
+				return fencedJsonResult(result, 'cdp_act');
+			} catch (error) {
+				cdpFailureToToolError(error, `Acting on ref ${ref} (${action})`);
+			}
+		},
+	);
+
+	// ── cdp_wait ──────────────────────────────────────────────────────────────
+	server.registerTool(
+		'cdp_wait',
+		{
+			title: 'CDP Wait',
+			description: 'Wait until a CDP page condition holds — cheaper and more reliable than sleeping between cdp_act calls. Returns {found, snapshot_id? when found via a ref, hint? when not found}; a stale or unknown ref is not an error, just found:false — take a fresh cdp_snapshot. Windows-only; requires a CDP-enabled Chrome/Edge browser.',
+			inputSchema: z.object({
+				condition: z.enum(['ref', 'name'])
+					.describe('ref = wait until a recorded ref from the last cdp_snapshot re-matches a live element; name = wait until some element text contains value (case-insensitive).'),
+				value: z.string()
+					.optional()
+					.describe('ref: the ref like "c3"; name: the case-insensitive text substring to await.'),
+				timeout_ms: z.number()
+					.int()
+					.min(0)
+					.max(CDP_WAIT_MAX_TIMEOUT_MS)
+					.optional()
+					.describe(`Wait budget in milliseconds (default ${CDP_WAIT_DEFAULT_TIMEOUT_MS}).`),
+			}).strict(),
+			annotations: {
+				readOnlyHint: true, idempotentHint: false, destructiveHint: false, openWorldHint: true,
+			},
+		},
+		async (args) => {
+			const {condition, value, timeout_ms} = args as {condition: CdpWaitCondition; value?: string; timeout_ms?: number};
+			assertActionAllowed('cdp_wait', condition);
+			try {
+				const result = await cdpWait({
+					session: await getSession(),
+					refs,
+					condition,
+					...(value !== undefined ? {value} : {}),
+					...(timeout_ms !== undefined ? {timeout_ms} : {}),
+				});
+
+				auditLog({
+					tool: 'cdp_wait', action: condition, outcome: 'allowed', detail: value,
+				});
+				// Katalog, ref koşuluyla bulununca snapshot_id sözü verir;
+				// adapter bu alanı taşımaz, seam ekler — ref koşulu her
+				// zaman en son kayıtlı anlık görüntüye çözülür.
+				const refSnapshotId = condition === 'ref' && result.found ? refs.latestSnapshotId : null;
+				return fencedJsonResult({
+					found: result.found,
+					attempts: result.attempts,
+					...(refSnapshotId !== null ? {snapshot_id: refSnapshotId} : {}),
+					...(result.matched_by !== undefined ? {matched_by: result.matched_by} : {}),
+					...(result.matched !== undefined ? {matched: result.matched} : {}),
+					...(result.hint !== undefined ? {hint: result.hint} : {}),
+				}, 'cdp_wait');
+			} catch (error) {
+				cdpFailureToToolError(error, `Waiting on the CDP ${condition} condition`);
+			}
+		},
+	);
 }

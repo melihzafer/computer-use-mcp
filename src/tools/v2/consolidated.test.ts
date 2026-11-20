@@ -302,9 +302,9 @@ describe('registerConsolidatedV2', () => {
 		registerConsolidatedV2(registrar, new Map());
 
 		expect(calls.map((call) => call.name)).toEqual(['window', 'app', 'clipboard', 'system', 'batch']);
-		// The five names are exactly the committed TOOL_NAMES tail —
-		// they register after every v1 tool.
-		expect([...TOOL_NAMES.slice(-5)]).toEqual(['window', 'app', 'clipboard', 'system', 'batch']);
+		// The five names follow every v1 tool in the committed TOOL_NAMES
+		// order — the M8 workflow/CDP block now closes the tail.
+		expect([...TOOL_NAMES.slice(-12, -7)]).toEqual(['window', 'app', 'clipboard', 'system', 'batch']);
 	});
 
 	it('carries the catalog title, description and annotations for each tool', () => {

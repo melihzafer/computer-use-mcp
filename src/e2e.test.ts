@@ -229,6 +229,16 @@ describe.each([
 				'clipboard',
 				'system',
 				'batch',
+				// M8: the four workflow_* tools (cross-platform) then the
+				// three cdp_* tools (win32-only), appended after `batch`
+				// exactly as TOOL_NAMES / TOOL_CATALOG commit — 49 on win32.
+				'workflow_run',
+				'workflow_list',
+				'workflow_save',
+				'workflow_migrate',
+				'cdp_snapshot',
+				'cdp_act',
+				'cdp_wait',
 			]);
 			expect(result.tools[0]).toMatchObject({
 				name: 'computer',

@@ -245,6 +245,34 @@
     {
       "name": "batch",
       "description": "v2 consolidated sequence runner: run up to 50 computer actions in ONE call (e.g. click → type → key), stopping at the first error by default. Reduces round-trips; returns a per-step summary and the final screenshot if any action took one. Replaces computer_batch."
+    },
+    {
+      "name": "workflow_run",
+      "description": "Run a workflows-v2 document end to end and report how far it got. Pass name (a saved workflow) or workflow (an inline document), plus values for its declared parameters. Returns {ok, name, trace, errors?, fingerprint?}: the trace lists every completed step occurrence in order; failures are typed errors in the result, never a throw. A workflow that recorded an environment fingerprint fails closed with FINGERPRINT_MISMATCH unless the current environment confirms; pass allow_fingerprint_mismatch:true to skip that guard deliberately."
+    },
+    {
+      "name": "workflow_list",
+      "description": "List saved workflows (.json documents in the workflow store) with name, description, parameters and step count. Never throws: a missing store is an empty answer, unreadable or invalid files are reported in an invalid list, and optional dir scopes the listing to a store subdirectory (paths escaping the store, UNC paths and alternate data streams are rejected as data)."
+    },
+    {
+      "name": "workflow_save",
+      "description": "Validate a workflows-v2 document strictly and save it under name (which must equal workflow.name). Writes atomically (temp file + rename); a previous version is ARCHIVED as name.json.<timestamp>.bak, never deleted. Traversal, UNC and alternate-data-stream names are rejected, and validation failures are reported as typed errors without writing anything."
+    },
+    {
+      "name": "workflow_migrate",
+      "description": "Migrate a v1 macro (a saved macro name, or an inline json document) to a workflows-v2 document IN MEMORY. Nothing is written and the v1 file is never modified; pass the returned workflow to workflow_save to persist it. The current environment fingerprint (when the host captured one) is attached to the result."
+    },
+    {
+      "name": "cdp_snapshot",
+      "description": "Capture a compact, ref-addressable snapshot of the current page through a persistent CDP session: indexed interactive elements, a stable snapshot_id and sanitised untrusted DOM text. Use the refs with cdp_act and cdp_wait. Windows-only; requires a CDP-enabled Chrome/Edge browser."
+    },
+    {
+      "name": "cdp_act",
+      "description": "Drive one CDP element by its cdp_snapshot ref: click, type, set_value or focus, or wait for a condition. The ref is re-verified against the live page before anything runs — a stale ref returns STALE_REF, so take a fresh cdp_snapshot and re-select. Windows-only; requires a CDP-enabled Chrome/Edge browser."
+    },
+    {
+      "name": "cdp_wait",
+      "description": "Wait until a CDP page condition holds — cheaper and more reliable than sleeping between cdp_act calls. Returns {found, snapshot_id? when found via a ref, hint? when not found}; a stale or unknown ref is not an error, just found:false — take a fresh cdp_snapshot. Windows-only; requires a CDP-enabled Chrome/Edge browser."
     }
   ],
   "compatibility": {

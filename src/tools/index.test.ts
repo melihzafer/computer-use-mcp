@@ -13,8 +13,9 @@ import {COMPAT_ENV, V1_ALIASES} from './v2/consolidated.js';
 /**
  * M2.5 / WS2.5 assembly expectations for `registerAll`:
  *
- * - without `options.policy` the LEGACY default preserves the M2+M7
- *   surface: all 42 catalogued tools (37 v1 + 5 consolidated v2), in the
+ * - without `options.policy` the LEGACY default preserves the M2+M7+M8
+ *   surface: all 49 catalogued tools (37 v1 + 5 consolidated v2 + 7 M8
+ *   workflow/CDP), in the
  *   committed order — NOT the loader's core-only standard default (the
  *   e2e tools/list expectation pins this surface, so the default must not
  *   shrink it);
@@ -65,14 +66,15 @@ function makeFakeServer(): {server: McpServer; names: string[]} {
 // ─── The legacy default keeps the M2 surface ────────────────────────────────────
 
 describe('registerAll without a policy (legacy default)', () => {
-	it('registers all 42 tools in TOOL_NAMES order', () => {
+	it('registers all 49 tools in TOOL_NAMES order', () => {
 		const {server, names} = makeFakeServer();
 
 		registerAll(server, {platform: 'win32'});
 
-		// M2 behaviour-parity plus M7.2: the unrestricted legacy policy
-		// keeps the full 42-tool surface (37 v1 + 5 consolidated v2) the
-		// e2e tools/list test commits to.
+		// M2 behaviour-parity plus M7.2, extended by M8: the unrestricted
+		// legacy policy keeps the full 49-tool surface (37 v1 + 5
+		// consolidated v2 + 7 workflow/CDP) the e2e tools/list test
+		// commits to.
 		expect(names).toEqual([...TOOL_NAMES]);
 	});
 
@@ -102,7 +104,7 @@ describe('registerAll without a policy (legacy default)', () => {
 		// The no-options path (what createServer's default and the e2e
 		// drive) applies the legacy policy on process.platform: every
 		// catalogued tool declaring the current platform registers. On
-		// win32 that is exactly the committed 42-tool surface.
+		// win32 that is exactly the committed 49-tool surface.
 		const expected = TOOL_CATALOG
 			.filter((entry) => entry.platforms.includes(process.platform as Platform))
 			.map((entry) => entry.name);
@@ -194,11 +196,13 @@ describe('registerAll v1 alias compatibility', () => {
 
 	beforeEach(() => {
 		savedCompat = process.env[COMPAT_ENV];
+		// eslint-disable-next-line @typescript-eslint/no-dynamic-delete -- ortam değişkeni gerçekten kaldırılmalı, "undefined" atanmaz.
 		delete process.env[COMPAT_ENV];
 	});
 
 	afterEach(() => {
 		if (savedCompat === undefined) {
+			// eslint-disable-next-line @typescript-eslint/no-dynamic-delete -- yukarıdaki gibi: değişken kaldırılır.
 			delete process.env[COMPAT_ENV];
 		} else {
 			process.env[COMPAT_ENV] = savedCompat;
@@ -213,11 +217,11 @@ describe('registerAll v1 alias compatibility', () => {
 			expect(names, alias).toContain(alias);
 		}
 
-		expect(names).toHaveLength(42);
+		expect(names).toHaveLength(49);
 		expect(names).toEqual([...TOOL_NAMES]);
 	});
 
-	it('hides exactly the seven aliases when compat is off, keeping the other 35 tools', () => {
+	it('hides exactly the seven aliases when compat is off, keeping the other 42 tools', () => {
 		process.env[COMPAT_ENV] = 'off';
 		const {server, names} = makeFakeServer();
 		registerAll(server, {platform: 'win32'});
@@ -226,9 +230,9 @@ describe('registerAll v1 alias compatibility', () => {
 			expect(names, alias).not.toContain(alias);
 		}
 
-		// 42 committed tools minus the seven aliases — the five v2 tools
-		// AND every non-aliased v1 tool stay registered.
-		expect(names).toHaveLength(35);
+		// 49 committed tools minus the seven aliases — the five v2 tools,
+		// the seven M8 tools AND every non-aliased v1 tool stay registered.
+		expect(names).toHaveLength(42);
 		expect(names).toEqual(TOOL_NAMES.filter((name) => !(name in V1_ALIASES)));
 		for (const v2 of ['window', 'app', 'clipboard', 'system', 'batch']) {
 			expect(names).toContain(v2);
@@ -244,7 +248,7 @@ describe('registerAll v1 alias compatibility', () => {
 			const {server, names} = makeFakeServer();
 			registerAll(server, {platform: 'win32'});
 			expect(names, value).not.toContain('list_windows');
-			expect(names, value).toHaveLength(35);
+			expect(names, value).toHaveLength(42);
 		}
 	});
 
@@ -254,7 +258,7 @@ describe('registerAll v1 alias compatibility', () => {
 			const {server, names} = makeFakeServer();
 			registerAll(server, {platform: 'win32'});
 			expect(names, value).toContain('list_windows');
-			expect(names, value).toHaveLength(42);
+			expect(names, value).toHaveLength(49);
 		}
 	});
 

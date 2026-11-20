@@ -3,10 +3,11 @@ import type {ToolName} from './types.js';
 import {DEFAULT_TOOLSET, TOOL_NAMES} from './types.js';
 
 /**
- * The 42 names in registerAll order. Duplicated here on purpose: this file
- * drifts loudly (order, count, spelling) if src/core/types.ts changes
- * without the catalog following. The five M7.2 consolidated v2 tools
- * (window / app / clipboard / system / batch) append after `wait`.
+ * The 49 catalogued names in committed order. Duplicated here on purpose:
+ * this file drifts loudly (order, count, spelling) if src/core/types.ts
+ * changes without the catalog following. The five M7.2 consolidated v2
+ * tools (window / app / clipboard / system / batch) append after `wait`,
+ * and the seven M8 tools (workflow_* then cdp_*) append after `batch`.
  */
 const EXPECTED_NAMES: readonly ToolName[] = [
 	'computer',
@@ -51,10 +52,17 @@ const EXPECTED_NAMES: readonly ToolName[] = [
 	'clipboard',
 	'system',
 	'batch',
+	'workflow_run',
+	'workflow_list',
+	'workflow_save',
+	'workflow_migrate',
+	'cdp_snapshot',
+	'cdp_act',
+	'cdp_wait',
 ];
 
 describe('TOOL_NAMES (frozen)', () => {
-	it('lists the 42 registered tools in registration order', () => {
+	it('lists the 49 catalogued tools in committed order', () => {
 		expect([...TOOL_NAMES]).toEqual(EXPECTED_NAMES);
 	});
 
@@ -64,7 +72,7 @@ describe('TOOL_NAMES (frozen)', () => {
 
 	it('is a readonly tuple of ToolName', () => {
 		const names: readonly ToolName[] = TOOL_NAMES;
-		expect(names).toHaveLength(42);
+		expect(names).toHaveLength(49);
 	});
 });
 

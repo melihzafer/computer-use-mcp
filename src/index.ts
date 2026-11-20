@@ -1,13 +1,16 @@
 // Library exports for programmatic usage
 import {createRequire} from 'node:module';
 import {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
+import {allowedOriginsFromEnv} from './browser/cdpSession.js';
 import {TOOL_CATALOG} from './core/catalog.js';
 import type {JsonObject} from './core/types.js';
 import type {PolicyConfig} from './core/types.js';
 import {SERVER_INSTRUCTIONS} from './instructions.js';
 import {type PolicyLoadResult, loadPolicy} from './policy/engine.js';
+import {sharedCdpStatus} from './browser/cdpTools.js';
 import {registerAll} from './tools/index.js';
 import {estopStatus} from './tools/system.js';
+import {runWorkflowList} from './tools/workflow.js';
 
 // Read version from package.json at runtime so it stays in sync automatically
 let packageVersion = '0.0.0';
@@ -41,6 +44,12 @@ const STATUS_URI = 'status://current';
 
 /** Tool-catalog resource URI served on every server (M7.4). */
 const CATALOG_URI = 'catalog://tools';
+
+/** Workflow-store listing resource URI served on every server (M8). */
+const WORKFLOWS_URI = 'workflows://list';
+
+/** CDP session status resource URI served on every server (M8). */
+const CDP_STATUS_URI = 'cdp://status';
 
 /**
  * Transport auth mode derived from the environment, for the status
@@ -138,6 +147,48 @@ function registerCatalogResource(server: McpServer): void {
 }
 
 /**
+ * Register the two M8 resources: `workflows://list` (the saved-workflow
+ * store as JSON, from the very same `runWorkflowList` the `workflow_list`
+ * tool uses — so the resource is a read of the store, never a second
+ * implementation) and `cdp://status` (the configured debug endpoint, the
+ * effective origin allowlist and the shared CDP session's state).
+ */
+function registerWorkflowAndCdpResources(server: McpServer, loaded: PolicyLoadResult): void {
+	server.registerResource('workflows', WORKFLOWS_URI, {
+		title: 'Saved workflows',
+		description: 'JSON list of the saved workflows-v2 documents in the workflow store (name, description, parameters, step count and fingerprint flag), with any unreadable or invalid files reported per file. The same result the workflow_list tool serves.',
+		mimeType: 'application/json',
+	}, async () => {
+		const listed = runWorkflowList({}, {});
+		return {
+			contents: [{
+				uri: WORKFLOWS_URI,
+				mimeType: 'application/json',
+				text: JSON.stringify(listed.structuredContent, null, 2),
+			}],
+		};
+	});
+
+	server.registerResource('cdp-status', CDP_STATUS_URI, {
+		title: 'CDP status',
+		description: 'CDP wiring status JSON: the local DevTools debug endpoint (COMPUTER_USE_CDP_PORT, default 9222), the effective browser-origin allowlist, and the shared CDP session state (status, page URL, ref/snapshot counts). Reporting only — it does not connect or change any session.',
+		mimeType: 'application/json',
+	}, async () => ({
+		contents: [{
+			uri: CDP_STATUS_URI,
+			mimeType: 'application/json',
+			text: JSON.stringify({
+				debugEndpoint: `http://127.0.0.1:${process.env.COMPUTER_USE_CDP_PORT ?? '9222'}`,
+				allowedOrigins: loaded.policy.allowedOrigins ?? allowedOriginsFromEnv() ?? [],
+				// The shared session's own reporter, so the resource and the
+				// cdp_* tools can never disagree about connection state.
+				session: sharedCdpStatus(),
+			} as unknown as JsonObject, null, 2),
+		}],
+	}));
+}
+
+/**
  * The `computer-use` prompt (M7.4): the session bootstrap a client can
  * pull explicitly (`prompts/get`) instead of relying on the initialize
  * instructions. User-role, task-agnostic, and routed to the v2 names —
@@ -153,7 +204,22 @@ const COMPUTER_USE_PROMPT = 'Drive this desktop with computer-use-mcp. '
 	+ 'Sequences: batch runs up to 50 computer actions in one call. '
 	+ 'Gated tools may be denied by the effective policy — read policy://effective before changing configuration.';
 
-/** Register the `computer-use` prompt (M7.4). */
+/**
+ * The `workflows` prompt (M8): the four-step save/migrate/run guide a
+ * client can pull explicitly (`prompts/get`). User-role and task-agnostic,
+ * framed around the real tool names and their two non-obvious contracts:
+ * a recorded environment fingerprint fails CLOSED, and re-saving a name
+ * ARCHIVES the old file as `.bak` rather than deleting it.
+ */
+const WORKFLOWS_PROMPT = 'Use the workflows-v2 tools to record and replay desktop tasks. '
+	+ 'Start with workflow_list to see the saved .json documents (name, description, parameters, step count). '
+	+ 'To bring over an old macro, call workflow_migrate with its saved name or an inline v1 json document — migration is in-memory only, nothing is written; pass the returned document to workflow_save to persist it under a name that matches document.name. '
+	+ 'workflow_save validates strictly before writing, writes atomically, and ARCHIVES the previous version as <name>.json.<timestamp>.bak instead of deleting it — never expect a save to erase history. '
+	+ 'Run a saved workflow with workflow_run {name, parameters} or an inline one with workflow_run {workflow}; the result reports ok, a step-by-step trace and typed errors. '
+	+ 'A workflow that recorded an environment fingerprint FAILS CLOSED with FINGERPRINT_MISMATCH unless the current environment confirms it — investigate the mismatch instead of silently retrying; set allow_fingerprint_mismatch:true only when you deliberately accept that risk, and say so. '
+	+ 'Read workflows://list for the current store and cdp://status for the browser wiring before a browser-backed run.';
+
+/** Register the `computer-use` and `workflows` prompts. */
 function registerPrompts(server: McpServer): void {
 	server.registerPrompt('computer-use', {
 		title: 'Computer use',
@@ -162,6 +228,16 @@ function registerPrompts(server: McpServer): void {
 		messages: [{
 			role: 'user',
 			content: {type: 'text', text: COMPUTER_USE_PROMPT},
+		}],
+	}));
+
+	server.registerPrompt('workflows', {
+		title: 'Workflows',
+		description: 'Guide for listing, migrating, saving and running workflows-v2 documents, including the fail-closed fingerprint guard and the .bak archive on re-save.',
+	}, async () => ({
+		messages: [{
+			role: 'user',
+			content: {type: 'text', text: WORKFLOWS_PROMPT},
 		}],
 	}));
 }
@@ -176,10 +252,12 @@ function registerPrompts(server: McpServer): void {
  *   catalogued tools) via `registerAll`'s legacy default, and the loader's
  *   effective policy is still resolved for the resources below;
  * - `instructions` routes the model (src/instructions.ts);
- * - the `policy://effective`, `status` and `catalog://tools` resources
- *   expose the effective policy, its warnings/errors, the platform, the
- *   auth mode and the full tool catalog;
- * - the `computer-use` prompt (M7.4) serves the session bootstrap.
+ * - the `policy://effective`, `status`, `catalog://tools`,
+ *   `workflows://list` and `cdp://status` resources expose the effective
+ *   policy, its warnings/errors, the platform, the auth mode, the full
+ *   tool catalog, the saved workflows and the CDP wiring;
+ * - the `computer-use` and `workflows` prompts serve the session and
+ *   workflow bootstraps.
  */
 export function createServer(options?: CreateServerOptions): McpServer {
 	const explicit = options?.policy;
@@ -199,6 +277,7 @@ export function createServer(options?: CreateServerOptions): McpServer {
 	registerAll(server, explicit === undefined ? undefined : {policy: explicit});
 	registerStatusResources(server, loaded, explicit === undefined ? 'legacy-default' : 'policy');
 	registerCatalogResource(server);
+	registerWorkflowAndCdpResources(server, loaded);
 	registerPrompts(server);
 
 	return server;

@@ -1,6 +1,5 @@
 /**
- * Static catalog of the 42 tools `registerAll` registers (M2.1 / WS2.1,
- * extended by M7.2).
+ * Static catalog of the 49 tools (M2.1 / WS2.1, extended by M7.2 and M8).
  *
  * One `ToolCatalogEntry` per `ToolName`, in `registerAll` order: the single
  * source of truth for tools/list metadata, README tables, registration-time
@@ -30,10 +29,11 @@
  *   `destructive`). Per the frozen contract the `browser` domain covers
  *   browser_* WRITE actions, so read-only browser observations
  *   (`browser_snapshot`, `browser_tabs` 'list') sit on the ladder as
- *   'read'.
+ *   'read'. The M8 cdp_* write actions join the `browser` domain; the
+ *   workflow_* tools stay on the effect ladder.
  * - `untrustedOutput` — the tool can return untrusted text (screen text,
  *   clipboard, scraped pages, browser DOM, file contents) that the M6
- *   pipeline fences. Exactly eight tools; see the note at the bottom of
+ *   pipeline fences. Exactly twelve tools; see the note at the bottom of
  *   this file for deliberate exclusions.
  *
  * M7.3 alias marking: the seven v1 tools the M7.2 consolidation replaces
@@ -735,14 +735,127 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
 		actionTiers: {'*': 'write'},
 		untrustedOutput: false,
 	},
+	// ─── The seven M8 tools ─────────────────────────────────────────────────────
+	// The four workflow_* tools are cross-platform and belong to the
+	// opt-in `workflow` toolset; the three cdp_* tools drive a persistent
+	// CDP session, are win32-only and join the `browser` toolset. Appended
+	// after `batch` exactly as TOOL_NAMES commits.
+	{
+		name: 'workflow_run',
+		title: 'Run Workflow',
+		description: 'Run a workflows-v2 document end to end and report how far it got. Pass name (a saved workflow) or workflow (an inline document), plus values for its declared parameters. Returns {ok, name, trace, errors?, fingerprint?}: the trace lists every completed step occurrence in order; failures are typed errors in the result, never a throw. A workflow that recorded an environment fingerprint fails closed with FINGERPRINT_MISMATCH unless the current environment confirms; pass allow_fingerprint_mismatch:true to skip that guard deliberately.',
+		toolset: 'workflow',
+		platforms: ALL_PLATFORMS,
+		// Replays arbitrary steps and can change UI/desktop state — 'write'
+		// on the effect ladder. The trace can echo step output authored by
+		// the apps it drives, so untrustedOutput is true.
+		annotations: {
+			readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false,
+		},
+		actionTiers: {'*': 'write'},
+		untrustedOutput: true,
+	},
+	{
+		name: 'workflow_list',
+		title: 'List Workflows',
+		description: 'List saved workflows (.json documents in the workflow store) with name, description, parameters and step count. Never throws: a missing store is an empty answer, unreadable or invalid files are reported in an invalid list, and optional dir scopes the listing to a store subdirectory (paths escaping the store, UNC paths and alternate data streams are rejected as data).',
+		toolset: 'workflow',
+		platforms: ALL_PLATFORMS,
+		annotations: {
+			readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false,
+		},
+		actionTiers: {'*': 'read'},
+		untrustedOutput: false,
+	},
+	{
+		name: 'workflow_save',
+		title: 'Save Workflow',
+		description: 'Validate a workflows-v2 document strictly and save it under name (which must equal workflow.name). Writes atomically (temp file + rename); a previous version is ARCHIVED as name.json.<timestamp>.bak, never deleted. Traversal, UNC and alternate-data-stream names are rejected, and validation failures are reported as typed errors without writing anything.',
+		toolset: 'workflow',
+		platforms: ALL_PLATFORMS,
+		// Re-saving under a different name adds a file rather than replacing
+		// one, and the default refuses a repeat save — not idempotent.
+		annotations: {
+			readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false,
+		},
+		actionTiers: {'*': 'write'},
+		untrustedOutput: false,
+	},
+	{
+		name: 'workflow_migrate',
+		title: 'Migrate Macro To Workflow',
+		description: 'Migrate a v1 macro (a saved macro name, or an inline json document) to a workflows-v2 document IN MEMORY. Nothing is written and the v1 file is never modified; pass the returned workflow to workflow_save to persist it. The current environment fingerprint (when the host captured one) is attached to the result.',
+		toolset: 'workflow',
+		platforms: ALL_PLATFORMS,
+		// Conversion is in-memory only: no write, same input yields the same
+		// document, so both readOnlyHint and idempotentHint are true.
+		annotations: {
+			readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false,
+		},
+		actionTiers: {'*': 'read'},
+		untrustedOutput: false,
+	},
+	{
+		name: 'cdp_snapshot',
+		title: 'CDP Snapshot',
+		description: 'Capture a compact, ref-addressable snapshot of the current page through a persistent CDP session: indexed interactive elements, a stable snapshot_id and sanitised untrusted DOM text. Use the refs with cdp_act and cdp_wait. Windows-only; requires a CDP-enabled Chrome/Edge browser.',
+		toolset: 'browser',
+		platforms: WINDOWS_ONLY,
+		// Page DOM text is attacker-controlled, like browser_snapshot —
+		// fenced as untrusted. Every call mints fresh refs, so unlike
+		// browser_snapshot it is not idempotent; the browser is an open world.
+		annotations: {
+			readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true,
+		},
+		actionTiers: {'*': 'read'},
+		untrustedOutput: true,
+	},
+	{
+		name: 'cdp_act',
+		title: 'CDP Act',
+		description: 'Drive one CDP element by its cdp_snapshot ref: click, type, set_value or focus, or wait for a condition. The ref is re-verified against the live page before anything runs — a stale ref returns STALE_REF, so take a fresh cdp_snapshot and re-select. Windows-only; requires a CDP-enabled Chrome/Edge browser.',
+		toolset: 'browser',
+		platforms: WINDOWS_ONLY,
+		// CDP input/value mutation sits in the `browser` domain (the
+		// M5b act tool's 'write' ladder is for Windows UIA, not CDP).
+		// Only 'wait' observes, so it stays on the 'read' rung. Results can
+		// echo page-authored text, hence untrustedOutput.
+		annotations: {
+			readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true,
+		},
+		actionTiers: {
+			click: 'browser',
+			type: 'browser',
+			set_value: 'browser',
+			focus: 'browser',
+			wait: 'read',
+		},
+		untrustedOutput: true,
+	},
+	{
+		name: 'cdp_wait',
+		title: 'CDP Wait',
+		description: 'Wait until a CDP page condition holds — cheaper and more reliable than sleeping between cdp_act calls. Returns {found, snapshot_id? when found via a ref, hint? when not found}; a stale or unknown ref is not an error, just found:false — take a fresh cdp_snapshot. Windows-only; requires a CDP-enabled Chrome/Edge browser.',
+		toolset: 'browser',
+		platforms: WINDOWS_ONLY,
+		// Pure observation of the page, like the core wait tool; the CDP
+		// session is an open world and the result can include page text.
+		annotations: {
+			readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true,
+		},
+		actionTiers: {'*': 'read'},
+		untrustedOutput: true,
+	},
 ];
 
 // Untrusted-output judgment, for the record: the fenced set is the six tools
 // named in the M2.1 spec — clipboard_read, list_ui_elements, ocr,
 // file_system, web_scrape, browser_snapshot — plus the M5b `snapshot`, whose
 // element names/values are the same class of screen text list_ui_elements
-// returns, and the M7.2 `clipboard`, whose read action returns exactly the
-// text clipboard_read does. Deliberately NOT fenced: run_powershell/
+// returns, the M7.2 `clipboard`, whose read action returns exactly the text
+// clipboard_read does, and four M8 tools: `workflow_run` (its trace echoes
+// output from the apps the steps drive) and `cdp_snapshot` / `cdp_act` /
+// `cdp_wait` (page text from a CDP session). Deliberately NOT fenced: run_powershell/
 // browser_eval stdout (both are hard-gated capabilities whose output is the
 // user's own machine/page), list_windows/desktop_state/window-list window
 // titles and browser_tabs titles/URLs (short structured metadata, not

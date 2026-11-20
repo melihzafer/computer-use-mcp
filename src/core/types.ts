@@ -19,11 +19,12 @@
 // ─── Tool identity ─────────────────────────────────────────────────────────────
 
 /**
- * The 42 tool names registered by `registerAll` in `src/tools/index.ts`, in
- * registration order: the 37 v1 names plus the five M7.2 consolidated v2
- * tools (window / app / clipboard / system / batch) appended after `wait`.
- * The catalog (WS2.1) and the v1 alias layer (WS7.3) cover exactly these
- * names — no more, no fewer.
+ * The 49 catalogued tool names, in the committed tools/list order: the 37 v1
+ * names plus the five M7.2 consolidated v2 tools (window / app / clipboard /
+ * system / batch) appended after `wait`, and the seven M8 tools (four
+ * workflow_* and three cdp_*) appended after `batch`. The catalog (WS2.1)
+ * and the v1 alias layer (WS7.3) cover exactly these names — no more, no
+ * fewer.
  */
 export type ToolName =
 	| 'computer'
@@ -67,7 +68,14 @@ export type ToolName =
 	| 'app'
 	| 'clipboard'
 	| 'system'
-	| 'batch';
+	| 'batch'
+	| 'workflow_run'
+	| 'workflow_list'
+	| 'workflow_save'
+	| 'workflow_migrate'
+	| 'cdp_snapshot'
+	| 'cdp_act'
+	| 'cdp_wait';
 
 /**
  * Toolset selector for `COMPUTER_USE_TOOLSETS` / `PolicyConfig.toolsets`.
@@ -77,7 +85,7 @@ export type ToolName =
  * - Capability groups, one per opt-in toolset: `perception`, `browser`,
  *   `workflow`, `process`, `shell`, `fs`, `web`, `registry`, `notify`,
  *   `vdesktop`.
- * - `all` — every toolset, i.e. today's full 42-tool surface.
+ * - `all` — every toolset, i.e. today's full 49-tool surface.
  */
 export type Toolset =
 	| 'core'
@@ -181,7 +189,7 @@ export type McpToolAnnotations = {
  * tables, registration-time filtering and `scripts/gen-catalog.mjs`.
  */
 export type ToolCatalogEntry = {
-	/** Registered MCP tool id; one of the 42 known names. */
+	/** Registered MCP tool id; one of the 49 known names. */
 	name: ToolName;
 	/** Short human title shown in tools/list (the MCP `title` field). */
 	title: string;
@@ -417,12 +425,11 @@ export type JsonObject = Record<string, JsonValue>;
 export type AssertNever<T extends never> = T;
 
 /**
- * The 42 registered tool names, in `registerAll` order — the committed
- * order of tools/list. The five M7.2 consolidated v2 tools register after
- * every v1 tool (registerAll calls `registerConsolidatedV2` last), so the
- * list order matches this array exactly. `satisfies` rejects any entry
- * that is not a `ToolName`; `MissingToolNames` fails compilation if a
- * `ToolName` is missing here. Keep in sync with `ToolName`.
+ * The 49 catalogued tool names, in the committed order of tools/list: the
+ * five M7.2 consolidated v2 tools come after every v1 tool, and the seven
+ * M8 tools (workflow_* then cdp_*) come after `batch`. `satisfies` rejects
+ * any entry that is not a `ToolName`; `MissingToolNames` fails compilation
+ * if a `ToolName` is missing here. Keep in sync with `ToolName`.
  */
 export const TOOL_NAMES = [
 	'computer',
@@ -467,6 +474,13 @@ export const TOOL_NAMES = [
 	'clipboard',
 	'system',
 	'batch',
+	'workflow_run',
+	'workflow_list',
+	'workflow_save',
+	'workflow_migrate',
+	'cdp_snapshot',
+	'cdp_act',
+	'cdp_wait',
 ] as const satisfies readonly ToolName[];
 
 /**

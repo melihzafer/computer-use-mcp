@@ -24,15 +24,16 @@ import {createServer} from './index.js';
 /**
  * M2.5 / WS2.5 assembly expectations for `createServer`:
  *
- * - builds without a policy and serves the legacy M2+M7 surface (every
- *   catalogued tool for the current platform — all 42 on win32, which is
+ * - builds without a policy and serves the legacy M2+M7+M8 surface (every
+ *   catalogued tool for the current platform — all 49 on win32, which is
  *   what the e2e tools/list test commits to);
  * - an EXPLICIT policy filters the surface (the documented policy-gated
  *   path — the default deliberately does not shrink to the loader's
  *   core-only standard surface);
  * - sends the routing instructions in InitializeResult;
- * - registers the policy://effective, status and catalog://tools
- *   resources as JSON, and serves the computer-use prompt.
+ * - registers the policy://effective, status, catalog://tools,
+ *   workflows://list and cdp://status resources as JSON, and serves the
+ *   computer-use and workflows prompts.
  *
  * Runs against a real McpServer over an in-memory transport pair — the
  * same wiring the stdio/HTTP transports use.
@@ -128,9 +129,15 @@ describe('createServer without a policy (legacy default)', () => {
 			const expected = TOOL_CATALOG
 				.filter((entry) => entry.platforms.includes(process.platform as Platform))
 				.map((entry) => entry.name);
-			// On win32 this is exactly the committed 42-tool surface in
-			// TOOL_NAMES order that the e2e tools/list test pins.
+			// On win32 this is exactly the committed 49-tool surface in
+			// TOOL_NAMES order that the e2e tools/list test pins (the four
+			// workflow_* tools are cross-platform, the three cdp_* win32-only).
 			expect(result.tools.map((tool) => tool.name)).toEqual(expected);
+			expect(result.tools).toHaveLength(expected.length);
+			if (process.platform === 'win32') {
+				expect(result.tools).toHaveLength(49);
+			}
+
 			expect(result.tools[0]?.name).toBe('computer');
 			expect(result.tools[0]?.description).toEqual(expect.any(String));
 		} finally {
@@ -202,7 +209,7 @@ describe('createServer with an explicit policy', () => {
 // ─── Resources ──────────────────────────────────────────────────────────────────
 
 describe('createServer resources', () => {
-	it('lists policy://effective, the status resource and the tool catalog', async () => {
+	it('lists policy, status, catalog, workflows and cdp status resources', async () => {
 		const client = await connect();
 		try {
 			const result = await client.sendRequest<ListResourcesResult>(RESOURCES_LIST);
@@ -211,6 +218,8 @@ describe('createServer resources', () => {
 			expect(uris).toContain('policy://effective');
 			expect(uris).toContain('status://current');
 			expect(uris).toContain('catalog://tools');
+			expect(uris).toContain('workflows://list');
+			expect(uris).toContain('cdp://status');
 		} finally {
 			await client.close();
 		}
@@ -288,7 +297,7 @@ describe('createServer resources', () => {
 		}
 	});
 
-	it('serves catalog://tools with every catalogued name (42) in registration order', async () => {
+	it('serves catalog://tools with every catalogued name (49) in registration order', async () => {
 		const client = await connect();
 		try {
 			const result = await client.sendRequest<ReadResourceResult>({
@@ -298,7 +307,7 @@ describe('createServer resources', () => {
 				params: {uri: 'catalog://tools'},
 			});
 
-			// M7.4: the FULL catalog — the whole 42-entry surface before
+			// M7.4 / M8: the FULL catalog — the whole 49-entry surface before
 			// platform/policy filtering, in registration order. The
 			// difference between this list and tools/list is exactly what
 			// the effective policy disabled.
@@ -306,7 +315,7 @@ describe('createServer resources', () => {
 				count: number;
 				tools: {name: string; toolset: string; readOnly: boolean}[];
 			};
-			expect(payload.count).toBe(42);
+			expect(payload.count).toBe(49);
 			expect(payload.tools.map((tool) => tool.name)).toEqual([...TOOL_NAMES]);
 			// Every row is a well-formed catalog summary.
 			for (const tool of payload.tools) {
@@ -317,12 +326,62 @@ describe('createServer resources', () => {
 			await client.close();
 		}
 	});
+
+	it('serves workflows://list as the workflow_list JSON payload', async () => {
+		const client = await connect();
+		try {
+			const result = await client.sendRequest<ReadResourceResult>({
+				jsonrpc: '2.0',
+				id: '10',
+				method: 'resources/read',
+				params: {uri: 'workflows://list'},
+			});
+
+			const payload = JSON.parse(firstText(result) ?? '') as {
+				ok: boolean;
+				dir: string;
+				workflows: unknown[];
+				count: number;
+				invalid: unknown[];
+			};
+			expect(typeof payload.ok).toBe('boolean');
+			expect(payload.dir).toEqual(expect.any(String));
+			expect(Array.isArray(payload.workflows)).toBe(true);
+			expect(Array.isArray(payload.invalid)).toBe(true);
+			expect(payload.count).toBe(payload.workflows.length);
+		} finally {
+			await client.close();
+		}
+	});
+
+	it('serves cdp://status with the debug endpoint, allowlist and session state', async () => {
+		const client = await connect();
+		try {
+			const result = await client.sendRequest<ReadResourceResult>({
+				jsonrpc: '2.0',
+				id: '11',
+				method: 'resources/read',
+				params: {uri: 'cdp://status'},
+			});
+
+			const payload = JSON.parse(firstText(result) ?? '') as {
+				debugEndpoint: string;
+				allowedOrigins: string[];
+				session: object;
+			};
+			expect(payload.debugEndpoint).toBe(`http://127.0.0.1:${process.env.COMPUTER_USE_CDP_PORT ?? '9222'}`);
+			expect(Array.isArray(payload.allowedOrigins)).toBe(true);
+			expect(payload.session).toEqual(expect.any(Object));
+		} finally {
+			await client.close();
+		}
+	});
 });
 
 // ─── Prompts ──────────────────────────────────────────────────────────────────────
 
 describe('createServer prompts', () => {
-	it('lists the computer-use prompt', async () => {
+	it('lists the computer-use and workflows prompts', async () => {
 		const client = await connect();
 		try {
 			const result = await client.sendRequest<ListPromptsResult>({
@@ -332,10 +391,15 @@ describe('createServer prompts', () => {
 				params: {},
 			});
 
-			expect(result.prompts).toHaveLength(1);
+			expect(result.prompts).toHaveLength(2);
 			expect(result.prompts[0]).toMatchObject({
 				name: 'computer-use',
 				title: 'Computer use',
+				description: expect.any(String),
+			});
+			expect(result.prompts[1]).toMatchObject({
+				name: 'workflows',
+				title: 'Workflows',
 				description: expect.any(String),
 			});
 		} finally {
@@ -363,6 +427,31 @@ describe('createServer prompts', () => {
 			expect(message.content.text).toContain('Call system (v1 alias system_info) first');
 			expect(message.content.text).toContain('window with action "list"');
 			expect(message.content.text).toContain('policy://effective');
+		} finally {
+			await client.close();
+		}
+	});
+
+	it('serves workflows as a user-role list/migrate/save/run guide', async () => {
+		const client = await connect();
+		try {
+			const result = await client.sendRequest<{messages: {role: string; content: {type: string; text: string}}[]}>({
+				jsonrpc: '2.0',
+				id: '12',
+				method: 'prompts/get',
+				params: {name: 'workflows'},
+			});
+
+			expect(result.messages).toHaveLength(1);
+			const message = result.messages[0]!;
+			expect(message.role).toBe('user');
+			expect(message.content.type).toBe('text');
+			for (const tool of ['workflow_list', 'workflow_migrate', 'workflow_save', 'workflow_run']) {
+				expect(message.content.text).toContain(tool);
+			}
+
+			expect(message.content.text).toContain('FINGERPRINT_MISMATCH');
+			expect(message.content.text).toContain('.bak');
 		} finally {
 			await client.close();
 		}

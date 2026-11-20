@@ -48,7 +48,7 @@ const VALID_TIERS = new Set<string>([
 	'recording',
 ]);
 
-/** The M2.1 + M5b + M7.2 toolset mapping, duplicated from the spec (42 tools). */
+/** The M2.1 + M5b + M7.2 + M8 toolset mapping, duplicated from the spec (49 tools). */
 const EXPECTED_TOOLSETS: Readonly<Record<ToolName, CatalogToolset>> = {
 	computer: 'core',
 	list_windows: 'core',
@@ -69,6 +69,13 @@ const EXPECTED_TOOLSETS: Readonly<Record<ToolName, CatalogToolset>> = {
 	clipboard: 'core',
 	system: 'core',
 	batch: 'core',
+	workflow_run: 'workflow',
+	workflow_list: 'workflow',
+	workflow_save: 'workflow',
+	workflow_migrate: 'workflow',
+	cdp_snapshot: 'browser',
+	cdp_act: 'browser',
+	cdp_wait: 'browser',
 	list_ui_elements: 'perception',
 	ocr: 'perception',
 	desktop_state: 'perception',
@@ -96,8 +103,8 @@ const EXPECTED_TOOLSETS: Readonly<Record<ToolName, CatalogToolset>> = {
 
 /**
  * Tools whose implementation is Windows-only (UIA, Windows OCR, registry,
- * virtual desktops, PowerShell, recording, the M5b sidecar trio).
- * Everything else is cross-platform per the M2.1 mapping.
+ * virtual desktops, PowerShell, recording, the M5b sidecar trio and the M8
+ * CDP trio). Everything else is cross-platform per the M2.1 mapping.
  */
 const WINDOWS_ONLY_TOOLS: readonly ToolName[] = [
 	'list_ui_elements',
@@ -113,6 +120,9 @@ const WINDOWS_ONLY_TOOLS: readonly ToolName[] = [
 	'snapshot',
 	'act',
 	'wait',
+	'cdp_snapshot',
+	'cdp_act',
+	'cdp_wait',
 ];
 
 const WINDOWS_ONLY_PLATFORMS: readonly string[] = ['win32'];
@@ -125,6 +135,8 @@ const ALL_PLATFORMS: readonly string[] = ['win32', 'darwin', 'linux'];
  * schema change without a catalog update fails here. The M7.2 consolidated
  * tools mirror their v1 schema actions exactly (window = manage_window's
  * split plus 'list'; clipboard has read/write; app/system/batch are flat).
+ * The M8 workflow_* tools and cdp_snapshot/cdp_wait are flat; cdp_act has
+ * four mutation actions plus the read-only 'wait' action.
  */
 const EXPECTED_ACTION_KEYS: Readonly<Record<ToolName, readonly string[]>> = {
 	computer: [
@@ -187,12 +199,20 @@ const EXPECTED_ACTION_KEYS: Readonly<Record<ToolName, readonly string[]>> = {
 	snapshot: ['*'],
 	act: ['click', 'type', 'set_value', 'invoke', 'select', 'toggle', 'focus'],
 	wait: ['*'],
+	workflow_run: ['*'],
+	workflow_list: ['*'],
+	workflow_save: ['*'],
+	workflow_migrate: ['*'],
+	cdp_snapshot: ['*'],
+	cdp_act: ['click', 'type', 'set_value', 'focus', 'wait'],
+	cdp_wait: ['*'],
 };
 
 /**
- * The exact fenced set from the M2.1 spec plus the M5b snapshot and the
- * M7.2 clipboard (catalog order). `clipboard`'s read action returns
- * exactly the text clipboard_read does.
+ * The exact fenced set from the M2.1 spec plus the M5b snapshot, the M7.2
+ * clipboard and the four M8 tools (catalog order). `clipboard`'s read
+ * action returns exactly the text clipboard_read does; the CDP trio can
+ * return page-authored text and workflow_run's trace echoes step output.
  */
 const EXPECTED_UNTRUSTED_TOOLS: readonly ToolName[] = [
 	'clipboard_read',
@@ -203,6 +223,10 @@ const EXPECTED_UNTRUSTED_TOOLS: readonly ToolName[] = [
 	'browser_snapshot',
 	'snapshot',
 	'clipboard',
+	'workflow_run',
+	'cdp_snapshot',
+	'cdp_act',
+	'cdp_wait',
 ];
 
 /**
@@ -222,9 +246,9 @@ const EXPECTED_ALIAS_PREFIXES: Readonly<Record<string, ToolName>> = {
 	computer_batch: 'batch',
 };
 
-describe('TOOL_CATALOG (M2.1 + M7)', () => {
-	it('lists 42 entries in registerAll order', () => {
-		expect(TOOL_CATALOG).toHaveLength(42);
+describe('TOOL_CATALOG (M2.1 + M7 + M8)', () => {
+	it('lists 49 entries in registerAll order', () => {
+		expect(TOOL_CATALOG).toHaveLength(49);
 		expect(TOOL_CATALOG.map((entry) => entry.name)).toEqual([...TOOL_NAMES]);
 	});
 
@@ -255,7 +279,7 @@ describe('TOOL_CATALOG (M2.1 + M7)', () => {
 		expect(coreNames).toEqual(expectedCore);
 	});
 
-	it('toolset counts cover all 42 tools', () => {
+	it('toolset counts cover all 49 tools', () => {
 		const counts = new Map<string, number>();
 		for (const entry of TOOL_CATALOG) {
 			counts.set(entry.toolset, (counts.get(entry.toolset) ?? 0) + 1);
@@ -264,8 +288,8 @@ describe('TOOL_CATALOG (M2.1 + M7)', () => {
 		expect(Object.fromEntries(counts)).toEqual({
 			core: 19,
 			perception: 5,
-			workflow: 5,
-			browser: 6,
+			workflow: 9,
+			browser: 9,
 			process: 1,
 			shell: 1,
 			fs: 1,
@@ -298,7 +322,7 @@ describe('TOOL_CATALOG (M2.1 + M7)', () => {
 		}
 	});
 
-	it('untrustedOutput marks exactly the eight fenced tools', () => {
+	it('untrustedOutput marks exactly the twelve fenced tools', () => {
 		const untrusted = TOOL_CATALOG.filter((entry) => entry.untrustedOutput).map((entry) => entry.name);
 		expect(untrusted).toEqual(EXPECTED_UNTRUSTED_TOOLS);
 	});
