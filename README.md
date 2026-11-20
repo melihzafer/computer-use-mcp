@@ -185,6 +185,14 @@ The server exposes multiple tools:
 | `wait` | core | Windows | read | Wait until a UI condition holds — cheaper and more reliable than sleeping between actions. Conditions: exists (a snapshot ref re-matches a live element; resolves against the LATEST snapshot), name (an element name containing value appears; waited server-side), value (an element value containing value appears; polled). Returns {found, snapshot_id? when found via a ref, hint? when not found}. A stale or unknown ref is not an error here, just found:false — take a fresh snapshot. Backend failures are reported as BACKEND_UNAVAILABLE errors, distinct from a condition not being met. |
 <!-- END TOOLS -->
 
+## OCR engines
+
+The `ocr` tool uses the fast built-in **Windows** engine by default (no setup). An optional deep **Chrome Screen AI** engine (`engine: "chrome"`) reads small, dense or stylized text better and reports per-line confidence; set `DEFAULT_OCR_ENGINE=chrome` to make it the default. The deep engine needs Python 3.12+ and Chrome's Screen AI component, and falls back to Windows when unavailable unless `allow_fallback: false`. Setup details are in [docs/SECURITY.md](docs/SECURITY.md).
+
+## Safety
+
+This server can control your whole desktop, and **prompt injection is not solved** — untrusted fencing is mitigation, not a guarantee. Prefer a VM or a dedicated desktop/Chrome profile. You can always stop the agent with the default hotkey `ctrl+alt+q`, by creating `~/.computer-use-mcp/STOP`, or with `node dist/main.js estop status|resume` (resume is human-only). For the full threat model, policy profiles, allowlists, audit and OCR setup, see [docs/SECURITY.md](docs/SECURITY.md). If you are migrating from the upstream package, see [MIGRATION.md](MIGRATION.md).
+
 ## Security
 
 > [!WARNING]
