@@ -3,7 +3,7 @@ import {z} from 'zod';
 import * as os from 'node:os';
 import {screen, getActiveWindow} from '@nut-tree-fork/nut-js';
 import {
-	assertActionAllowed, auditLog, getAllowedApps, getPolicyWarnings, isAppAllowed, isReadOnlyEnabled,
+	assertActionAllowed, auditLog, getAllowedApps, getPolicyErrors, getPolicyWarnings, isAppAllowed, isReadOnlyEnabled,
 } from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
 
@@ -47,6 +47,8 @@ export function registerSystem(server: McpServer): void {
 
 			// Policy config hataları (bilinmeyen READONLY/BLOCKED_ACTIONS değerleri) sessizce yutulmaz.
 			const policyWarnings = getPolicyWarnings();
+			// Geçersiz/okunamayan politika dosyası gibi ölümcül yükleme hataları da görünür (observe fallback).
+			const policyErrors = getPolicyErrors();
 
 			// Kısıtlı mod aktifken pencere izin listesinde değilse model için açıklayıcı not ekle
 			const restrictionNote = (inputRestricted && !activeWindowAllowed)
@@ -69,6 +71,7 @@ export function registerSystem(server: McpServer): void {
 				input_restricted: inputRestricted,
 				active_window_allowed: activeWindowAllowed,
 				policy_warnings: policyWarnings,
+				policy_errors: policyErrors,
 				...(restrictionNote !== undefined ? {note: restrictionNote} : {}),
 			});
 		},

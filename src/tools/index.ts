@@ -1,4 +1,6 @@
 import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
+import type {Platform, PolicyConfig} from '../core/types.js';
+import {createPolicyAwareServer, LEGACY_DEFAULT_POLICY, type ToolRegistrar} from '../core/serverProxy.js';
 import {registerComputer} from './computer.js';
 import {registerWindowTools} from './window.js';
 import {registerApps} from './apps.js';
@@ -22,27 +24,56 @@ import {registerFileSystem} from './fs.js';
 import {registerWebScrape} from './web.js';
 import {registerBrowser} from './browser.js';
 
-export function registerAll(server: McpServer): void {
-	registerComputer(server);
-	registerWindowTools(server);
-	registerApps(server);
-	registerClipboard(server);
-	registerSystem(server);
-	registerBatch(server);
-	registerUia(server);
-	registerOcr(server);
-	registerDisplays(server);
-	registerMacros(server);
-	registerDesktopState(server);
-	registerWaitFor(server);
-	registerAnnotatedScreenshot(server);
-	registerFormTools(server);
-	registerVirtualDesktop(server);
-	registerShell(server);
-	registerProcess(server);
-	registerNotify(server);
-	registerRegistry(server);
-	registerFileSystem(server);
-	registerWebScrape(server);
-	registerBrowser(server);
+/**
+ * Registration options for {@link registerAll}.
+ *
+ * - `policy` supplied: the policy-aware proxy filters the surface —
+ *   toolset membership, the run_powershell / file_system / browser_eval
+ *   enable flags and the platform all apply (`registerCataloguedTool`).
+ * - `policy` absent: the LEGACY default applies — the unrestricted
+ *   {@link LEGACY_DEFAULT_POLICY} keeps the M2 behaviour-parity surface
+ *   (all 34 catalogued tools, platform permitting), NOT the loader's
+ *   core-only standard default. The explicit-policy test in
+ *   `tools/index.test.ts` documents the filtered surface.
+ */
+export type RegisterAllOptions = {
+	policy?: PolicyConfig | undefined;
+	/** Platform filter override; defaults to `process.platform`. */
+	platform?: Platform | undefined;
+};
+
+export function registerAll(server: McpServer, options?: RegisterAllOptions): void {
+	const registrar: ToolRegistrar = createPolicyAwareServer(server, {
+		policy: options?.policy ?? LEGACY_DEFAULT_POLICY,
+		platform: options?.platform ?? (process.platform as Platform),
+	});
+
+	// Registration bridge: the tool modules are typed against the SDK's
+	// McpServer, and the proxy implements exactly the registerTool surface
+	// they use — the widening is safe by construction and happens only
+	// here, at the single seam between M2's call sites and the interceptor.
+	const target = registrar as unknown as McpServer;
+
+	registerComputer(target);
+	registerWindowTools(target);
+	registerApps(target);
+	registerClipboard(target);
+	registerSystem(target);
+	registerBatch(target);
+	registerUia(target);
+	registerOcr(target);
+	registerDisplays(target);
+	registerMacros(target);
+	registerDesktopState(target);
+	registerWaitFor(target);
+	registerAnnotatedScreenshot(target);
+	registerFormTools(target);
+	registerVirtualDesktop(target);
+	registerShell(target);
+	registerProcess(target);
+	registerNotify(target);
+	registerRegistry(target);
+	registerFileSystem(target);
+	registerWebScrape(target);
+	registerBrowser(target);
 }

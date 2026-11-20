@@ -1,4 +1,51 @@
+/**
+ * v1 guard API as a thin compatibility shim over the V2 policy engine
+ * (M2.4 / WS2.4).
+ *
+ * Every export keeps its v1 signature and its tested behaviour (the guard
+ * tests pass unmodified); the decisions now come from the engine instead of
+ * a duplicated v1 copy:
+ *
+ * - assertActionAllowed → loadPolicy() + policy/target.isActionAllowed,
+ *   with the action's policy tier resolved from the catalog
+ *   (core/catalog.ts is the single source of truth for tiers). v1
+ *   precedence is kept: an explicit blockedActions entry denies first,
+ *   then the observe (read-only) profile, then the capability gates.
+ * - isAppAllowed / assertActiveAppAllowed / hasAppAllowlist consume the
+ *   effective policy's allowedApps. The engine's env layer mirrors
+ *   getAllowedApps byte-for-byte, so env-only configs behave exactly as
+ *   in v1; a policy file can now also set the list. The M1 token/exe
+ *   matching itself is untouched.
+ * - auditLog / getPolicyWarnings consume the engine's memoized result, so
+ *   a policy file configuring them is honoured too, and system_info sees
+ *   the FULL warning set (file + env), not just the env parsers' output.
+ *
+ * The strict boolean/blocklist parsers STAY here and stay exported: the
+ * engine's legacy env layer (policy/legacyEnv.ts) imports them, so
+ * READONLY and BLOCKED_ACTIONS keep exactly one parser each and this shim
+ * can never drift from the engine. That closes a module cycle
+ * guard → engine → legacyEnv → guard; every cross-reference is a hoisted
+ * function declaration used only at call time, never during module
+ * evaluation, so the cycle is safe under Node ESM.
+ *
+ * Memoization: this file adds no cache of its own. Every decision calls
+ * loadPolicy(), which memoizes on an env hash (the legacy var set plus the
+ * policy-file inputs); a changed env var invalidates it on the next call
+ * without any reset. Editing the policy FILE alone does not invalidate the
+ * engine cache by design (see policy/engine.ts).
+ *
+ * Documented divergences from v1 (deliberate, see policy/profiles.ts):
+ * READONLY maps to the observe profile where EVERY non-'read' tier is
+ * denied — v1's read-only exceptions for web_scrape, file_system and
+ * registry_read are gone ("READONLY blocks web") — and the non-observe
+ * profiles now enforce the tier gates (network/shell/fs/recording/browser)
+ * that v1 only checked inside the gated tools themselves.
+ */
 import {appendFileSync} from 'node:fs';
+import {TOOL_CATALOG} from '../core/catalog.js';
+import type {ActionTier, PolicyConfig, ToolCatalogEntry} from '../core/types.js';
+import {loadPolicy} from '../policy/engine.js';
+import {isActionAllowed} from '../policy/target.js';
 
 export type GuardEvent = {
 	tool: string;
@@ -18,36 +65,6 @@ export type BlockedActionsParse = {
 	entries: Set<string>;
 	warnings: string[];
 };
-
-/**
- * Operations considered safe in read-only mode (COMPUTER_USE_READONLY=1).
- * Keys are either 'tool' (whole tool allowed) or 'tool:action'.
- */
-const readOnlyAllowed = new Set([
-	'computer:get_screenshot',
-	'computer:get_cursor_position',
-	'computer:zoom',
-	'computer:wait',
-	'list_windows',
-	'system_info',
-	'clipboard_read',
-	'desktop_state',
-	'wait_for',
-	'annotated_screenshot',
-	'manage_process:list',
-	'registry_read',
-	'file_system:read',
-	'file_system:list',
-	'file_system:search',
-	'web_scrape',
-	'browser_tabs:list',
-	'browser_snapshot',
-	// V2 read-only additions (WS1.6): observation-only tools.
-	'ocr',
-	'list_ui_elements',
-	'list_displays',
-	'macro_list',
-]);
 
 /** Tool names that may appear in COMPUTER_USE_BLOCKED_ACTIONS. */
 const knownTools = new Set([
@@ -91,8 +108,9 @@ const TRUE_VALUES = new Set(['1', 'true', 'yes', 'on']);
 const FALSE_VALUES = new Set(['0', 'false', 'no', 'off', '']);
 
 /**
- * ONE strict parser for boolean-like policy variables. Used by guard.ts and
- * system.ts so the two copies can never drift again.
+ * ONE strict parser for boolean-like policy variables. Exported and
+ * consumed by the engine's legacy env layer (policy/legacyEnv.ts), so the
+ * shim and the engine share a single source of truth.
  *
  * Accepted (case-insensitive, surrounding whitespace ignored):
  *   1/0/true/false/yes/no/on/off/''
@@ -124,7 +142,13 @@ export function parseReadOnlyPolicy(raw: string | undefined): PolicyFlagParse {
 	return parsePolicyFlag(raw, 'COMPUTER_USE_READONLY', true);
 }
 
-/** Boolean form used by enforcement code and by system_info. */
+/**
+ * Boolean form of the strict READONLY env parser, used by system_info and
+ * by the shim's denial copy. This reflects the ENV VAR only; the EFFECTIVE
+ * read-only state is the observe profile (`loadPolicy().policy.profile
+ * === 'observe'`), which the engine can also reach through a policy file
+ * or an invalid-config fallback.
+ */
 export function isReadOnlyEnabled(raw: string | undefined = process.env.COMPUTER_USE_READONLY): boolean {
 	return parseReadOnlyPolicy(raw).enabled;
 }
@@ -132,10 +156,11 @@ export function isReadOnlyEnabled(raw: string | undefined = process.env.COMPUTER
 /**
  * Parse COMPUTER_USE_BLOCKED_ACTIONS, a comma-separated list of entries in the
  * form 'tool' (block whole tool) or 'tool:action' (block one action).
- * Parsed on every call so the env can be toggled in tests.
- *
- * Unknown/malformed entries are skipped and reported as warnings — they must
- * never crash the server nor silently disable the whole list.
+ * Exported and consumed by the engine's legacy env layer, so there is only
+ * this one parser. Unknown/malformed entries are skipped and reported as
+ * warnings — they must never crash the server nor silently disable the
+ * whole list. (The FILE layer deliberately KEEPS unknown entries instead —
+ * they can only ever block; see policy/schema.ts.)
  */
 export function parseBlockedActions(raw: string | undefined): BlockedActionsParse {
 	const entries = new Set<string>();
@@ -163,31 +188,36 @@ export function parseBlockedActions(raw: string | undefined): BlockedActionsPars
 	return {entries, warnings};
 }
 
-function getBlockedSet(): Set<string> {
-	return parseBlockedActions(process.env.COMPUTER_USE_BLOCKED_ACTIONS).entries;
-}
+// ─── Engine-backed policy surface ────────────────────────────────────────────
 
 /**
- * All current policy warnings, for surfacing in system_info. Config mistakes
- * are visible to the model/user instead of being silently swallowed.
+ * All current policy warnings, for surfacing in system_info. Engine-backed:
+ * the full set from the file and env layers (READONLY/BLOCKED_ACTIONS
+ * parser warnings, toolset/flag/port complaints, file issues), not just
+ * the two env parsers v1 knew about. Config mistakes are visible to the
+ * model/user instead of being silently swallowed.
  */
 export function getPolicyWarnings(): string[] {
-	const warnings: string[] = [];
-	const ro = parseReadOnlyPolicy(process.env.COMPUTER_USE_READONLY);
-	if (ro.warning) {
-		warnings.push(ro.warning);
-	}
-
-	warnings.push(...parseBlockedActions(process.env.COMPUTER_USE_BLOCKED_ACTIONS).warnings);
-	return warnings;
+	return loadPolicy().policy.warnings.map((warning) => warning.message);
 }
 
 /**
- * Append a JSONL audit record if COMPUTER_USE_AUDIT_LOG is set to a file path.
- * Auditing must never block or fail the actual action, so errors are swallowed.
+ * Fatal policy load errors (invalid/unreadable policy file → the observe
+ * fallback), for surfacing in system_info alongside the warnings. Empty
+ * when the config was clean; never blocks startup.
+ */
+export function getPolicyErrors(): string[] {
+	return loadPolicy().errors.map((error) => error.message);
+}
+
+/**
+ * Append a JSONL audit record when the effective policy configures an
+ * audit log path (COMPUTER_USE_AUDIT_LOG passthrough or the policy file's
+ * auditLog). Auditing must never block or fail the actual action, so
+ * errors are swallowed.
  */
 export function auditLog(event: GuardEvent): void {
-	const path = process.env.COMPUTER_USE_AUDIT_LOG;
+	const path = loadPolicy().policy.auditLog;
 	if (!path) {
 		return;
 	}
@@ -199,29 +229,153 @@ export function auditLog(event: GuardEvent): void {
 	}
 }
 
+// ─── Action enforcement (engine + catalog tiers) ─────────────────────────────
+
+/** Catalog index: tool name (lowercase, as registered) → its entry. */
+const CATALOG_BY_TOOL = new Map<string, ToolCatalogEntry>(TOOL_CATALOG.map((entry) => [entry.name, entry] as const));
+
 /**
- * Throws (with an LLM-friendly message) if the given tool/action is blocked by
- * COMPUTER_USE_BLOCKED_ACTIONS or not permitted in read-only mode.
+ * The policy tier for one call, from the catalog's per-action map (the
+ * single source of truth). The explicit action key first, then the
+ * reserved '*' key; 'read' when neither exists. A tool called without its
+ * action parameter can then only be treated as an observation — in
+ * practice the SDK's schema layer rejects a missing/unknown action for
+ * action-ful tools before the handler (and therefore the guard) ever runs,
+ * and the remaining callers (wait_for, the guard tests' tool-only calls)
+ * are exactly the observation-shaped ones.
+ */
+function resolveTier(entry: ToolCatalogEntry, actionKey: string | undefined): ActionTier {
+	if (actionKey !== undefined) {
+		const explicit = entry.actionTiers[actionKey];
+		if (explicit !== undefined) {
+			return explicit;
+		}
+	}
+
+	return entry.actionTiers['*'] ?? 'read';
+}
+
+/**
+ * Explicit blockedActions match, mirroring policy/target.ts's loop
+ * byte-for-byte (a 'tool' entry blocks the whole tool, 'tool:action'
+ * blocks one action; case-insensitive on both sides — file entries keep
+ * their case, the compare lowercases). v1 precedence keeps a blocked-entry
+ * denial ahead of every other gate; policy.blockedActions composes the
+ * env and file lists, so a file can never lift an operator's block.
+ */
+function isBlockedByList(policy: PolicyConfig, toolKey: string, actionKey: string | undefined): boolean {
+	for (const entry of policy.blockedActions) {
+		const blocked = entry.toLowerCase();
+		if (blocked === toolKey) {
+			return true;
+		}
+
+		if (actionKey !== undefined && blocked === `${toolKey}:${actionKey}`) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/**
+ * How to enable a tier the active profile denies — the actionable half of
+ * the capability-denial message (the V2 tier gates that v1 checked only
+ * inside the gated tools).
+ */
+function capabilityGuidance(tier: ActionTier, toolKey: string, policy: PolicyConfig): string {
+	if (toolKey === 'browser_eval') {
+		return 'Browser eval is hard-gated: set COMPUTER_USE_ENABLE_BROWSER_EVAL=1 in the MCP server process environment '
+			+ '(or enable it in the policy file) and use a profile that permits browser control (unrestricted), then restart the server.';
+	}
+
+	switch (tier) {
+		case 'network':
+			return `Network egress is off under the '${policy.profile}' profile; it is available under power or unrestricted (see the policy file).`;
+		case 'shell':
+			return 'The shell capability is disabled by default. Set COMPUTER_USE_ENABLE_SHELL=1 in the MCP server process environment '
+				+ '(or enable it in the policy file), then restart the server.';
+		case 'filesystem':
+			return 'Filesystem access is disabled by default. Set COMPUTER_USE_ENABLE_FS=1 in the MCP server process environment '
+				+ '(or enable it in the policy file), then restart the server.';
+		case 'recording':
+			return 'Recording is disabled by default. Set COMPUTER_USE_ENABLE_RECORDING=1 in the MCP server process environment '
+				+ '(or enable it in the policy file), then restart the server.';
+		case 'browser':
+			return 'Browser control is restricted to the unrestricted profile; browser reads (browser_snapshot, browser_tabs '
+				+ 'with action list) remain available.';
+		// Unreachable under the engine's non-observe gates (read/write/
+		// destructive/registry/process are in-surface everywhere else);
+		// listed so the switch stays exhaustive when tiers evolve.
+		case 'read':
+		case 'write':
+		case 'destructive':
+		case 'registry':
+		case 'process':
+			return `The policy tier '${tier}' is not permitted under the '${policy.profile}' profile.`;
+	}
+}
+
+/**
+ * Throws (with an LLM-friendly message) if the given tool/action is
+ * denied by the effective policy: an explicit blockedActions entry first
+ * (v1 text verbatim), then the observe/read-only profile, then the
+ * capability tier gates (network/shell/fs/recording/browser control).
  * Call this at the top of every tool handler before performing the action.
  */
 export function assertActionAllowed(tool: string, action?: string): void {
-	const key = action ? `${tool}:${action}`.toLowerCase() : tool.toLowerCase();
-	const blocked = getBlockedSet();
+	const {policy, errors} = loadPolicy();
+	const toolKey = tool.toLowerCase();
+	const actionKey = action === undefined ? undefined : action.toLowerCase();
+	const key = actionKey === undefined ? toolKey : `${toolKey}:${actionKey}`;
 
-	if (blocked.has(tool.toLowerCase()) || blocked.has(key)) {
+	if (isBlockedByList(policy, toolKey, actionKey)) {
 		auditLog({
 			tool, action, outcome: 'blocked', detail: 'COMPUTER_USE_BLOCKED_ACTIONS',
 		});
 		throw new Error(`'${key}' is disabled on this server via COMPUTER_USE_BLOCKED_ACTIONS. Do not retry this action; use a different approach or inform the user.`);
 	}
 
-	if (isReadOnlyEnabled() && !readOnlyAllowed.has(key) && !readOnlyAllowed.has(tool.toLowerCase())) {
+	const entry = CATALOG_BY_TOOL.get(toolKey);
+	if (entry === undefined) {
+		// No catalog entry → no known tier: fail closed exactly like a junk
+		// tier in policy/target.ts, never v1's silent allow. In-tree callers
+		// only pass registered (catalog) names, so this is a defensive arm.
+		auditLog({
+			tool, action, outcome: 'blocked', detail: 'unknown tool',
+		});
+		throw new Error(`'${key}' is not a known tool on this server. Do not retry this action; use a different approach or inform the user.`);
+	}
+
+	const tier = resolveTier(entry, actionKey);
+	if (isActionAllowed(policy, toolKey, actionKey, tier)) {
+		return;
+	}
+
+	if (policy.profile === 'observe') {
 		auditLog({
 			tool, action, outcome: 'blocked', detail: 'readonly mode',
 		});
-		throw new Error(`This server is in read-only mode (COMPUTER_USE_READONLY=1); '${key}' is not permitted. Only read-only operations are available: screenshots (plain/annotated), zoom, wait, wait_for, cursor position, window/desktop state listing, process listing, registry/file/web/browser reads, system info and clipboard reads.`);
+		// v1 error text; the surface list now reflects what the observe
+		// profile actually allows (every 'read'-tier catalog entry) instead
+		// of v1's stale registry/file/web claims.
+		const cause = isReadOnlyEnabled() ? 'COMPUTER_USE_READONLY=1' : 'the active observe profile';
+		const firstError = errors[0];
+		const errorNote = firstError === undefined ? '' : ` (Policy configuration error: ${firstError.message})`;
+		throw new Error(`This server is in read-only mode (${cause}); '${key}' is not permitted. Only read-only operations are available: `
+			+ 'screenshots (plain/annotated), zoom, wait, wait_for, cursor position, window/desktop state and UI element listing, '
+			+ 'OCR, display and macro listing, system info, clipboard reads, and browser reads (browser_snapshot, browser_tabs '
+			+ `with action "list").${errorNote}`);
 	}
+
+	auditLog({
+		tool, action, outcome: 'blocked', detail: `policy profile '${policy.profile}' (tier '${tier}')`,
+	});
+	throw new Error(`'${key}' is disabled under the active policy profile '${policy.profile}'. ${capabilityGuidance(tier, toolKey, policy)} `
+		+ 'Do not retry this action; use a different approach or inform the user.');
 }
+
+// ─── Application allowlist ───────────────────────────────────────────────────
 
 /**
  * Parse COMPUTER_USE_ALLOWED_APPS into a list of lowercased entries.
@@ -230,6 +384,11 @@ export function assertActionAllowed(tool: string, action?: string): void {
  * - An 'exe:' entry (e.g. 'exe:notepad') matches the process executable;
  *   a trailing '.exe' is optional on either side.
  * When this list is empty the allowlist feature is OFF (input always permitted).
+ *
+ * This is the raw ENV parser, byte-identical to the engine's env layer
+ * (pinned by the legacyEnv parity test); for the EFFECTIVE list — a policy
+ * file's allowedApps wins over the env var — use the engine via
+ * {@link isAppAllowed} / {@link hasAppAllowlist}.
  */
 export function getAllowedApps(): string[] {
 	const raw = process.env.COMPUTER_USE_ALLOWED_APPS;
@@ -244,14 +403,15 @@ export function getAllowedApps(): string[] {
 }
 
 /**
- * Cheap gate for call sites: true when COMPUTER_USE_ALLOWED_APPS configures
- * at least one entry. Use this to decide whether the (comparatively costly)
+ * Cheap gate for call sites: true when the EFFECTIVE policy configures at
+ * least one allowed app (COMPUTER_USE_ALLOWED_APPS or the policy file's
+ * allowedApps). Use this to decide whether the (comparatively costly)
  * foreground-executable lookup is needed before calling
- * {@link assertActiveAppAllowed} — when it returns false, the guard is a no-op
- * and the lookup can be skipped entirely.
+ * {@link assertActiveAppAllowed} — when it returns false, the guard is a
+ * no-op and the lookup can be skipped entirely.
  */
 export function hasAppAllowlist(): boolean {
-	return getAllowedApps().length > 0;
+	return loadPolicy().policy.allowedApps.length > 0;
 }
 
 /** Case-insensitive phrase tokens; dots/underscores/hyphens stay intra-token. */
@@ -317,6 +477,9 @@ function matchesExePhrase(entry: string, processExe: string | null | undefined):
 
 /**
  * Decide whether input is permitted for the current foreground application.
+ * The allowlist is the effective policy's allowedApps (the engine layers
+ * COMPUTER_USE_ALLOWED_APPS byte-identically to the v1 parser; a policy
+ * file can also set it); the matching itself is the untouched M1 logic:
  * - If the allowlist is empty, the feature is off and this always returns true.
  * - With a known process executable, bare entries match ONLY that executable
  *   (a trailing '.exe' is optional on either side); window titles are
@@ -328,7 +491,7 @@ function matchesExePhrase(entry: string, processExe: string | null | undefined):
  * - A null/empty identity fails closed (returns false).
  */
 export function isAppAllowed(activeTitle: string | null | undefined, processExe?: string | null): boolean {
-	const allowed = getAllowedApps();
+	const allowed = loadPolicy().policy.allowedApps;
 	if (allowed.length === 0) {
 		return true;
 	}
@@ -357,8 +520,9 @@ export function isAppAllowed(activeTitle: string | null | undefined, processExe?
 }
 
 /**
- * Throw an LLM-friendly error if COMPUTER_USE_ALLOWED_APPS is set and the given
- * foreground window is not on the allowlist. No-op when the feature is off.
+ * Throw an LLM-friendly error if the effective policy configures an app
+ * allowlist (COMPUTER_USE_ALLOWED_APPS or the policy file) and the given
+ * foreground window is not on it. No-op when the feature is off.
  * Call this for INPUT actions only (clicks, typing, keys, drags, scroll) — pass
  * the current foreground window title (and, when available, its executable).
  */
@@ -368,7 +532,7 @@ export function assertActiveAppAllowed(
 	activeTitle: string | null | undefined,
 	processExe?: string | null,
 ): void {
-	const allowed = getAllowedApps();
+	const allowed = loadPolicy().policy.allowedApps;
 	if (allowed.length === 0) {
 		return;
 	}

@@ -1,0 +1,148 @@
+import {describe, expect, it} from 'vitest';
+import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
+import {LEGACY_DEFAULT_POLICY} from '../core/serverProxy.js';
+import {TOOL_CATALOG} from '../core/catalog.js';
+import {
+	TOOL_NAMES, type Platform, type PolicyConfig, type Toolset,
+} from '../core/types.js';
+import {registerAll} from './index.js';
+
+/**
+ * M2.5 / WS2.5 assembly expectations for `registerAll`:
+ *
+ * - without `options.policy` the LEGACY default preserves the M2 surface:
+ *   all 34 catalogued tools, in the committed order — NOT the loader's
+ *   core-only standard default (the e2e tools/list expectation pins this
+ *   surface, so the default must not shrink it);
+ * - an EXPLICIT policy filters: core-only keeps the 11 core tools, and the
+ *   flag-gated tools (run_powershell / file_system / browser_eval) stay
+ *   absent until their enable flags are set.
+ *
+ * Platform is pinned to win32 so both expectations hold on every OS; the
+ * registering server is a recording fake (registering builds zod schemas
+ * only — no platform side effects).
+ */
+
+// ─── Fixtures ───────────────────────────────────────────────────────────────────
+
+/** Minimal policy literal; only the fields under test vary. */
+function makePolicy({toolsets, enableShell = false}: {toolsets: readonly Toolset[]; enableShell?: boolean}): PolicyConfig {
+	return {
+		profile: 'standard',
+		toolsets,
+		allowedApps: [],
+		blockedActions: [],
+		enableShell,
+		enableFs: false,
+		enableBrowserEval: false,
+		enableRecording: false,
+		auditMode: 'best-effort',
+		allowLocalUrls: false,
+		allowPrivateHosts: false,
+		confirmMode: 'elicit',
+		warnings: [],
+	};
+}
+
+/** A server that records registerTool names instead of serving them. */
+function makeFakeServer(): {server: McpServer; names: string[]} {
+	const names: string[] = [];
+	const server = {
+		registerTool(name: string) {
+			names.push(name);
+		},
+	};
+
+	return {server: server as unknown as McpServer, names};
+}
+
+// ─── The legacy default keeps the M2 surface ────────────────────────────────────
+
+describe('registerAll without a policy (legacy default)', () => {
+	it('registers all 34 tools in TOOL_NAMES order', () => {
+		const {server, names} = makeFakeServer();
+
+		registerAll(server, {platform: 'win32'});
+
+		// M2 behaviour-parity: the unrestricted legacy policy keeps the
+		// full 34-tool surface the e2e tools/list test commits to.
+		expect(names).toEqual([...TOOL_NAMES]);
+	});
+
+	it('registers every catalogued tool for the current platform when called with no options', () => {
+		const {server, names} = makeFakeServer();
+
+		registerAll(server);
+
+		// The no-options path (what createServer's default and the e2e
+		// drive) applies the legacy policy on process.platform: every
+		// catalogued tool declaring the current platform registers. On
+		// win32 that is exactly the committed 34-tool surface.
+		const expected = TOOL_CATALOG
+			.filter((entry) => entry.platforms.includes(process.platform as Platform))
+			.map((entry) => entry.name);
+		expect(names).toEqual(expected);
+	});
+});
+
+// ─── Explicit policies filter ───────────────────────────────────────────────────
+
+describe('registerAll with an explicit policy', () => {
+	it('filters to the 11 core tools under a core-only standard policy', () => {
+		const {server, names} = makeFakeServer();
+
+		registerAll(server, {policy: makePolicy({toolsets: ['core']}), platform: 'win32'});
+
+		expect(names).toEqual([
+			'computer',
+			'list_windows',
+			'manage_window',
+			'open_application',
+			'clipboard_read',
+			'clipboard_write',
+			'system_info',
+			'computer_batch',
+			'list_displays',
+			'fill_form',
+			'multi_select',
+		]);
+	});
+
+	it('keeps run_powershell absent until enableShell is set', () => {
+		const {server, names} = makeFakeServer();
+		registerAll(server, {policy: makePolicy({toolsets: ['all']}), platform: 'win32'});
+		expect(names).not.toContain('run_powershell');
+		expect(names).not.toContain('file_system');
+		expect(names).not.toContain('browser_eval');
+
+		const {server: enabledServer, names: enabledNames} = makeFakeServer();
+		registerAll(enabledServer, {policy: makePolicy({toolsets: ['all'], enableShell: true}), platform: 'win32'});
+		expect(enabledNames).toContain('run_powershell');
+		// The other flag gates stay closed.
+		expect(enabledNames).not.toContain('file_system');
+		expect(enabledNames).not.toContain('browser_eval');
+	});
+
+	it('drops tools that do not declare the platform', () => {
+		const {server, names} = makeFakeServer();
+
+		registerAll(server, {policy: makePolicy({toolsets: ['core', 'perception']}), platform: 'linux'});
+
+		expect(names).not.toContain('ocr');
+		expect(names).not.toContain('list_ui_elements');
+		// Everywhere-platform core tools survive the filter.
+		expect(names).toContain('computer');
+		expect(names).toContain('list_displays');
+	});
+
+	it('exposes the legacy default policy for callers that need the M2 surface', () => {
+		// The exported constant IS the registration policy used by the
+		// no-options path — pinned here so an accidental change to the
+		// default surface fails loudly.
+		expect(LEGACY_DEFAULT_POLICY.profile).toBe('unrestricted');
+		expect(LEGACY_DEFAULT_POLICY.toolsets).toEqual(['all']);
+		expect(LEGACY_DEFAULT_POLICY.enableShell).toBe(true);
+		expect(LEGACY_DEFAULT_POLICY.enableFs).toBe(true);
+		expect(LEGACY_DEFAULT_POLICY.enableBrowserEval).toBe(true);
+	});
+});
