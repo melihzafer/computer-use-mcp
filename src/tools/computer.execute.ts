@@ -47,7 +47,9 @@ import {z} from 'zod';
 import {toolError} from '../core/errors.js';
 import {computePresetSize, encodeCapture, isLegacyCaptureEnabled} from '../core/imagePipeline.js';
 import {InputLock} from '../core/inputLock.js';
-import {desktopToImage, imageToDesktop, type Frame} from '../core/screenspace.js';
+import {
+	desktopToImage, imageToDesktop, isFrameValid, type Frame, type Point,
+} from '../core/screenspace.js';
 import {FrameStore} from '../core/session.js';
 import {EstopError, getProcessEstop} from '../safety/estop.js';
 import type {
@@ -155,6 +157,11 @@ export const ActionEnum = z.enum([
 	'wait',
 	'zoom',
 	'get_screenshot',
+	// WS7.1: the v2 alias of get_screenshot — identical capture, but a 0s
+	// default pre-capture delay (get_screenshot keeps v1's 1s default).
+	// computer.ts normalizes the alias before dispatch, so the executor's
+	// own arm mostly serves direct callers (batch steps, macros, tests).
+	'screenshot',
 	'get_cursor_position',
 ]);
 
@@ -168,6 +175,15 @@ export type ComputerActionArgs = {
 	start_coordinate?: [number, number];
 	region?: [number, number, number, number];
 	display?: number;
+	/**
+	 * WS7.1 v2: pin the screenshot a coordinate/zoom region refers to —
+	 * the frame_id a get_screenshot reported. Validated on EVERY action:
+	 * unknown → INVALID_INPUT, layout-stale → STALE_REF (the frozen
+	 * error-code union has no STALE_FRAME; a stale capture reference
+	 * surfaces as STALE_REF), both with suggestedNext copy. Absent → the
+	 * latest/synthesized reference frame (v1 behaviour).
+	 */
+	frame_id?: string;
 };
 
 /** Options accepted by {@link ComputerExecutor.execute}. */
@@ -209,6 +225,7 @@ export type ComputerExecutorDeps = {
 // ─── Read-only actions (no per-app allowlist check needed) ───────────────────
 const READ_ONLY_ACTIONS = new Set<ComputerAction>([
 	'get_screenshot',
+	'screenshot',
 	'get_cursor_position',
 	'zoom',
 	'wait',
@@ -286,7 +303,7 @@ export class ComputerExecutor {
 	 * layer maps it to an MCP error result).
 	 */
 	async execute(args: ComputerActionArgs, options: ExecuteActionOptions = {}): Promise<CallToolResult> {
-		const {action, coordinate, text, duration, start_coordinate, region, display} = args;
+		const {action, coordinate, text, duration, start_coordinate, region, display, frame_id} = args;
 		const {signal} = options;
 
 		// 1. Global action allowlist / read-only guard
@@ -318,7 +335,16 @@ export class ComputerExecutor {
 			await this.assertAppAllowlist(action);
 		}
 
-		// 4. Action switch
+		// 4. WS7.1 frame pinning: a caller-supplied frame_id must resolve in
+		// the frame store AND still match the current display layout — for
+		// every action, so a junk or stale id fails fast even when the
+		// action never maps a coordinate (type, key, wait). Unknown ids
+		// throw INVALID_INPUT; a layout-stale one throws STALE_REF (the
+		// frozen error-code union has no STALE_FRAME — a stale capture
+		// reference surfaces as STALE_REF); both carry suggestedNext copy.
+		const namedFrame = frame_id !== undefined ? await this.frameByIdOrFail(frame_id) : undefined;
+
+		// 5. Action switch
 		switch (action) {
 			case 'key': {
 				if (!text) {
@@ -346,7 +372,7 @@ export class ComputerExecutor {
 					throw new Error('The active input backend cannot report the cursor position.');
 				}
 
-				const frame = await this.referenceFrame(undefined);
+				const frame = await this.referenceFrame(undefined, namedFrame);
 				const position = await this.backend.getCursorPosition();
 				// Cursor is in the backend's logical grid; scale to the frame's
 				// desktop grid, then map desktop → image exactly like clicks.
@@ -361,32 +387,32 @@ export class ComputerExecutor {
 					throw new Error('coordinate is required for mouse_move. Provide [x, y] within the image dimensions shown in the last screenshot.');
 				}
 
-				const {input: target} = await this.mapImagePoint(coordinate, display);
+				const {input: target} = await this.mapImagePoint(coordinate, display, namedFrame);
 				await this.runInput(async () => this.moveBackend(target), signal);
 				this.allowAction(action);
 				return jsonResult({ok: true});
 			}
 
 			case 'left_click':
-				return this.clickAction('left', args, 1, signal);
+				return this.clickAction('left', args, 1, signal, namedFrame);
 			case 'right_click':
-				return this.clickAction('right', args, 1, signal);
+				return this.clickAction('right', args, 1, signal, namedFrame);
 			case 'middle_click':
-				return this.clickAction('middle', args, 1, signal);
+				return this.clickAction('middle', args, 1, signal, namedFrame);
 			case 'double_click':
-				return this.clickAction('left', args, 2, signal);
+				return this.clickAction('left', args, 2, signal, namedFrame);
 			case 'triple_click':
-				return this.clickAction('left', args, 3, signal);
+				return this.clickAction('left', args, 3, signal, namedFrame);
 
 			case 'left_click_drag': {
 				if (!coordinate) {
 					throw new Error('coordinate is required for left_click_drag. Provide the drag target [x, y].');
 				}
 
-				const target = await this.mapImagePoint(coordinate, display);
+				const target = await this.mapImagePoint(coordinate, display, namedFrame);
 				let start: MappedImagePoint | undefined;
 				if (start_coordinate) {
-					start = await this.mapImagePoint(start_coordinate, display);
+					start = await this.mapImagePoint(start_coordinate, display, namedFrame);
 				}
 
 				// M4.4: BOTH ends of the drag must sit over an allowed window
@@ -422,7 +448,7 @@ export class ComputerExecutor {
 
 				const {direction, amount: rawAmount} = parseScrollText(text);
 				const amount = normalizeScrollAmount(this.platform, rawAmount);
-				const target = await this.mapImagePoint(coordinate, display);
+				const target = await this.mapImagePoint(coordinate, display, namedFrame);
 				await this.assertPointsAllowed(action, [target.desktop]);
 				await this.runInput(async () => {
 					await this.moveBackend(target.input);
@@ -459,7 +485,7 @@ export class ComputerExecutor {
 			case 'left_mouse_up': {
 				let target: MappedImagePoint | undefined;
 				if (coordinate) {
-					target = await this.mapImagePoint(coordinate, display);
+					target = await this.mapImagePoint(coordinate, display, namedFrame);
 					await this.assertPointsAllowed(action, [target.desktop]);
 				}
 
@@ -488,8 +514,14 @@ export class ComputerExecutor {
 				return jsonResult({ok: true, waited_seconds: waitDuration});
 			}
 
+			case 'screenshot':
 			case 'get_screenshot': {
-				const delay = clampDuration(duration, 1);
+				// WS7.1: the 'screenshot' alias is get_screenshot with a 0s
+				// default pre-capture delay; the v1 name keeps its 1s default
+				// (clampDuration's fallback below). computer.ts normalizes
+				// the alias before dispatch, so this mostly serves direct
+				// executor callers (batch steps, macros, tests).
+				const delay = clampDuration(duration, action === 'screenshot' ? 0 : 1);
 				await this.sleep(delay * 1000);
 				if (isLegacyCaptureEnabled(this.env)) {
 					return this.legacyScreenshot(display);
@@ -534,7 +566,7 @@ export class ComputerExecutor {
 					return this.legacyZoom(display, region);
 				}
 
-				const frame = await this.referenceFrame(display);
+				const frame = await this.referenceFrame(display, namedFrame);
 				const capture = await this.captureForDisplay(parseDisplayId(frame.displayId));
 				// The region is expressed in the reference frame's image grid;
 				// the fresh capture may differ in resolution, so map
@@ -611,6 +643,58 @@ export class ComputerExecutor {
 				}
 			}
 		}, undefined);
+	}
+
+	// ─── Ref resolution (WS7.1) ──────────────────────────────────────────────
+
+	/**
+	 * Map one DESKTOP-grid point (a snapshot element's recorded center,
+	 * physical pixels) onto the image grid of the screenshot that covers
+	 * it — the executor half of ref resolution, consumed by computer.ts's
+	 * `defaultResolveRef`.
+	 *
+	 * The most recent frame whose desktop coverage (origin … origin +
+	 * size / scale) contains the point wins, so an element on display 1
+	 * resolves through display 1's screenshot, not the latest capture;
+	 * the returned display names that screenshot. When no remembered
+	 * frame covers the point, the current reference frame maps it
+	 * (display undefined — the executor's own default grid, v1 parity
+	 * for clicks before any screenshot). A point no frame can
+	 * represent — off-image through the reference frame too — throws
+	 * INVALID_INPUT with a fresh-screenshot next step, never a silent
+	 * clamp.
+	 */
+	async imagePointForDesktop(point: Point): Promise<{image: Point; display: number | undefined}> {
+		const covering = [...this.framesByDisplay.values()]
+			.filter((frame) => frameCoversDesktopPoint(frame, point))
+			.sort((a, b) => b.capturedAt - a.capturedAt);
+		const frame = covering[0];
+		if (frame !== undefined) {
+			return {image: desktopToImage(point, frame), display: parseDisplayId(frame.displayId)};
+		}
+
+		// No remembered frame covers the point: fall back to the current
+		// reference frame (the latest capture, else the cold-start
+		// synthetic over the primary) and require the map to stay
+		// on-image — a point beyond it (an element on a never-captured
+		// display, or off-screen entirely) has no screenshot to click
+		// through, so fail with the fresh-screenshot contract instead of
+		// clamping onto the wrong display.
+		const reference = await this.referenceFrame(undefined);
+		const image = desktopToImage(point, reference);
+		if (image.x < 0 || image.y < 0 || image.x >= reference.size.width || image.y >= reference.size.height) {
+			// eslint-disable-next-line @typescript-eslint/only-throw-error
+			throw toolError(
+				'INVALID_INPUT',
+				`The desktop point (${Math.round(point.x)}, ${Math.round(point.y)}) does not lie within any screenshot taken in this session, so it cannot be mapped onto image coordinates.`,
+				{
+					hint: 'A ref resolves through the screenshot covering its element; a point on a display with no captured screenshot has no covering frame.',
+					suggestedNext: 'Take a fresh screenshot covering the element (get_screenshot; pass display for a secondary monitor), then retry the action by ref.',
+				},
+			);
+		}
+
+		return {image, display: undefined};
 	}
 
 	// ─── Guards, checkpoints, audit ──────────────────────────────────────────
@@ -751,12 +835,20 @@ export class ComputerExecutor {
 	// ─── Coordinate mapping ──────────────────────────────────────────────────
 
 	/**
-	 * The frame the call's coordinates refer to: the latest frame for an
-	 * explicit display (an actionable error when none exists — take that
-	 * screenshot first), else the latest capture overall, else a synthesized
-	 * frame over the primary's grid (v1 parity: clicks before any screenshot).
+	 * The frame the call's coordinates refer to: a WS7.1 pinned frame when
+	 * one was validated ({@link ComputerExecutor.frameByIdOrFail}), else
+	 * the latest frame for an explicit display (an actionable error when
+	 * none exists — take that screenshot first), else the latest capture
+	 * overall, else a synthesized frame over the primary's grid (v1
+	 * parity: clicks before any screenshot).
 	 */
-	private async referenceFrame(display: number | undefined): Promise<Frame> {
+	private async referenceFrame(display: number | undefined, namedFrame: Frame | undefined = undefined): Promise<Frame> {
+		if (namedFrame !== undefined) {
+			// WS7.1: a pinned frame_id wins over the display/latest paths;
+			// the click's bounds check then runs against THAT screenshot.
+			return namedFrame;
+		}
+
 		if (display !== undefined) {
 			const frame = this.framesByDisplay.get(String(display));
 			if (frame === undefined) {
@@ -805,17 +897,70 @@ export class ComputerExecutor {
 	}
 
 	/**
+	 * WS7.1: resolve a caller-supplied frame id. The id must exist in the
+	 * frame store (INVALID_INPUT with a suggested next when it does not —
+	 * ids are minted by get_screenshot, never invented) and its layout
+	 * hash must still match the live display layout (STALE_REF with a
+	 * suggested next after a display was plugged in, unplugged, moved or
+	 * re-scaled — the frozen error-code union has no STALE_FRAME, and a
+	 * stale capture reference is exactly a stale ref).
+	 */
+	private async frameByIdOrFail(frameId: string): Promise<Frame> {
+		const frame = this.frameStore.getFrame(frameId);
+		if (frame === undefined) {
+			auditLog({
+				tool: 'computer',
+				action: 'frame_id',
+				outcome: 'error',
+				detail: `unknown frame_id ${frameId}`,
+			});
+			// eslint-disable-next-line @typescript-eslint/only-throw-error
+			throw toolError(
+				'INVALID_INPUT',
+				`frame_id ${JSON.stringify(frameId)} does not match any screenshot taken in this session.`,
+				{
+					hint: 'Frame ids are minted by each get_screenshot and reported as frame_id in its result; they never survive a server restart.',
+					suggestedNext: 'Take a fresh screenshot (get_screenshot) and use the frame_id it reports.',
+				},
+			);
+		}
+
+		const {layoutHash} = await this.displayLayout();
+		if (!isFrameValid(frame, layoutHash)) {
+			auditLog({
+				tool: 'computer',
+				action: 'frame_id',
+				outcome: 'error',
+				detail: `stale frame_id ${frameId}`,
+			});
+			// eslint-disable-next-line @typescript-eslint/only-throw-error
+			throw toolError(
+				'STALE_REF',
+				`frame_id ${JSON.stringify(frameId)} is stale: the display layout changed since that screenshot was taken (a display was plugged in, unplugged, moved or re-scaled).`,
+				{
+					hint: 'Frames are invalidated whenever the display topology changes.',
+					suggestedNext: 'Take a fresh screenshot (get_screenshot); its coordinates and frame_id are valid for the current layout.',
+				},
+			);
+		}
+
+		return frame;
+	}
+
+	/**
 	 * One coordinate mapped through the reference frame (M3.5 math, unchanged):
 	 * `desktop` is the point on the frame's DESKTOP grid — physical screen
 	 * pixels, the grid the M4.4 window-at-point lookup and the OS both see —
 	 * and `input` is the same point on the backend's logical input grid.
 	 */
-	private async mapImagePoint(coord: [number, number], display: number | undefined): Promise<MappedImagePoint> {
-		const frame = await this.referenceFrame(display);
+	private async mapImagePoint(coord: [number, number], display: number | undefined, namedFrame: Frame | undefined = undefined): Promise<MappedImagePoint> {
+		const frame = await this.referenceFrame(display, namedFrame);
 		if (coord[0] < 0 || coord[1] < 0 || coord[0] >= frame.size.width || coord[1] >= frame.size.height) {
-			const where = display === undefined
-				? 'the most recent screenshot'
-				: `the most recent screenshot of display ${display}`;
+			const where = namedFrame !== undefined
+				? `the pinned screenshot (frame_id ${JSON.stringify(namedFrame.frameId)})`
+				: display === undefined
+					? 'the most recent screenshot'
+					: `the most recent screenshot of display ${display}`;
 			throw new Error(`Coordinates (${coord[0]}, ${coord[1]}) are outside the bounds of ${where} (image_width=${frame.size.width}, image_height=${frame.size.height}). `
 				+ 'Coordinates must be within the reported image dimensions. Take a new screenshot (get_screenshot) and try again.');
 		}
@@ -859,11 +1004,11 @@ export class ComputerExecutor {
 	 * button, with an optional modifier combo held across the clicks (v1
 	 * semantics: press, click, release in a finally).
 	 */
-	private async clickAction(button: MouseButton, args: ComputerActionArgs, clicks: number, signal: AbortSignal | undefined): Promise<CallToolResult> {
+	private async clickAction(button: MouseButton, args: ComputerActionArgs, clicks: number, signal: AbortSignal | undefined, namedFrame: Frame | undefined = undefined): Promise<CallToolResult> {
 		const {action, coordinate, text, display} = args;
 		let target: MappedImagePoint | undefined;
 		if (coordinate) {
-			target = await this.mapImagePoint(coordinate, display);
+			target = await this.mapImagePoint(coordinate, display, namedFrame);
 			// M4.4: the click must land over an allowed window, not just any
 			// window the (already-passed) foreground gate saw.
 			await this.assertPointsAllowed(action, [target.desktop]);
@@ -1267,6 +1412,19 @@ function estopDeniedMessage(error: EstopError): string {
 function parseDisplayId(displayId: string): number | undefined {
 	const parsed = Number.parseInt(displayId, 10);
 	return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/**
+ * Does the frame's desktop coverage (origin … origin + size / scale, the
+ * extent of the display it was captured from) contain the point? Half-open
+ * on the far edge, exactly like the executor's own image bounds checks: the
+ * edge itself maps one pixel past the image, so it is not representable.
+ */
+function frameCoversDesktopPoint(frame: Frame, point: Point): boolean {
+	return point.x >= frame.origin.x
+		&& point.y >= frame.origin.y
+		&& point.x < frame.origin.x + (frame.size.width / frame.scale)
+		&& point.y < frame.origin.y + (frame.size.height / frame.scale);
 }
 
 // ─── Production backend: the lazy nut augmentation ──────────────────────────
