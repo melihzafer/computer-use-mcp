@@ -1,0 +1,48 @@
+import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
+import {registerComputer} from './computer.js';
+import {registerWindowTools} from './window.js';
+import {registerApps} from './apps.js';
+import {registerClipboard} from './clipboard.js';
+import {registerSystem} from './system.js';
+import {registerBatch} from './batch.js';
+import {registerUia} from './uia.js';
+import {registerOcr} from './ocr.js';
+import {registerDisplays} from './displays.js';
+import {registerMacros} from './macros.js';
+import {registerDesktopState} from './state.js';
+import {registerWaitFor} from './waitfor.js';
+import {registerAnnotatedScreenshot} from './annotate.js';
+import {registerFormTools} from './forms.js';
+import {registerVirtualDesktop} from './vdesktop.js';
+import {registerShell} from './shell.js';
+import {registerProcess} from './process.js';
+import {registerNotify} from './notify.js';
+import {registerRegistry} from './registry.js';
+import {registerFileSystem} from './fs.js';
+import {registerWebScrape} from './web.js';
+import {registerBrowser} from './browser.js';
+
+export function registerAll(server: McpServer): void {
+	registerComputer(server);
+	registerWindowTools(server);
+	registerApps(server);
+	registerClipboard(server);
+	registerSystem(server);
+	registerBatch(server);
+	registerUia(server);
+	registerOcr(server);
+	registerDisplays(server);
+	registerMacros(server);
+	registerDesktopState(server);
+	registerWaitFor(server);
+	registerAnnotatedScreenshot(server);
+	registerFormTools(server);
+	registerVirtualDesktop(server);
+	registerShell(server);
+	registerProcess(server);
+	registerNotify(server);
+	registerRegistry(server);
+	registerFileSystem(server);
+	registerWebScrape(server);
+	registerBrowser(server);
+}

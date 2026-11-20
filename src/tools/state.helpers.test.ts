@@ -1,0 +1,48 @@
+import {describe, it, expect} from 'vitest';
+import {clampMaxElements, INTERACTIVE_CONTROL_TYPES} from './state.helpers.js';
+
+describe('clampMaxElements', () => {
+	it('returns 60 when undefined', () => {
+		expect(clampMaxElements(undefined)).toBe(60);
+	});
+
+	it('returns 60 for NaN', () => {
+		expect(clampMaxElements(NaN)).toBe(60);
+	});
+
+	it('clamps to minimum 1 for zero', () => {
+		expect(clampMaxElements(0)).toBe(1);
+	});
+
+	it('clamps to minimum 1 for negative', () => {
+		expect(clampMaxElements(-5)).toBe(1);
+	});
+
+	it('returns value unchanged within range', () => {
+		expect(clampMaxElements(60)).toBe(60);
+		expect(clampMaxElements(1)).toBe(1);
+		expect(clampMaxElements(100)).toBe(100);
+		expect(clampMaxElements(200)).toBe(200);
+	});
+
+	it('clamps to 200 for values above cap', () => {
+		expect(clampMaxElements(201)).toBe(200);
+		expect(clampMaxElements(999)).toBe(200);
+	});
+
+	it('floors float values', () => {
+		expect(clampMaxElements(50.9)).toBe(50);
+		expect(clampMaxElements(1.1)).toBe(1);
+	});
+});
+
+describe('INTERACTIVE_CONTROL_TYPES', () => {
+	it('includes button and edit', () => {
+		expect(INTERACTIVE_CONTROL_TYPES).toContain('button');
+		expect(INTERACTIVE_CONTROL_TYPES).toContain('edit');
+	});
+
+	it('does not include text (text-only elements are not interactive)', () => {
+		expect(INTERACTIVE_CONTROL_TYPES).not.toContain('text');
+	});
+});

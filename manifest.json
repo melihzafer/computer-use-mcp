@@ -1,0 +1,169 @@
+{
+  "manifest_version": "0.3",
+  "name": "computer-use-mcp",
+  "display_name": "Computer Use",
+  "version": "{{VERSION}}",
+  "description": "💻 MCP server for Claude to control your computer. Implements computer use capabilities similar to Anthropic's official computer use guide.",
+  "icon": "icon.png",
+  "author": {
+    "name": "Adam Jones (domdomegg)",
+    "url": "https://github.com/domdomegg"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/domdomegg/computer-use-mcp"
+  },
+  "server": {
+    "type": "node",
+    "entry_point": "dist/main.js",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/dist/main.js"]
+    }
+  },
+  "tools": [
+    {
+      "name": "computer",
+      "description": "Use a computer to complete tasks. This tool can take screenshots, click, type, scroll, and more."
+    },
+    {
+      "name": "list_windows",
+      "description": "List all open windows on the desktop."
+    },
+    {
+      "name": "manage_window",
+      "description": "Resize, move, minimize, maximize, or focus a specific window."
+    },
+    {
+      "name": "open_application",
+      "description": "Launch an application by name or path."
+    },
+    {
+      "name": "clipboard_read",
+      "description": "Read the current contents of the system clipboard."
+    },
+    {
+      "name": "clipboard_write",
+      "description": "Write text to the system clipboard."
+    },
+    {
+      "name": "system_info",
+      "description": "Retrieve information about the operating system, screen resolution, and environment."
+    },
+    {
+      "name": "computer_batch",
+      "description": "Run a sequence of computer actions in a single call to reduce round-trips."
+    },
+    {
+      "name": "list_ui_elements",
+      "description": "List a window's clickable UI elements with names and coordinates (Windows)."
+    },
+    {
+      "name": "ocr",
+      "description": "Read on-screen text from the screen or a region using the built-in OCR engine (Windows)."
+    },
+    {
+      "name": "list_displays",
+      "description": "List connected monitors with their ids, resolutions, and positions."
+    },
+    {
+      "name": "macro_save",
+      "description": "Save a named sequence of computer actions as a reusable macro."
+    },
+    {
+      "name": "macro_list",
+      "description": "List saved macros."
+    },
+    {
+      "name": "macro_run",
+      "description": "Replay a saved macro by name."
+    },
+    {
+      "name": "record_start",
+      "description": "Start recording mouse/keyboard input to create a macro (Windows)."
+    },
+    {
+      "name": "record_stop",
+      "description": "Stop recording and save the captured input as a macro (Windows)."
+    },
+    {
+      "name": "desktop_state",
+      "description": "One-call desktop overview: active window, open windows, and the focused window's interactive UI elements."
+    },
+    {
+      "name": "wait_for",
+      "description": "Poll until a window, element, or text appears on screen — replaces blind sleeps."
+    },
+    {
+      "name": "annotated_screenshot",
+      "description": "Screenshot with numbered boxes over interactive UI elements plus a clickable-coordinate legend (Windows)."
+    },
+    {
+      "name": "fill_form",
+      "description": "Fill several form fields (click, clear, type, tab) in a single call."
+    },
+    {
+      "name": "multi_select",
+      "description": "Ctrl/Shift-click several items in one call for multi-selection."
+    },
+    {
+      "name": "virtual_desktop",
+      "description": "Create, close, or switch Windows virtual desktops."
+    },
+    {
+      "name": "run_powershell",
+      "description": "Run a PowerShell command (disabled by default; requires COMPUTER_USE_ENABLE_SHELL=1)."
+    },
+    {
+      "name": "manage_process",
+      "description": "List running processes or kill one by pid/name (protected system processes are refused)."
+    },
+    {
+      "name": "notify",
+      "description": "Show a Windows toast notification."
+    },
+    {
+      "name": "registry_read",
+      "description": "Read or list Windows registry values/keys (strictly read-only)."
+    },
+    {
+      "name": "file_system",
+      "description": "Read, list, search, or write files (disabled by default; requires COMPUTER_USE_ENABLE_FS=1; no delete action)."
+    },
+    {
+      "name": "web_scrape",
+      "description": "Fetch a URL and return its readable text content without a browser."
+    },
+    {
+      "name": "browser_tabs",
+      "description": "List, activate, or open tabs in a Chrome/Edge browser running with a CDP debug port."
+    },
+    {
+      "name": "browser_navigate",
+      "description": "Navigate a browser tab to a URL via Chrome DevTools Protocol."
+    },
+    {
+      "name": "browser_snapshot",
+      "description": "Get the page's interactive elements as an indexed text list for element-based clicking."
+    },
+    {
+      "name": "browser_click",
+      "description": "Click a page element by its snapshot index."
+    },
+    {
+      "name": "browser_type",
+      "description": "Type into a page element by its snapshot index."
+    },
+    {
+      "name": "browser_eval",
+      "description": "Evaluate JavaScript in the page (disabled by default; requires COMPUTER_USE_ENABLE_BROWSER_EVAL=1)."
+    }
+  ],
+  "compatibility": {
+    "claude_desktop": ">=0.10.0",
+    "platforms": ["darwin", "win32", "linux"],
+    "runtimes": {
+      "node": ">=16.0.0"
+    }
+  }
+}

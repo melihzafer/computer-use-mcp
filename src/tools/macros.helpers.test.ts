@@ -1,0 +1,525 @@
+import {describe, it, expect} from 'vitest';
+import {
+	sanitizeMacroName,
+	parseMacroFile,
+	validateActions,
+	macroSummary,
+	physicalToApiCoordinate,
+	parseRecorderLines,
+	eventsToActions,
+	buildRecorderScript,
+	type Macro,
+	type RawEvent,
+} from './macros.helpers.js';
+
+// Testlerde kullanılan geçerli aksiyon setleri
+const VALID_ACTIONS = new Set([
+	'key',
+	'type',
+	'mouse_move',
+	'left_click',
+	'left_click_drag',
+	'right_click',
+	'middle_click',
+	'double_click',
+	'triple_click',
+	'scroll',
+	'hold_key',
+	'left_mouse_down',
+	'left_mouse_up',
+	'wait',
+	'zoom',
+	'get_screenshot',
+	'get_cursor_position',
+]);
+
+const identity = (p: {x: number; y: number}) => p;
+
+// ─── sanitizeMacroName ────────────────────────────────────────────────────────
+
+describe('sanitizeMacroName', () => {
+	it('allows simple alphanumeric names', () => {
+		expect(sanitizeMacroName('hello')).toBe('hello');
+		expect(sanitizeMacroName('Hello123')).toBe('Hello123');
+		expect(sanitizeMacroName('my_macro')).toBe('my_macro');
+		expect(sanitizeMacroName('my-macro')).toBe('my-macro');
+	});
+
+	it('allows spaces and trims surrounding whitespace', () => {
+		expect(sanitizeMacroName('  open browser  ')).toBe('open browser');
+	});
+
+	it('strips disallowed characters (dots, colons, etc.)', () => {
+		// Nokta ve diğer izinsiz karakterler kaldırılır
+		expect(sanitizeMacroName('name.with.dots')).toBe('namewithdots');
+		expect(sanitizeMacroName('hello@world!')).toBe('helloworld');
+	});
+
+	// Path traversal — bunların hepsi hata fırlatmalı
+	it('rejects path with forward slash', () => {
+		expect(() => sanitizeMacroName('a/b')).toThrow(/path separator/);
+		expect(() => sanitizeMacroName('../etc/passwd')).toThrow(/path separator/);
+	});
+
+	it('rejects path with backslash', () => {
+		expect(() => sanitizeMacroName('a\\b')).toThrow(/path separator/);
+		expect(() => sanitizeMacroName('..\\..\\x')).toThrow(/path separator/);
+	});
+
+	it('rejects double-dot without slash', () => {
+		expect(() => sanitizeMacroName('a..b')).toThrow(/\.\./);
+	});
+
+	it('rejects drive letters', () => {
+		expect(() => sanitizeMacroName('C:\\x')).toThrow(/drive letter|path separator/);
+		expect(() => sanitizeMacroName('D:')).toThrow(/drive letter/);
+	});
+
+	it('rejects null bytes', () => {
+		expect(() => sanitizeMacroName('name\0evil')).toThrow(/null byte/);
+	});
+
+	it('rejects empty string', () => {
+		expect(() => sanitizeMacroName('')).toThrow(/empty/);
+	});
+
+	it('rejects whitespace-only string', () => {
+		expect(() => sanitizeMacroName('   ')).toThrow(/empty/);
+	});
+
+	it('rejects string that becomes empty after sanitization', () => {
+		// Sadece özel karakterler
+		expect(() => sanitizeMacroName('!@#$%^&*()')).toThrow(/empty/);
+	});
+
+	it('does not allow results with path chars even if input would survive strip', () => {
+		// Sonuç /^[A-Za-z0-9 _-]+$/ regex'ini geçmeli
+		const result = sanitizeMacroName('hello world');
+		expect(/^[A-Za-z0-9 _-]+$/.test(result)).toBe(true);
+	});
+});
+
+// ─── parseMacroFile ───────────────────────────────────────────────────────────
+
+describe('parseMacroFile', () => {
+	const validMacro: Macro = {
+		name: 'test',
+		created_at: '2026-06-11T10:00:00.000Z',
+		actions: [{action: 'left_click', coordinate: [100, 200]}],
+	};
+
+	it('parses a valid macro object', () => {
+		const result = parseMacroFile(validMacro, VALID_ACTIONS);
+		expect(result.name).toBe('test');
+		expect(result.actions).toHaveLength(1);
+	});
+
+	it('parses a macro with optional description', () => {
+		const withDesc = {...validMacro, description: 'Test macro'};
+		const result = parseMacroFile(withDesc, VALID_ACTIONS);
+		expect(result.description).toBe('Test macro');
+	});
+
+	it('throws for null input', () => {
+		expect(() => parseMacroFile(null, VALID_ACTIONS)).toThrow(/malformed/);
+	});
+
+	it('throws for array input', () => {
+		expect(() => parseMacroFile([], VALID_ACTIONS)).toThrow(/malformed/);
+	});
+
+	it('throws for missing name', () => {
+		const bad = {...validMacro, name: undefined};
+		expect(() => parseMacroFile(bad, VALID_ACTIONS)).toThrow(/"name"/);
+	});
+
+	it('throws for empty name', () => {
+		const bad = {...validMacro, name: ''};
+		expect(() => parseMacroFile(bad, VALID_ACTIONS)).toThrow(/"name"/);
+	});
+
+	it('throws for invalid created_at', () => {
+		const bad = {...validMacro, created_at: 'not-a-date'};
+		expect(() => parseMacroFile(bad, VALID_ACTIONS)).toThrow(/"created_at"/);
+	});
+
+	it('throws for missing actions', () => {
+		const bad = {...validMacro, actions: undefined};
+		expect(() => parseMacroFile(bad as unknown as Record<string, unknown>, VALID_ACTIONS)).toThrow(/"actions"/);
+	});
+
+	it('throws for empty actions array', () => {
+		const bad = {...validMacro, actions: []};
+		expect(() => parseMacroFile(bad, VALID_ACTIONS)).toThrow(/at least one/);
+	});
+
+	it('throws for non-object description', () => {
+		const bad = {...validMacro, description: 42};
+		expect(() => parseMacroFile(bad as unknown as Record<string, unknown>, VALID_ACTIONS)).toThrow(/"description"/);
+	});
+
+	it('throws for unknown action type', () => {
+		const bad = {...validMacro, actions: [{action: 'fly_to_moon', coordinate: [0, 0]}]};
+		expect(() => parseMacroFile(bad, VALID_ACTIONS)).toThrow(/unknown action type/);
+	});
+
+	it('throws for action missing action field', () => {
+		const bad = {...validMacro, actions: [{coordinate: [0, 0]}] as unknown[]};
+		expect(() => parseMacroFile(bad as unknown as Record<string, unknown>, VALID_ACTIONS)).toThrow(/missing the "action"/);
+	});
+});
+
+// ─── validateActions ──────────────────────────────────────────────────────────
+
+describe('validateActions', () => {
+	it('passes for valid action list', () => {
+		expect(() => {
+			validateActions(
+				[{action: 'left_click'}, {action: 'type', text: 'hi'}],
+				VALID_ACTIONS,
+			);
+		}).not.toThrow();
+	});
+
+	it('throws for non-object item', () => {
+		expect(() => {
+			validateActions(['left_click'], VALID_ACTIONS);
+		}).toThrow(/not an object/);
+	});
+
+	it('throws for missing action field', () => {
+		expect(() => {
+			validateActions([{x: 1}], VALID_ACTIONS);
+		}).toThrow(/missing the "action"/);
+	});
+
+	it('throws for unknown action', () => {
+		expect(() => {
+			validateActions([{action: 'unknown_action'}], VALID_ACTIONS);
+		}).toThrow(/unknown action type/);
+	});
+
+	it('reports correct index in error', () => {
+		expect(() => {
+			validateActions([
+				{action: 'left_click'},
+				{action: 'bad_action'},
+			], VALID_ACTIONS);
+		}).toThrow(/index 1/);
+	});
+});
+
+// ─── macroSummary ─────────────────────────────────────────────────────────────
+
+describe('macroSummary', () => {
+	it('returns summary without description', () => {
+		const macro: Macro = {
+			name: 'login',
+			created_at: '2026-01-01T00:00:00.000Z',
+			actions: [{action: 'type'}, {action: 'key'}],
+		};
+		const summary = macroSummary(macro);
+		expect(summary.name).toBe('login');
+		expect(summary.action_count).toBe(2);
+		expect(summary.description).toBeUndefined();
+		expect(summary.created_at).toBe('2026-01-01T00:00:00.000Z');
+	});
+
+	it('includes description when present', () => {
+		const macro: Macro = {
+			name: 'login',
+			created_at: '2026-01-01T00:00:00.000Z',
+			description: 'Logs into the app',
+			actions: [{action: 'type'}],
+		};
+		expect(macroSummary(macro).description).toBe('Logs into the app');
+	});
+});
+
+// ─── physicalToApiCoordinate ──────────────────────────────────────────────────
+
+describe('physicalToApiCoordinate', () => {
+	it('identity at dpiScale=1, apiScale=1', () => {
+		expect(physicalToApiCoordinate({x: 100, y: 200}, 1, 1)).toEqual({x: 100, y: 200});
+	});
+
+	it('halves coordinates at dpiScale=2, apiScale=1', () => {
+		expect(physicalToApiCoordinate({x: 200, y: 400}, 2, 1)).toEqual({x: 100, y: 200});
+	});
+
+	it('applies apiScale after dpiScale', () => {
+		// 200 fiziksel / 2 dpi = 100 mantıksal; 100 * 0.5 api = 50
+		expect(physicalToApiCoordinate({x: 200, y: 400}, 2, 0.5)).toEqual({x: 50, y: 100});
+	});
+
+	it('rounds to nearest integer', () => {
+		// 100 / 3 ≈ 33.33; round → 33
+		const result = physicalToApiCoordinate({x: 100, y: 99}, 3, 1);
+		expect(result.x).toBe(33);
+		expect(result.y).toBe(33);
+	});
+
+	it('handles zero coordinates', () => {
+		expect(physicalToApiCoordinate({x: 0, y: 0}, 1.5, 0.8)).toEqual({x: 0, y: 0});
+	});
+});
+
+// ─── parseRecorderLines ───────────────────────────────────────────────────────
+
+describe('parseRecorderLines', () => {
+	it('parses click events', () => {
+		const lines = [
+			JSON.stringify({
+				type: 'left_click', x: 100, y: 200, ts: 1000,
+			}),
+		];
+		const events = parseRecorderLines(lines);
+		expect(events).toHaveLength(1);
+		expect(events[0]).toMatchObject({type: 'left_click', x: 100, y: 200});
+	});
+
+	it('parses key events', () => {
+		const lines = [
+			JSON.stringify({type: 'keydown', key: 'a', ts: 1000}),
+			JSON.stringify({type: 'keyup', key: 'a', ts: 1010}),
+		];
+		const events = parseRecorderLines(lines);
+		expect(events).toHaveLength(2);
+		expect(events[0]).toMatchObject({type: 'keydown', key: 'a'});
+	});
+
+	it('skips empty lines', () => {
+		const lines = ['', '   ', JSON.stringify({
+			type: 'left_click', x: 0, y: 0, ts: 0,
+		})];
+		expect(parseRecorderLines(lines)).toHaveLength(1);
+	});
+
+	it('skips invalid JSON', () => {
+		const lines = ['not json', '{broken'];
+		expect(parseRecorderLines(lines)).toHaveLength(0);
+	});
+
+	it('skips events with unknown type', () => {
+		const lines = [JSON.stringify({
+			type: 'double_spin', x: 0, y: 0, ts: 0,
+		})];
+		expect(parseRecorderLines(lines)).toHaveLength(0);
+	});
+
+	it('skips click events missing coordinates', () => {
+		const lines = [JSON.stringify({type: 'left_click', ts: 0})];
+		expect(parseRecorderLines(lines)).toHaveLength(0);
+	});
+
+	it('handles mouse_move events', () => {
+		const lines = [JSON.stringify({
+			type: 'mouse_move', x: 50, y: 60, ts: 0,
+		})];
+		const events = parseRecorderLines(lines);
+		expect(events[0]).toMatchObject({type: 'mouse_move', x: 50, y: 60});
+	});
+
+	it('returns empty array for empty input', () => {
+		expect(parseRecorderLines([])).toHaveLength(0);
+	});
+});
+
+// ─── eventsToActions ──────────────────────────────────────────────────────────
+
+describe('eventsToActions', () => {
+	it('converts a left_click to left_click action', () => {
+		const events: RawEvent[] = [{
+			type: 'left_click', x: 100, y: 200, ts: 0,
+		}];
+		const actions = eventsToActions(events, identity);
+		expect(actions).toHaveLength(1);
+		expect(actions[0]).toMatchObject({action: 'left_click', coordinate: [100, 200]});
+	});
+
+	it('converts right_click and middle_click', () => {
+		const events: RawEvent[] = [
+			{
+				type: 'right_click', x: 10, y: 20, ts: 0,
+			},
+			{
+				type: 'middle_click', x: 30, y: 40, ts: 1,
+			},
+		];
+		const actions = eventsToActions(events, identity);
+		expect(actions[0]?.action).toBe('right_click');
+		expect(actions[1]?.action).toBe('middle_click');
+	});
+
+	it('coalesces consecutive char keydowns into a single type action', () => {
+		const events: RawEvent[] = [
+			{type: 'keydown', key: 'h', ts: 0},
+			{type: 'keydown', key: 'i', ts: 10},
+		];
+		const actions = eventsToActions(events, identity);
+		expect(actions).toHaveLength(1);
+		expect(actions[0]).toMatchObject({action: 'type', text: 'hi'});
+	});
+
+	it('flushes char buffer before special key', () => {
+		const events: RawEvent[] = [
+			{type: 'keydown', key: 'h', ts: 0},
+			{type: 'keydown', key: 'i', ts: 10},
+			{type: 'keydown', key: 'Return', ts: 20},
+		];
+		const actions = eventsToActions(events, identity);
+		expect(actions).toHaveLength(2);
+		expect(actions[0]).toMatchObject({action: 'type', text: 'hi'});
+		expect(actions[1]).toMatchObject({action: 'key', text: 'Return'});
+	});
+
+	it('flushes char buffer before a click', () => {
+		const events: RawEvent[] = [
+			{type: 'keydown', key: 'a', ts: 0},
+			{
+				type: 'left_click', x: 50, y: 50, ts: 10,
+			},
+		];
+		const actions = eventsToActions(events, identity);
+		expect(actions).toHaveLength(2);
+		expect(actions[0]?.action).toBe('type');
+		expect(actions[1]?.action).toBe('left_click');
+	});
+
+	it('applies coordinate converter to click events', () => {
+		const scale2x = (p: {x: number; y: number}) => ({x: p.x * 2, y: p.y * 2});
+		const events: RawEvent[] = [{
+			type: 'left_click', x: 100, y: 50, ts: 0,
+		}];
+		const actions = eventsToActions(events, scale2x);
+		expect(actions[0]?.coordinate).toEqual([200, 100]);
+	});
+
+	it('converts mouse_move events', () => {
+		const events: RawEvent[] = [{
+			type: 'mouse_move', x: 300, y: 400, ts: 0,
+		}];
+		const actions = eventsToActions(events, identity);
+		expect(actions[0]).toMatchObject({action: 'mouse_move', coordinate: [300, 400]});
+	});
+
+	it('ignores keyup events', () => {
+		const events: RawEvent[] = [
+			{type: 'keydown', key: 'a', ts: 0},
+			{type: 'keyup', key: 'a', ts: 5},
+		];
+		const actions = eventsToActions(events, identity);
+		// Sadece type aksiyonu olmalı, keyup yoksayılır
+		expect(actions).toHaveLength(1);
+		expect(actions[0]?.action).toBe('type');
+	});
+
+	it('returns empty array for empty events', () => {
+		expect(eventsToActions([], identity)).toHaveLength(0);
+	});
+
+	it('handles only mouse_move events', () => {
+		const events: RawEvent[] = [
+			{
+				type: 'mouse_move', x: 0, y: 0, ts: 0,
+			},
+			{
+				type: 'mouse_move', x: 10, y: 10, ts: 50,
+			},
+		];
+		const actions = eventsToActions(events, identity);
+		expect(actions).toHaveLength(2);
+		expect(actions.every((a) => a.action === 'mouse_move')).toBe(true);
+	});
+
+	it('handles a complex sequence', () => {
+		const events: RawEvent[] = [
+			{
+				type: 'left_click', x: 200, y: 100, ts: 0,
+			},
+			{type: 'keydown', key: 'h', ts: 100},
+			{type: 'keydown', key: 'e', ts: 110},
+			{type: 'keydown', key: 'l', ts: 120},
+			{type: 'keydown', key: 'l', ts: 130},
+			{type: 'keydown', key: 'o', ts: 140},
+			{type: 'keydown', key: 'Return', ts: 200},
+		];
+		const actions = eventsToActions(events, identity);
+		expect(actions).toHaveLength(3);
+		expect(actions[0]?.action).toBe('left_click');
+		expect(actions[1]).toMatchObject({action: 'type', text: 'hello'});
+		expect(actions[2]).toMatchObject({action: 'key', text: 'Return'});
+	});
+
+	it('flushes remaining chars at end of event stream', () => {
+		const events: RawEvent[] = [
+			{type: 'keydown', key: 'a', ts: 0},
+			{type: 'keydown', key: 'b', ts: 10},
+		];
+		const actions = eventsToActions(events, identity);
+		expect(actions).toHaveLength(1);
+		expect(actions[0]).toMatchObject({action: 'type', text: 'ab'});
+	});
+
+	it('handles space character', () => {
+		const events: RawEvent[] = [
+			{type: 'keydown', key: 'h', ts: 0},
+			{type: 'keydown', key: ' ', ts: 10},
+			{type: 'keydown', key: 'i', ts: 20},
+		];
+		const actions = eventsToActions(events, identity);
+		expect(actions).toHaveLength(1);
+		expect(actions[0]).toMatchObject({action: 'type', text: 'h i'});
+	});
+
+	it('handles unknown keys as key actions', () => {
+		const events: RawEvent[] = [
+			{type: 'keydown', key: 'F5', ts: 0},
+		];
+		const actions = eventsToActions(events, identity);
+		expect(actions[0]).toMatchObject({action: 'key', text: 'F5'});
+	});
+});
+
+// ─── buildRecorderScript ──────────────────────────────────────────────────────
+
+describe('buildRecorderScript', () => {
+	it('returns a non-empty string', () => {
+		const script = buildRecorderScript('C:\\events.jsonl', 'C:\\stop', false);
+		expect(typeof script).toBe('string');
+		expect(script.length).toBeGreaterThan(100);
+	});
+
+	it('includes the events file path', () => {
+		const script = buildRecorderScript('C:\\my\\events.jsonl', 'C:\\stop', false);
+		expect(script).toContain('my');
+	});
+
+	it('includes the sentinel file path', () => {
+		const script = buildRecorderScript('C:\\events.jsonl', 'C:\\sentinel\\stop.txt', false);
+		expect(script).toContain('sentinel');
+	});
+
+	it('includes mouse_move code when captureMoves is true', () => {
+		const script = buildRecorderScript('events', 'stop', true);
+		expect(script).toContain('mouse_move');
+	});
+
+	it('omits mouse_move capture when captureMoves is false', () => {
+		const script = buildRecorderScript('events', 'stop', false);
+		// capture_moves=false yorumunu içermeli; mouse_move capture kodu olmamalı
+		expect(script).toContain('capture_moves=false');
+	});
+
+	it('includes left_click and right_click capture code', () => {
+		const script = buildRecorderScript('events', 'stop', false);
+		expect(script).toContain('left_click');
+		expect(script).toContain('right_click');
+	});
+
+	it('handles paths with single quotes safely', () => {
+		// Tek tırnak kaçırma: '' şeklinde PowerShell'de güvenli
+		const script = buildRecorderScript('C:\\user\'s\\events', 'stop', false);
+		expect(script).toContain('\'\'');
+	});
+});

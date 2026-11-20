@@ -1,0 +1,235 @@
+# computer-use-mcp
+
+💻 An model context protocol server for Claude to control your computer. This is very similar to [computer use](https://docs.anthropic.com/en/docs/build-with-claude/computer-use), but easy to set up and use locally.
+
+Here's Claude Haiku 4.5 changing my desktop background (4x speed):
+
+https://github.com/user-attachments/assets/cd0bc190-52c4-49db-b3bc-4b8a74544789
+
+> [!WARNING]
+> At time of writing, models make frequent mistakes and are vulnerable to prompt injections. As this MCP server gives the model complete control of your computer, this could do a lot of damage. You should therefore treat this like giving a hyperactive toddler access to your computer - you probably want to supervise it closely, and consider only doing this in a sandboxed user account.
+
+## Installation
+
+<details>
+<summary><strong>Claude Code</strong></summary>
+
+Run:
+
+```bash
+claude mcp add --scope user --transport stdio computer-use -- npx -y computer-use-mcp
+```
+
+This installs the server at user scope (available in all projects). To install locally (current directory only), omit `--scope user`.
+
+</details>
+
+<details>
+<summary><strong>Claude Desktop</strong></summary>
+
+#### (Recommended) Via manual .mcpb installation
+
+1. Find the latest mcpb build in [the GitHub Actions history](https://github.com/domdomegg/computer-use-mcp/actions/workflows/ci.yaml?query=branch%3Amaster) (the top one)
+2. In the 'Artifacts' section, download the `computer-use-mcp-mcpb` file
+3. Rename the `.zip` file to `.mcpb`
+4. Double-click the `.mcpb` file to open with Claude Desktop
+5. Click "Install"
+
+#### (Advanced) Alternative: Via JSON configuration
+
+1. Install [Node.js](https://nodejs.org/en/download)
+2. Open Claude Desktop and go to Settings → Developer
+3. Click "Edit Config" to open your `claude_desktop_config.json` file
+4. Add the following configuration to the "mcpServers" section:
+
+```json
+{
+  "mcpServers": {
+    "computer-use": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "computer-use-mcp"
+      ]
+    }
+  }
+}
+```
+
+5. Save the file and restart Claude Desktop
+
+</details>
+
+<details>
+<summary><strong>Cursor</strong></summary>
+
+#### (Recommended) Via one-click install
+
+1. Click [![Install MCP Server](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=computer-use&config=JTdCJTIyY29tbWFuZCUyMiUzQSUyMm5weCUyMC15JTIwY29tcHV0ZXItdXNlLW1jcCUyMiU3RA%3D%3D)
+
+#### (Advanced) Alternative: Via JSON configuration
+
+Create either a global (`~/.cursor/mcp.json`) or project-specific (`.cursor/mcp.json`) configuration file:
+
+```json
+{
+  "mcpServers": {
+    "computer-use": {
+      "command": "npx",
+      "args": ["-y", "computer-use-mcp"]
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><strong>Cline</strong></summary>
+
+#### (Recommended) Via marketplace
+
+1. Click the "MCP Servers" icon in the Cline extension
+2. Search for "Computer Use" and click "Install"
+3. Follow the prompts to install the server
+
+#### (Advanced) Alternative: Via JSON configuration
+
+1. Click the "MCP Servers" icon in the Cline extension
+2. Click on the "Installed" tab, then the "Configure MCP Servers" button at the bottom
+3. Add the following configuration to the "mcpServers" section:
+
+```json
+{
+  "mcpServers": {
+    "computer-use": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "computer-use-mcp"]
+    }
+  }
+}
+```
+
+</details>
+
+## Tips
+
+This should just work out of the box.
+
+However, to get best results:
+- Use a model good at computer use - I recommend [the latest Claude models](https://platform.claude.com/docs/en/about-claude/models/overview).
+- Use a small, common resolution - 720p works particularly well. On macOS, you can use [displayoverride-mac](https://github.com/domdomegg/displayoverride-mac) to do this. If you can't use a different resolution, try zooming in to active windows.
+- Install and enable the [Rango browser extension](https://chromewebstore.google.com/detail/rango/lnemjdnjjofijemhdogofbpcedhgcpmb). This enables keyboard navigation for websites, which is far more reliable than Claude trying to click coordinates. You can bump up the font size setting in Rango to make the hints more visible.
+
+### Windows
+
+Works out of the box on Windows 11 with no extra setup required. Display scaling (125%, 150%, etc.) is handled automatically — the server reads the true physical pixel dimensions so coordinates are always accurate. For best results, keep a single monitor as your primary display; multi-monitor setups work but coordinates are relative to the primary screen.
+
+For entering long stretches of text, prefer `clipboard_write` followed by a paste shortcut (`Ctrl+V`) rather than `computer:type`. Clipboard paste is far more reliable and much faster than simulating keystrokes character by character.
+
+## How it works
+
+We implement a near identical computer use tool to [Anthropic's official computer use guide](https://docs.anthropic.com/en/docs/build-with-claude/computer-use), with some more nudging to prefer keyboard shortcuts.
+
+This talks to your computer using [nut.js](https://github.com/nut-tree/nut.js)
+
+The server exposes multiple tools:
+
+| Tool | What it does |
+|------|-------------|
+| `computer` | Mouse/keyboard/screenshots — left click, right click, double click, triple click, drag, type, key combos, hold_key, scroll, zoom, get_screenshot, get_cursor_position, smooth drag, wait. Supports per-monitor capture via a `display` param. |
+| `computer_batch` | Run a sequence of computer actions in one call (e.g. click → type → key) to cut round-trips. Stops at the first error by default and returns a per-step summary plus the final screenshot. |
+| `list_ui_elements` | **(Windows)** List a window's clickable UI elements (buttons, fields, links, menu items) as text with names + coordinates, so the model clicks by element instead of guessing pixels. The biggest reliability win for weaker models. |
+| `ocr` | **(Windows)** Read on-screen text (whole screen or a region) with the built-in OCR engine, returning the text and the coordinate of each line — without spending vision tokens on a screenshot. |
+| `list_displays` | List connected monitors with ids, resolutions and positions (pass the id to the `computer` tool's `display` param). |
+| `list_windows` | List all open windows on the desktop with positions (in screenshot coordinates). |
+| `manage_window` | Focus, minimize, maximize, restore, move, resize, or close a specific window by title. |
+| `open_application` | Launch an application by name, path, or URL. |
+| `clipboard_read` / `clipboard_write` | Read/write the system clipboard (write + paste is far more reliable than typing long or special-character text). |
+| `system_info` | Query OS, screen resolution, environment and security/restriction state. |
+| `macro_save` / `macro_list` / `macro_run` | Teach mode — save a named sequence of actions and replay it later (with `dry_run` preview). Each replayed step is subject to the same security guards. |
+| `record_start` / `record_stop` | **(Windows, best-effort)** Record real mouse/keyboard input and save it as a replayable macro. |
+| `desktop_state` | One-call desktop overview: active window + open windows + the focused window's interactive UI elements. Fewer round-trips for weaker models. |
+| `wait_for` | Poll until a window/element/text appears (timeout ≤ 30s) — replaces blind sleeps after clicks and app launches. |
+| `annotated_screenshot` | **(Windows)** Screenshot with numbered boxes over interactive elements + a legend of click coordinates, so the model clicks "box 7" instead of guessing pixels. |
+| `fill_form` | Fill several form fields in one call (click → clear → type → tab per field). Every step passes the security guards. |
+| `multi_select` | Ctrl/Shift-click several items in one call (files, checkboxes, list rows). The modifier key is always released, even on error. |
+| `virtual_desktop` | **(Windows)** Create, close, or switch virtual desktops (Win+Ctrl shortcuts). |
+| `run_powershell` | **Disabled by default** (`COMPUTER_USE_ENABLE_SHELL=1`). Run a PowerShell command with timeout and output caps. |
+| `manage_process` | List running processes (by memory) or kill one by pid/exact name. Refuses to kill protected OS processes and the server itself. |
+| `notify` | **(Windows)** Show a toast notification (falls back to a tray balloon). |
+| `registry_read` | **(Windows)** Read or list registry values/keys. Strictly read-only — there is no write/delete action by design. |
+| `file_system` | **Disabled by default** (`COMPUTER_USE_ENABLE_FS=1`). Read/list/search/write files. Write refuses existing files unless `overwrite:true`; there is **no delete action** by design. |
+| `web_scrape` | Fetch an http(s) URL and return its readable text — no browser, no vision tokens. |
+| `browser_tabs` / `browser_navigate` / `browser_snapshot` / `browser_click` / `browser_type` | Control a Chrome/Edge browser started with `--remote-debugging-port=9222` via the DevTools Protocol. `browser_snapshot` returns the page's interactive elements as an indexed list; click/type by index — far more reliable than pixel clicking. |
+| `browser_eval` | **Disabled by default** (`COMPUTER_USE_ENABLE_BROWSER_EVAL=1`). Evaluate JavaScript in the active page. |
+
+## Security
+
+> [!WARNING]
+> This server gives an AI model **full control of your computer** — it can click, type, read the screen, open files, and run applications. Treat it like that hyperactive toddler: supervise closely, and consider running it in a sandboxed user account.
+
+**Threat model:** the main risks are (1) a compromised or misbehaving model taking destructive actions and (2) prompt injection — malicious content on screen instructing the model to act on the attacker's behalf rather than yours.
+
+### Environment variables
+
+You can restrict what the server is allowed to do without changing any code:
+
+| Variable | Effect |
+|----------|--------|
+| `COMPUTER_USE_READONLY=1` | Only read-only operations are permitted: `computer:get_screenshot`, `computer:zoom`, `computer:wait`, `computer:get_cursor_position`, `list_windows`, `clipboard_read`, `system_info`, `desktop_state`, `wait_for`, `annotated_screenshot`, `manage_process:list`, `registry_read`, `file_system:read/list/search`, `web_scrape`, `browser_tabs:list`, `browser_snapshot`. Everything else is blocked. |
+| `COMPUTER_USE_BLOCKED_ACTIONS` | Comma-separated list of `tool` or `tool:action` entries to block entirely. Example: `COMPUTER_USE_BLOCKED_ACTIONS="open_application,computer:key"` |
+| `COMPUTER_USE_ALLOWED_APPS` | Comma-separated app-title substrings. When set, input actions (clicks, typing, keys, drags, macro replay) are only allowed while the foreground window title matches one of them — otherwise input is blocked (fail-closed). Example: `COMPUTER_USE_ALLOWED_APPS="notepad,calculator"`. Window focusing and app launching are not gated, so the model can still bring an allowed app to the front. |
+| `COMPUTER_USE_AUDIT_LOG` | File path. Every `assertActionAllowed` call appends a JSONL record `{ts, tool, action?, outcome, detail?}` to this file for post-hoc review. |
+| `COMPUTER_USE_MACRO_DIR` | Directory where macros are stored (default `~/.computer-use-mcp/macros`). |
+| `COMPUTER_USE_DPI_SCALE` | Display scale factor (e.g. `1.5` for 150%) used to make **secondary-monitor** clicks land correctly under fractional Windows display scaling. Defaults to `1` (100%); only needed when using the `display` param for input on a scaled non-primary monitor. |
+| `COMPUTER_USE_ENABLE_SHELL=1` | Enables the `run_powershell` tool, which is **off by default** (fail-closed). Blocked attempts are audit-logged. |
+| `COMPUTER_USE_ENABLE_FS=1` | Enables the `file_system` tool, which is **off by default** (fail-closed). Most MCP clients already ship their own file tools. Note the blast radius: when enabled without `COMPUTER_USE_FS_ROOT`, the model can read/write anywhere the server's user account can. |
+| `COMPUTER_USE_FS_ROOT` | Optional root directory for `file_system`. When set, every read/list/search/write outside this directory is refused (and audit-logged). Example: `COMPUTER_USE_FS_ROOT="D:\\sandbox"` |
+| `COMPUTER_USE_ENABLE_BROWSER_EVAL=1` | Enables the `browser_eval` tool (arbitrary JavaScript in the page), which is **off by default** (fail-closed). The other browser tools work without it. |
+| `COMPUTER_USE_CDP_PORT` | DevTools Protocol port for the `browser_*` tools (default `9222`). The browser must be started with `--remote-debugging-port=<port>`. |
+
+**HTTP transport only:**
+
+| Variable | Effect |
+|----------|--------|
+| `HOST` | Interface to bind on. Defaults to `127.0.0.1` (loopback only — not LAN-exposed). Set to `0.0.0.0` only behind a trusted reverse proxy. |
+| `MCP_HTTP_TOKEN` | If set, every `/mcp` request must include `Authorization: Bearer <token>`. Uses a timing-safe comparison. If unset, auth is disabled and a warning is printed at startup. |
+
+### Example: passing env vars in mcpServers config
+
+```json
+{
+  "mcpServers": {
+    "computer-use": {
+      "command": "npx",
+      "args": ["-y", "computer-use-mcp"],
+      "env": {
+        "COMPUTER_USE_READONLY": "1",
+        "COMPUTER_USE_AUDIT_LOG": "/tmp/computer-use-audit.jsonl"
+      }
+    }
+  }
+}
+```
+
+## Contributing
+
+Pull requests are welcomed on GitHub! To get started:
+
+1. Install Git and Node.js
+2. Clone the repository
+3. Install dependencies with `npm install`
+4. Run `npm run test` to run tests
+5. Build with `npm run build`
+
+## Releases
+
+Versions follow the [semantic versioning spec](https://semver.org/).
+
+To release:
+
+1. Use `npm version <major | minor | patch>` to bump the version
+2. Run `git push --follow-tags` to push with tags
+3. Wait for GitHub Actions to publish to the NPM registry.
