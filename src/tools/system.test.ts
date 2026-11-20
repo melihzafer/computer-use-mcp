@@ -28,6 +28,9 @@ import {
 	installProcessEstop,
 	resetProcessEstop,
 } from '../safety/estop.js';
+import {DeepOcrError} from '../platform/ocr/deepOcrClient.js';
+import type {DeepCapabilities} from '../platform/ocr/types.js';
+import {resetOcrEngineDiagnosticsCache, type OcrEngineDiagnostics} from '../platform/ocr/engine.js';
 import {estopStatus, registerSystem, type EstopStatus} from './system.js';
 
 const nut = vi.hoisted(() => ({
@@ -45,6 +48,30 @@ vi.mock('@nut-tree-fork/nut-js', () => ({
 		getTitle: nut.activeWindowTitle,
 	}),
 }));
+
+import type * as DeepOcrClientModule from '../platform/ocr/deepOcrClient.js';
+
+/**
+ * The deep client is replaced with a fake `capabilities()` — the only path
+ * `system_info` touches. No Python child is ever spawned in these tests.
+ */
+const deep = vi.hoisted(() => ({
+	capabilities: vi.fn<() => Promise<DeepCapabilities>>(async () => ({
+		available: true,
+		python: '3.14.3',
+		locro_version: '1.2.3',
+		screen_ai_dll: 'C:\\ScreenAI\\chrome_screen_ai.dll',
+		max_image_dimension: 2048,
+	})),
+}));
+
+vi.mock('../platform/ocr/deepOcrClient.js', async (importOriginal) => {
+	const actual = await importOriginal<typeof DeepOcrClientModule>();
+	return {
+		...actual,
+		getDeepOcrClient: () => ({capabilities: deep.capabilities}),
+	};
+});
 
 // ─── Scaffolding ────────────────────────────────────────────────────────────────
 
@@ -66,11 +93,15 @@ let tmpRoot: string;
 
 beforeEach(() => {
 	resetProcessEstop();
+	resetOcrEngineDiagnosticsCache();
+	deep.capabilities.mockClear();
 	tmpRoot = mkdtempSync(join(scratchRoot, 'system-estop-'));
 });
 
 afterEach(() => {
 	resetProcessEstop();
+	resetOcrEngineDiagnosticsCache();
+	vi.unstubAllEnvs();
 	rmSync(tmpRoot, {recursive: true, force: true});
 });
 
@@ -101,6 +132,14 @@ async function estopBlockOf(handler: ToolHandler): Promise<EstopStatus> {
 	const {estop} = result.structuredContent;
 	expect(estop).toBeDefined();
 	return estop as EstopStatus;
+}
+
+/** The ocr diagnostics block off one system_info result. */
+async function ocrBlockOf(handler: ToolHandler): Promise<OcrEngineDiagnostics> {
+	const result = await handler();
+	const {ocr} = result.structuredContent;
+	expect(ocr).toBeDefined();
+	return ocr as OcrEngineDiagnostics;
 }
 
 /** Install the armed process estop the way serve's install seam would, minus the triggers. */
@@ -181,5 +220,99 @@ describe('system_info estop block (M6)', () => {
 		const after = await estopBlockOf(handler);
 		expect(after.stopped).toBe(true);
 		expect(after.stopped_source).toBe('stop-file');
+	});
+});
+
+// ─── The ocr diagnostics block ─────────────────────────────────────────────────
+
+describe('system_info ocr block', () => {
+	it('reports the windows default when DEFAULT_OCR_ENGINE is unset', async () => {
+		vi.stubEnv('DEFAULT_OCR_ENGINE', undefined);
+		const handler = captureSystemInfo();
+
+		const block = await ocrBlockOf(handler);
+		expect(block.default_engine).toBe('windows');
+		expect(block.chrome).toEqual({
+			available: true,
+			python: '3.14.3',
+			locro_version: '1.2.3',
+			screen_ai_dll: 'C:\\ScreenAI\\chrome_screen_ai.dll',
+		});
+		// The fake capabilities answered — no real client, hence no Python spawn.
+		expect(deep.capabilities).toHaveBeenCalledTimes(1);
+	});
+
+	it('falls back to windows for an invalid DEFAULT_OCR_ENGINE', async () => {
+		vi.stubEnv('DEFAULT_OCR_ENGINE', 'deepai');
+		const handler = captureSystemInfo();
+
+		const block = await ocrBlockOf(handler);
+		expect(block.default_engine).toBe('windows');
+	});
+
+	it('reports chrome as the default and surfaces a healthy deep stack', async () => {
+		vi.stubEnv('DEFAULT_OCR_ENGINE', 'chrome');
+		deep.capabilities.mockResolvedValue({
+			available: true,
+			python: '3.12.9',
+			locro_version: '0.4.0',
+			screen_ai_dll: null,
+			max_image_dimension: 2048,
+		});
+		const handler = captureSystemInfo();
+
+		const block = await ocrBlockOf(handler);
+		expect(block).toEqual({
+			default_engine: 'chrome',
+			chrome: {
+				available: true,
+				python: '3.12.9',
+				locro_version: '0.4.0',
+			},
+		});
+		expect(deep.capabilities).toHaveBeenCalledTimes(1);
+	});
+
+	it('reports chrome unavailable with the server reason', async () => {
+		vi.stubEnv('DEFAULT_OCR_ENGINE', 'chrome');
+		deep.capabilities.mockResolvedValue({
+			available: false,
+			python: '3.10.11',
+			locro_version: null,
+			screen_ai_dll: null,
+			max_image_dimension: null,
+			reason: 'SCREEN_AI_MISSING',
+			message: 'Chrome Screen AI component not found',
+		});
+		const handler = captureSystemInfo();
+
+		const block = await ocrBlockOf(handler);
+		expect(block).toEqual({
+			default_engine: 'chrome',
+			chrome: {
+				available: false,
+				reason: 'SCREEN_AI_MISSING',
+				python: '3.10.11',
+			},
+		});
+	});
+
+	it('never throws when the deep probe rejects: the code becomes the reason', async () => {
+		vi.stubEnv('DEFAULT_OCR_ENGINE', 'chrome');
+		deep.capabilities.mockRejectedValue(new DeepOcrError('unavailable', 'LOCRO_MISSING', 'clv-locro missing'));
+		const handler = captureSystemInfo();
+
+		const block = await ocrBlockOf(handler);
+		expect(block).toEqual({
+			default_engine: 'chrome',
+			chrome: {available: false, reason: 'LOCRO_MISSING'},
+		});
+	});
+
+	it('reuses the cached snapshot for repeated system_info reads', async () => {
+		const handler = captureSystemInfo();
+		await ocrBlockOf(handler);
+		await ocrBlockOf(handler);
+		expect(deep.capabilities).toHaveBeenCalledTimes(1);
 	});
 });

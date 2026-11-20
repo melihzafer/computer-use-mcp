@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import {existsSync} from 'node:fs';
 import {screen, getActiveWindow} from '@nut-tree-fork/nut-js';
 import {EstopError, getProcessEstop} from '../safety/estop.js';
+import {ocrEngineDiagnostics} from '../platform/ocr/engine.js';
 import {
 	assertActionAllowed, auditLog, getAllowedApps, getPolicyErrors, getPolicyWarnings, isAppAllowed, isReadOnlyEnabled,
 } from '../utils/guard.js';
@@ -153,6 +154,7 @@ export function registerSystem(server: McpServer): void {
 				policy_warnings: policyWarnings,
 				policy_errors: policyErrors,
 				estop: estopStatus(),
+				ocr: await ocrEngineDiagnostics(),
 				...(restrictionNote !== undefined ? {note: restrictionNote} : {}),
 			});
 		},

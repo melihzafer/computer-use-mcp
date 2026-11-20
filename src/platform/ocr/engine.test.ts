@@ -7,16 +7,19 @@
  * full fallback matrix: chrome-unavailable degrades to windows with a
  * fallback_reason, data/protocol errors never do.
  */
-import {describe, expect, it} from 'vitest';
+import {
+	afterEach, beforeEach, describe, expect, it, vi,
+} from 'vitest';
 import type {SidecarAttempt} from '../win/perceptionClient.js';
 import type {SidecarOcrResult} from '../win/sidecarClient.js';
 import {SidecarError} from '../win/sidecarClient.js';
 import {DeepOcrError} from './deepOcrClient.js';
 import {
-	deepFallbackReason, normalizeDeepResult, normalizeWindowsResult, recognizeOcr,
+	deepFallbackReason, effectiveDefaultOcrEngine, normalizeDeepResult, normalizeWindowsResult,
+	ocrEngineDiagnostics, recognizeOcr, resetOcrEngineDiagnosticsCache,
 } from './engine.js';
 import type {OcrEngineDeps, RecognizeOcrInput} from './engine.js';
-import type {DeepOcrResult, OcrLine} from './types.js';
+import type {DeepCapabilities, DeepOcrResult, OcrLine} from './types.js';
 
 // ─── Fakes ────────────────────────────────────────────────────────────────────
 
@@ -406,5 +409,116 @@ describe('normalizeWindowsResult / normalizeDeepResult (pure mapping)', () => {
 			language_used: null,
 			available_languages: ['en-US'],
 		});
+	});
+});
+
+// ─── system_info diagnostics ───────────────────────────────────────────────────
+
+const AVAILABLE_CAPS: DeepCapabilities = {
+	available: true,
+	python: '3.14.3',
+	locro_version: '1.2.3',
+	screen_ai_dll: 'C:\\ScreenAI\\chrome_screen_ai.dll',
+	max_image_dimension: 2048,
+};
+
+describe('ocrEngineDiagnostics (system_info)', () => {
+	beforeEach(() => {
+		resetOcrEngineDiagnosticsCache();
+	});
+	afterEach(() => {
+		resetOcrEngineDiagnosticsCache();
+	});
+
+	it('resolves the effective default engine: chrome only for an exact chrome value', () => {
+		expect(effectiveDefaultOcrEngine({})).toBe('windows');
+		expect(effectiveDefaultOcrEngine({DEFAULT_OCR_ENGINE: 'chrome'})).toBe('chrome');
+		expect(effectiveDefaultOcrEngine({DEFAULT_OCR_ENGINE: '  CHROME  '})).toBe('chrome');
+		expect(effectiveDefaultOcrEngine({DEFAULT_OCR_ENGINE: 'windows'})).toBe('windows');
+		expect(effectiveDefaultOcrEngine({DEFAULT_OCR_ENGINE: 'deepai'})).toBe('windows');
+		expect(effectiveDefaultOcrEngine({DEFAULT_OCR_ENGINE: '   '})).toBe('windows');
+	});
+
+	it('maps a healthy capability snapshot and the chrome default', async () => {
+		const caps = vi.fn(async () => AVAILABLE_CAPS);
+		const result = await ocrEngineDiagnostics({env: {DEFAULT_OCR_ENGINE: 'chrome'}, capabilities: caps});
+		expect(result).toEqual({
+			default_engine: 'chrome',
+			chrome: {
+				available: true,
+				python: '3.14.3',
+				locro_version: '1.2.3',
+				screen_ai_dll: 'C:\\ScreenAI\\chrome_screen_ai.dll',
+			},
+		});
+		expect(caps).toHaveBeenCalledTimes(1);
+	});
+
+	it('surfaces a server-side unavailable reason', async () => {
+		const result = await ocrEngineDiagnostics({
+			capabilities: async () => ({
+				...AVAILABLE_CAPS,
+				available: false,
+				locro_version: null,
+				screen_ai_dll: null,
+				reason: 'SCREEN_AI_MISSING',
+				message: 'Chrome Screen AI component not found',
+			}),
+		});
+		expect(result).toEqual({
+			default_engine: 'windows',
+			chrome: {available: false, reason: 'SCREEN_AI_MISSING', python: '3.14.3'},
+		});
+	});
+
+	it('turns a thrown deep error into a reason without throwing', async () => {
+		const result = await ocrEngineDiagnostics({
+			async capabilities() {
+				throw new DeepOcrError('unavailable', 'PYTHON_TOO_OLD', 'Python 3.10 is too old');
+			},
+		});
+		expect(result).toEqual({
+			default_engine: 'windows',
+			chrome: {available: false, reason: 'PYTHON_TOO_OLD'},
+		});
+	});
+
+	it('converts a plain error and a slow probe into reasons', async () => {
+		const fromError = await ocrEngineDiagnostics({
+			async capabilities() {
+				throw new Error('python died');
+			},
+		});
+		expect(fromError.chrome).toEqual({available: false, reason: 'python died'});
+
+		resetOcrEngineDiagnosticsCache();
+		const fromTimeout = await ocrEngineDiagnostics({
+			async capabilities() {
+				return new Promise<DeepCapabilities>(() => {
+					/* never resolves: deadline test */
+				});
+			},
+			timeoutMs: 5,
+		});
+		expect(fromTimeout.chrome.available).toBe(false);
+		expect(fromTimeout.chrome.reason).toContain('timed out after 5ms');
+	});
+
+	it('caches the snapshot for 60s and honours an explicit reset', async () => {
+		let at = 1_000;
+		const caps = vi.fn(async () => AVAILABLE_CAPS);
+		const deps = {capabilities: caps, now: () => at, cacheMs: 60_000};
+
+		await ocrEngineDiagnostics(deps);
+		await ocrEngineDiagnostics(deps);
+		expect(caps).toHaveBeenCalledTimes(1);
+
+		at += 60_001;
+		await ocrEngineDiagnostics(deps);
+		expect(caps).toHaveBeenCalledTimes(2);
+
+		resetOcrEngineDiagnosticsCache();
+		await ocrEngineDiagnostics(deps);
+		expect(caps).toHaveBeenCalledTimes(3);
 	});
 });

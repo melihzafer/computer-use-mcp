@@ -26,7 +26,7 @@ import {perception} from '../win/perceptionClient.js';
 import type {SidecarAttempt} from '../win/perceptionClient.js';
 import type {SidecarOcrResult} from '../win/sidecarClient.js';
 import {getDeepOcrClient, isDeepUnavailableError, DeepOcrError} from './deepOcrClient.js';
-import type {DeepOcrResult} from './types.js';
+import type {DeepCapabilities, DeepOcrResult} from './types.js';
 import type {
 	NormalizedOcrResult, OcrEngine, OcrLine, OcrWord,
 } from './types.js';
@@ -183,4 +183,144 @@ export async function recognizeOcr(input: RecognizeOcrInput, deps: OcrEngineDeps
 
 		return {...normalizeWindowsResult(attempt.value), fallback_reason: fallbackReason};
 	}
+}
+
+// ─── system_info diagnostics ───────────────────────────────────────────────────
+
+/** The `ocr` block served by `system_info`. */
+export type OcrEngineDiagnostics = {
+	/** Effective default engine after DEFAULT_OCR_ENGINE (invalid falls back to windows). */
+	default_engine: OcrEngine;
+	/** Deep (chrome / Screen AI) stack snapshot; `available:false` explains itself via `reason`. */
+	chrome: {
+		available: boolean;
+		reason?: string;
+		python?: string;
+		locro_version?: string;
+		screen_ai_dll?: string;
+	};
+};
+
+/** Injectable seams for {@link ocrEngineDiagnostics}; defaults hit the process-wide deep client. */
+export type OcrDiagnosticsDeps = {
+	/** Deep capabilities probe; defaults to `getDeepOcrClient().capabilities()`. */
+	capabilities?: () => Promise<DeepCapabilities>;
+	/** Clock used by the capability cache; defaults to `Date.now`. */
+	now?: () => number;
+	/** Capability probe deadline in ms; default 3_000. */
+	timeoutMs?: number;
+	/** Capability snapshot lifetime in ms; default 60_000. */
+	cacheMs?: number;
+	/** Environment used to resolve the default engine; defaults to `process.env`. */
+	env?: NodeJS.ProcessEnv;
+};
+
+const DEFAULT_OCR_ENGINE_ENV = 'DEFAULT_OCR_ENGINE';
+const DIAGNOSTICS_TIMEOUT_MS = 3_000;
+const DIAGNOSTICS_CACHE_MS = 60_000;
+
+type ChromeDiagnostics = OcrEngineDiagnostics['chrome'];
+
+/** Cached probe result — a promise, so concurrent system_info reads share one probe. */
+let chromeCache: {at: number; value: Promise<ChromeDiagnostics>} | null = null;
+
+/** Drop the cached capability snapshot (tests). */
+export function resetOcrEngineDiagnosticsCache(): void {
+	chromeCache = null;
+}
+
+/**
+ * Effective default engine: `DEFAULT_OCR_ENGINE` ('windows' | 'chrome').
+ * Unset, empty and invalid values all resolve to windows — exactly the rule
+ * the ocr tool applies when no explicit engine argument is given.
+ */
+export function effectiveDefaultOcrEngine(env: NodeJS.ProcessEnv = process.env): OcrEngine {
+	const raw = env[DEFAULT_OCR_ENGINE_ENV]?.trim().toLowerCase();
+	return raw === 'chrome' ? 'chrome' : 'windows';
+}
+
+/** Race a promise against a short deadline; the timer is always cleared. */
+async function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			promise,
+			new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(() => {
+					reject(new Error(`deep capabilities timed out after ${ms}ms`));
+				}, ms);
+			}),
+		]);
+	} finally {
+		if (timer !== undefined) {
+			clearTimeout(timer);
+		}
+	}
+}
+
+function chromeFromCapabilities(caps: DeepCapabilities): ChromeDiagnostics {
+	const reason = caps.reason ?? (!caps.available ? caps.message : null);
+	const chrome: ChromeDiagnostics = {available: caps.available};
+	if (reason !== undefined && reason !== null && reason !== '') {
+		chrome.reason = reason;
+	}
+
+	if (caps.python !== '') {
+		chrome.python = caps.python;
+	}
+
+	if (caps.locro_version !== null) {
+		chrome.locro_version = caps.locro_version;
+	}
+
+	if (caps.screen_ai_dll !== null) {
+		chrome.screen_ai_dll = caps.screen_ai_dll;
+	}
+
+	return chrome;
+}
+
+function chromeFromError(error: unknown): ChromeDiagnostics {
+	let reason: string;
+	if (error instanceof DeepOcrError) {
+		reason = error.code;
+	} else if (error instanceof Error) {
+		reason = error.message;
+	} else {
+		reason = String(error);
+	}
+
+	return {available: false, reason};
+}
+
+/** Probe the deep stack once; every failure is converted into a diagnostic, never thrown. */
+async function probeChrome(deps: OcrDiagnosticsDeps): Promise<ChromeDiagnostics> {
+	const capabilities = deps.capabilities ?? (async () => getDeepOcrClient().capabilities());
+	try {
+		return chromeFromCapabilities(await withDeadline(capabilities(), deps.timeoutMs ?? DIAGNOSTICS_TIMEOUT_MS));
+	} catch (error) {
+		// Diagnostics must never break system_info: a missing or broken deep
+		// stack IS the answer, not an exception to propagate.
+		return chromeFromError(error);
+	}
+}
+
+/**
+ * Cheap, non-throwing diagnostics for `system_info`: the resolved default
+ * engine plus a cached snapshot of the deep stack's capabilities. A short
+ * deadline keeps system_info responsive even when the deep stack is slow;
+ * the snapshot is reused for 60 seconds.
+ */
+export async function ocrEngineDiagnostics(deps: OcrDiagnosticsDeps = {}): Promise<OcrEngineDiagnostics> {
+	const now = deps.now ?? Date.now;
+	const cacheMs = deps.cacheMs ?? DIAGNOSTICS_CACHE_MS;
+	const defaultEngine = effectiveDefaultOcrEngine(deps.env);
+
+	if (chromeCache !== null && now() - chromeCache.at < cacheMs) {
+		return {default_engine: defaultEngine, chrome: await chromeCache.value};
+	}
+
+	const value = probeChrome(deps);
+	chromeCache = {at: now(), value};
+	return {default_engine: defaultEngine, chrome: await value};
 }
