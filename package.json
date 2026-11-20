@@ -3,10 +3,10 @@
   "version": "1.8.0",
   "description": "💻 MCP server for Claude to control your computer",
   "license": "MIT",
-  "author": "Adam Jones (domdomegg)",
+  "author": "Adam Jones (domdomegg) + MZH",
   "repository": {
     "type": "git",
-    "url": "https://github.com/domdomegg/computer-use-mcp.git"
+    "url": "https://github.com/melihzafer/computer-use-mcp.git"
   },
   "type": "module",
   "main": "dist/main.js",
@@ -18,14 +18,14 @@
   "mcpName": "io.github.domdomegg/computer-use-mcp",
   "scripts": {
     "start": "npm run build && node dist/main.js",
-    "start:http": "npm run build && MCP_TRANSPORT=http node dist/main.js",
-    "test": "vitest run",
-    "test:watch": "vitest --watch",
+    "start:http": "node scripts/start-http.mjs",
+    "test": "vitest run --config vitest.config.ts",
+    "test:watch": "vitest --config vitest.config.ts --watch",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "lint": "eslint",
-    "clean": "rm -rf dist",
+    "clean": "node scripts/clean.mjs",
     "build": "tsc --project tsconfig.build.json",
-    "build:mcpb": "./build-mcpb.sh",
+    "build:mcpb": "node build-mcpb.mjs",
     "prepublishOnly": "npm run clean && npm run build"
   },
   "dependencies": {

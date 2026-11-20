@@ -8,9 +8,8 @@ import type {
 	ListToolsResult,
 } from '@modelcontextprotocol/sdk/types.js';
 import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
-import {execSync, spawn} from 'node:child_process';
-import {existsSync} from 'node:fs';
-import * as fs from 'node:fs';
+import {execFileSync, spawn} from 'node:child_process';
+import {existsSync, mkdirSync, rmSync} from 'node:fs';
 import * as path from 'node:path';
 import {createServer} from './index.js';
 
@@ -136,17 +135,19 @@ describe.each([
 	},
 	{
 		name: 'MCP Bundle',
-		condition: process.env.RUN_MCPB_TEST,
+		// unzip-based bundling is only exercised on Unix, and only when explicitly requested
+		condition: Boolean(process.env.RUN_MCPB_TEST) && process.platform !== 'win32',
 		async createClient(): Promise<MCPClient> {
 			// Build MCP Bundle if it doesn't exist
 			if (!existsSync('computer-use-mcp.mcpb')) {
-				execSync('./build-mcpb.sh', {stdio: 'inherit'});
+				execFileSync('npm', ['run', 'build:mcpb'], {stdio: 'inherit'});
 			}
 
 			// Extract MCP Bundle to test directory
 			const testDir = 'test-mcpb-client';
-			execSync(`rm -rf ${testDir}`);
-			execSync(`mkdir -p ${testDir} && unzip -q computer-use-mcp.mcpb -d ${testDir}`);
+			rmSync(testDir, {recursive: true, force: true});
+			mkdirSync(testDir, {recursive: true});
+			execFileSync('unzip', ['-q', 'computer-use-mcp.mcpb', '-d', testDir]);
 
 			// Start the MCP server from the extracted MCP Bundle
 			const serverProcess = spawn('node', [path.join(testDir, 'dist/main.js')], {
@@ -157,10 +158,7 @@ describe.each([
 			return createProcessBasedClient(
 				serverProcess,
 				() => {
-					// Clean up test directory
-					if (fs.existsSync(testDir)) {
-						execSync(`rm -rf ${testDir}`);
-					}
+					rmSync(testDir, {recursive: true, force: true});
 				},
 			);
 		},
