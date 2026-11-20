@@ -77,6 +77,7 @@ namespace WinSidecar
             if (method == "windows.list") { return Windows.ListJson(); }
             if (method == "windows.focus") { return Windows.Focus(p); }
             if (method == "windows.close") { return Windows.Close(p); }
+            if (method == "windowAtPoint") { return Windows.AtPoint(p); }
             if (method == "hotkey.register") { return Hotkeys.Register(p); }
             if (method == "hotkey.unregister") { return Hotkeys.Unregister(p); }
             throw new SidecarException("METHOD_NOT_FOUND", "unknown method \"" + method + "\"");

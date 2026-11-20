@@ -1,4 +1,10 @@
-import {describe, it, expect} from 'vitest';
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	it,
+	expect,
+} from 'vitest';
 import sharp from 'sharp';
 import type {CallToolResult, ProgressNotification} from '@modelcontextprotocol/sdk/types.js';
 import {
@@ -31,6 +37,7 @@ import {PS_JSON_BEGIN, PS_JSON_END} from '../platform/win/ps.js';
 import {DeadlineExceededError, createRunControl} from '../core/stepRunner.js';
 import {FrameStore} from '../core/session.js';
 import {InputLock, type RunExclusiveOptions} from '../core/inputLock.js';
+import {isToolError} from '../core/errors.js';
 import {computePresetSize} from '../core/imagePipeline.js';
 import {frameFingerprint} from '../core/screenspace.js';
 import {FakeBackend} from '../platform/fake/backend.js';
@@ -46,8 +53,10 @@ import {
 } from './batch.js';
 import {
 	ComputerExecutor,
+	type AugmentedPlatformBackend,
 	type ComputerActionArgs,
 	type ComputerExecutorDeps,
+	type WindowAtPointResult,
 } from './computer.execute.js';
 
 describe('getSizeToApiScale', () => {
@@ -774,17 +783,28 @@ const DUAL_SECONDARY: DisplayInfo = {
 /**
  * FakeBackend subclass returning REAL-sized solid-fill BGRA captures (the
  * grid encodeCapture consumes), plus the M3.5 augmentation capabilities:
- * cursor position, held keys, and click failure injection.
+ * cursor position, held keys, click failure injection, and the M4.4
+ * window-at-point capability the point allowlist gate consumes.
  */
 class FakeBgraBackend extends FakeBackend {
 	/** Every click() throws while this is set (failure injection). */
 	clickFailure: Error | undefined;
 	/** When set, the next typeText() first awaits this promise (lock gating). */
 	typeGate: Promise<void> | undefined;
+	/** Title reported by getActiveWindowTitle (the foreground allowlist gate). */
+	activeWindowTitle = 'AllowedWin Editor';
+	/** Canned result returned by `windowAtPoint` (M4.4 point gate). */
+	windowAtPointResult: WindowAtPointResult = {found: false};
+	/** When set, windowAtPoint() throws this (sidecar failure injection). */
+	windowAtPointFailure: Error | undefined;
+	/** When set, windowAtPoint() delegates here (per-point results). */
+	windowAtPointImpl: ((x: number, y: number) => Promise<WindowAtPointResult>) | undefined;
 
 	readonly keyDownCalls: string[][] = [];
 	readonly keyUpCalls: string[][] = [];
 	readonly captureCalls: {displayId: number | undefined}[] = [];
+	/** Every (x, y) windowAtPoint() was called with, in order. */
+	readonly windowAtPointCalls: {x: number; y: number}[] = [];
 	listDisplaysCalls = 0;
 
 	/** Solid BGRA fill of upcoming captures (B, G, R, A byte order). */
@@ -843,6 +863,23 @@ class FakeBgraBackend extends FakeBackend {
 
 	async getCursorPosition(): Promise<PlatformPoint> {
 		return {...this.cursor};
+	}
+
+	async getActiveWindowTitle(): Promise<string> {
+		return this.activeWindowTitle;
+	}
+
+	async windowAtPoint(x: number, y: number): Promise<WindowAtPointResult> {
+		this.windowAtPointCalls.push({x, y});
+		if (this.windowAtPointFailure !== undefined) {
+			throw this.windowAtPointFailure;
+		}
+
+		if (this.windowAtPointImpl !== undefined) {
+			return this.windowAtPointImpl(x, y);
+		}
+
+		return this.windowAtPointResult;
 	}
 
 	async keyDown(keys: string[]): Promise<void> {
@@ -924,7 +961,7 @@ const noopSleep = async (): Promise<void> => {
 };
 
 /** An executor over the BGRA fake with deterministic injectables. */
-function makeExecutor(backend: FakeBgraBackend, overrides: Partial<ComputerExecutorDeps> = {}): ComputerExecutor {
+function makeExecutor(backend: AugmentedPlatformBackend, overrides: Partial<ComputerExecutorDeps> = {}): ComputerExecutor {
 	return new ComputerExecutor({
 		backend,
 		frameStore: new FrameStore(),
@@ -935,6 +972,277 @@ function makeExecutor(backend: FakeBgraBackend, overrides: Partial<ComputerExecu
 		...overrides,
 	});
 }
+
+// ─── M4.4: the window-at-point allowlist gate ─────────────────────────────────
+
+/** İzlenen env anahtarları (nokta/ön plan allowlist davranışı). */
+const POINT_ENV_KEYS = [
+	'COMPUTER_USE_ALLOWED_APPS',
+	'COMPUTER_USE_AUDIT_LOG',
+] as const;
+
+type PointEnvSnapshot = Partial<Record<(typeof POINT_ENV_KEYS)[number], string | undefined>>;
+
+function snapshotPointEnv(): PointEnvSnapshot {
+	const snap: PointEnvSnapshot = {};
+	for (const key of POINT_ENV_KEYS) {
+		snap[key] = process.env[key];
+	}
+
+	return snap;
+}
+
+function restorePointEnv(snap: PointEnvSnapshot): void {
+	for (const key of POINT_ENV_KEYS) {
+		const val = snap[key];
+		if (val === undefined) {
+			// eslint-disable-next-line @typescript-eslint/no-dynamic-delete
+			delete process.env[key];
+		} else {
+			process.env[key] = val;
+		}
+	}
+}
+
+/** Yakalanan reddin değeri; promise reddetmezse yardımcı hata fırlatır. */
+async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
+	try {
+		await promise;
+	} catch (error) {
+		return error;
+	}
+
+	throw new Error('expected the promise to reject');
+}
+
+/** Reddin donmuş bir POLICY_DENIED ToolError olduğunu doğrula. */
+function expectPolicyDenied(error: unknown): void {
+	expect(isToolError(error)).toBe(true);
+	if (isToolError(error)) {
+		expect(error.code).toBe('POLICY_DENIED');
+	}
+}
+
+/** Girdi metodlarının (move/click/down/up/scroll/typeText/pressKey) çağrılmadığını doğrula. */
+function expectNoInputDispatched(backend: FakeBackend): void {
+	const inputMethods = backend.getCalls()
+		.map((call) => call.method)
+		.filter((method) => ['move', 'click', 'down', 'up', 'scroll', 'typeText', 'pressKey'].includes(method));
+	expect(inputMethods).toEqual([]);
+}
+
+describe('ComputerExecutor point allowlist gate (M4.4)', () => {
+	let envSnap: PointEnvSnapshot;
+
+	// Her testten önce allowlist kapalı başlar; gereken testler açar.
+	beforeEach(() => {
+		envSnap = snapshotPointEnv();
+		delete process.env.COMPUTER_USE_ALLOWED_APPS;
+		delete process.env.COMPUTER_USE_AUDIT_LOG;
+	});
+
+	afterEach(() => {
+		restorePointEnv(envSnap);
+	});
+
+	/** Arka plan: ön plan VE her nokta penceresi izinli bir backend. */
+	function allowedPointBackend(): FakeBgraBackend {
+		const backend = new FakeBgraBackend();
+		backend.activeWindowTitle = 'AllowedWin Editor';
+		backend.windowAtPointResult = {
+			found: true, hwnd: 101, title: 'AllowedWin Editor', pid: 42, exe: 'C:\\Program Files\\AllowedWin\\allowedwin.exe',
+		};
+		return backend;
+	}
+
+	it('passes and dispatches the click when foreground AND point are allowed', {timeout: 30_000}, async () => {
+		process.env.COMPUTER_USE_ALLOWED_APPS = 'title:allowedwin';
+		const backend = allowedPointBackend();
+		const executor = makeExecutor(backend);
+
+		const shot = await executor.execute({action: 'get_screenshot'});
+		const meta = firstTextJson(shot);
+		const frameScale = (meta.image_width as number) / 1920;
+
+		await executor.execute({action: 'left_click', coordinate: [100, 50]});
+
+		// tam bir nokta sorgusu — koordinatın MASAÜSTÜ (fiziksel) noktasında
+		expect(backend.windowAtPointCalls).toHaveLength(1);
+		expect(backend.windowAtPointCalls.at(0)?.x).toBeCloseTo(100 / frameScale, 6);
+		expect(backend.windowAtPointCalls.at(0)?.y).toBeCloseTo(50 / frameScale, 6);
+
+		// tıklama gerçekten dağıtıldı: önce move, sonra click
+		const methods = backend.getCalls().map((call) => call.method).filter((method) => method === 'move' || method === 'click');
+		expect(methods).toEqual(['move', 'click']);
+	});
+
+	it('throws POLICY_DENIED when the foreground is allowed but the point window is not', {timeout: 30_000}, async () => {
+		process.env.COMPUTER_USE_ALLOWED_APPS = 'title:allowedwin';
+		const backend = allowedPointBackend();
+		backend.windowAtPointResult = {
+			found: true, hwnd: 202, title: 'Denied Viewer', pid: 43, exe: 'C:\\Denied\\denied.exe',
+		};
+		const executor = makeExecutor(backend);
+
+		const error = await rejectionOf(executor.execute({action: 'left_click', coordinate: [100, 50]}));
+		expectPolicyDenied(error);
+		if (isToolError(error)) {
+			expect(error.message).toContain('Denied Viewer');
+			expect(error.message).toContain('denied.exe');
+		}
+
+		// sorgu yapıldı ama hiçbir girdi dağıtılmadı
+		expect(backend.windowAtPointCalls).toHaveLength(1);
+		expectNoInputDispatched(backend);
+	});
+
+	it('denies when the point window has no readable process identity (exe null)', {timeout: 30_000}, async () => {
+		process.env.COMPUTER_USE_ALLOWED_APPS = 'title:allowedwin';
+		const backend = allowedPointBackend();
+		backend.windowAtPointResult = {
+			found: true, hwnd: 7, title: 'Mystery Window', pid: 9, exe: null,
+		};
+		const executor = makeExecutor(backend);
+
+		const error = await rejectionOf(executor.execute({action: 'left_click', coordinate: [100, 50]}));
+		expectPolicyDenied(error);
+		if (isToolError(error)) {
+			expect(error.message).toContain('Mystery Window');
+		}
+
+		expect(backend.windowAtPointCalls).toHaveLength(1);
+		expectNoInputDispatched(backend);
+	});
+
+	it('denies when the point hits no window (found:false)', {timeout: 30_000}, async () => {
+		process.env.COMPUTER_USE_ALLOWED_APPS = 'title:allowedwin';
+		const backend = allowedPointBackend();
+		backend.windowAtPointResult = {found: false};
+		const executor = makeExecutor(backend);
+
+		const error = await rejectionOf(executor.execute({action: 'left_click', coordinate: [100, 50]}));
+		expectPolicyDenied(error);
+		expect(backend.windowAtPointCalls).toHaveLength(1);
+		expectNoInputDispatched(backend);
+	});
+
+	it('makes ZERO windowAtPoint calls when no allowlist is configured', {timeout: 30_000}, async () => {
+		const backend = allowedPointBackend();
+		const executor = makeExecutor(backend);
+
+		await executor.execute({action: 'get_screenshot'});
+		await executor.execute({action: 'left_click', coordinate: [100, 50]});
+
+		expect(backend.windowAtPointCalls).toEqual([]);
+		const methods = backend.getCalls().map((call) => call.method).filter((method) => method === 'move' || method === 'click');
+		expect(methods).toEqual(['move', 'click']);
+	});
+
+	it('denies (fail closed) when the point lookup itself fails (sidecar error)', {timeout: 30_000}, async () => {
+		process.env.COMPUTER_USE_ALLOWED_APPS = 'title:allowedwin';
+		const backend = allowedPointBackend();
+		backend.windowAtPointFailure = new Error('sidecar exploded');
+		const executor = makeExecutor(backend);
+
+		const error = await rejectionOf(executor.execute({action: 'scroll', coordinate: [100, 50], text: 'down:300'}));
+		expectPolicyDenied(error);
+		expect(backend.windowAtPointCalls).toHaveLength(1);
+		expectNoInputDispatched(backend);
+	});
+
+	it('makes ZERO windowAtPoint calls for a non-coordinate action (type)', {timeout: 30_000}, async () => {
+		process.env.COMPUTER_USE_ALLOWED_APPS = 'title:allowedwin';
+		const backend = allowedPointBackend();
+		const executor = makeExecutor(backend);
+
+		await executor.execute({action: 'type', text: 'hello world'});
+
+		expect(backend.windowAtPointCalls).toEqual([]);
+		const methods = backend.getCalls().map((call) => call.method);
+		expect(methods).toContain('typeText');
+	});
+
+	it('denies (fail closed) when an allowlist is active but the backend lacks windowAtPoint', {timeout: 30_000}, async () => {
+		process.env.COMPUTER_USE_ALLOWED_APPS = 'title:allowedwin';
+		// Ön plan kapısı geçsin ama windowAtPoint YOK: temel fake + başlık.
+		const bare = Object.assign(new FakeBackend(), {
+			async getActiveWindowTitle(): Promise<string> {
+				return 'AllowedWin Editor';
+			},
+		});
+		const executor = makeExecutor(bare);
+
+		const error = await rejectionOf(executor.execute({action: 'left_click', coordinate: [100, 50]}));
+		expectPolicyDenied(error);
+		expectNoInputDispatched(bare);
+	});
+
+	it('checks BOTH drag endpoints and denies when only the target is not allowed', {timeout: 30_000}, async () => {
+		process.env.COMPUTER_USE_ALLOWED_APPS = 'title:allowedwin';
+		const backend = allowedPointBackend();
+		let lookupIndex = 0;
+		backend.windowAtPointImpl = async () => {
+			lookupIndex += 1;
+			return lookupIndex === 1
+				? {
+					found: true, hwnd: 1, title: 'AllowedWin Editor', pid: 1, exe: 'allowedwin.exe',
+				}
+				: {
+					found: true, hwnd: 2, title: 'Denied Viewer', pid: 2, exe: 'denied.exe',
+				};
+		};
+
+		const executor = makeExecutor(backend);
+
+		const shot = await executor.execute({action: 'get_screenshot'});
+		const meta = firstTextJson(shot);
+		const frameScale = (meta.image_width as number) / 1920;
+
+		const error = await rejectionOf(executor.execute({
+			action: 'left_click_drag', start_coordinate: [50, 50], coordinate: [200, 100],
+		}));
+		expectPolicyDenied(error);
+
+		// önce BAŞLANGIÇ noktası, sonra HEDEF noktası sorgulandı
+		expect(backend.windowAtPointCalls).toHaveLength(2);
+		expect(backend.windowAtPointCalls.at(0)?.x).toBeCloseTo(50 / frameScale, 6);
+		expect(backend.windowAtPointCalls.at(0)?.y).toBeCloseTo(50 / frameScale, 6);
+		expect(backend.windowAtPointCalls.at(1)?.x).toBeCloseTo(200 / frameScale, 6);
+		expect(backend.windowAtPointCalls.at(1)?.y).toBeCloseTo(100 / frameScale, 6);
+		expectNoInputDispatched(backend);
+	});
+
+	it('completes a drag whose both endpoints are allowed (two lookups, full input)', {timeout: 30_000}, async () => {
+		process.env.COMPUTER_USE_ALLOWED_APPS = 'title:allowedwin';
+		const backend = allowedPointBackend();
+		const executor = makeExecutor(backend);
+
+		await executor.execute({action: 'get_screenshot'});
+		const result = await executor.execute({
+			action: 'left_click_drag', start_coordinate: [50, 50], coordinate: [200, 100],
+		});
+		expect(firstTextJson(result).ok).toBe(true);
+
+		expect(backend.windowAtPointCalls).toHaveLength(2);
+		// down → move(hedef) → up dahil tam girdi dizisi dağıtıldı:
+		// move(başlangıç), down, move(hedef), up
+		const methods = backend.getCalls().map((call) => call.method).filter((method) => ['move', 'down', 'up'].includes(method));
+		expect(methods).toEqual(['move', 'down', 'move', 'up']);
+	});
+
+	it('dedupes a drag whose start equals its target into ONE lookup', {timeout: 30_000}, async () => {
+		process.env.COMPUTER_USE_ALLOWED_APPS = 'title:allowedwin';
+		const backend = allowedPointBackend();
+		const executor = makeExecutor(backend);
+
+		await executor.execute({action: 'get_screenshot'});
+		const result = await executor.execute({
+			action: 'left_click_drag', start_coordinate: [100, 100], coordinate: [100, 100],
+		});
+		expect(firstTextJson(result).ok).toBe(true);
+		expect(backend.windowAtPointCalls).toHaveLength(1);
+	});
+});
 
 /** The first text block of a tool result, parsed as JSON. */
 function firstTextJson(result: CallToolResult): Record<string, unknown> {

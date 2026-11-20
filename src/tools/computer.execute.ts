@@ -6,7 +6,9 @@
  * and macros.ts keep calling it unchanged. The executor runs every action
  * through the locked M3.5 data flow:
  *
- *   guard (assertActionAllowed + the per-app allowlist)
+ *   guard (assertActionAllowed + the per-app allowlist: the foreground
+ *     gate for input actions, the M4.4 window-at-point gate for
+ *     coordinate-based input)
  *     → e-stop checkpoint (a no-op hook until the e-stop milestone lands)
  *     → InputLock.runExclusive for input actions
  *     → PlatformBackend (injectable; production wires the lazy nut
@@ -41,6 +43,7 @@ import sharp from 'sharp';
 import type {Matrix4x4} from 'sharp';
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
 import {z} from 'zod';
+import {toolError} from '../core/errors.js';
 import {computePresetSize, encodeCapture, isLegacyCaptureEnabled} from '../core/imagePipeline.js';
 import {InputLock} from '../core/inputLock.js';
 import {desktopToImage, imageToDesktop, type Frame} from '../core/screenspace.js';
@@ -51,7 +54,7 @@ import type {
 import {runPowerShellJson} from '../platform/win/ps.js';
 import {getForegroundProcessExe} from '../utils/foreground.js';
 import {
-	assertActionAllowed, assertActiveAppAllowed, auditLog, hasAppAllowlist,
+	assertActionAllowed, assertActiveAppAllowed, assertPointAppAllowed, auditLog, hasAppAllowlist,
 } from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
 import {listWindowsDisplays, pickDisplay, type DisplayInfo as ToolsDisplayInfo} from './displays.helpers.js';
@@ -89,6 +92,48 @@ export type {
 	AugmentedPlatformBackend, ActiveWindowTitleCapability, CursorPositionCapability, KeyHoldCapability,
 } from './computer.helpers.js';
 export {hasActiveWindowTitle, hasCursorPosition, hasKeyHold} from './computer.helpers.js';
+
+// ─── M4.4: the window-at-point capability (LOCAL, sidecar-free) ───────────────
+
+/**
+ * The result of `windowAtPoint`: the top-level window under a point, or
+ * `found:false` when the point hits no window at all (bare desktop,
+ * off-screen) — never an error. Deliberately LOCAL and structural: it is
+ * byte-compatible with the win32 sidecar's contract but imports nothing from
+ * the sidecar client, so this executor half works against any backend (the
+ * production nut augmentation, the win backend, test fakes) that can answer
+ * the question.
+ */
+export type WindowAtPointResult =
+	| {found: false}
+	| {
+		found: true;
+		/** The top-level window's handle (the Win32 hwnd on Windows). */
+		hwnd: number;
+		/** The root window's title (possibly empty). */
+		title: string;
+		/** Owning process id. */
+		pid: number;
+		/** Full process image path when readable; null otherwise. */
+		exe: string | null;
+	};
+
+/** Structural shape the window-at-point guard narrows to (M4.4). */
+export type WindowAtPointCapability = {
+	windowAtPoint(x: number, y: number): Promise<WindowAtPointResult>;
+};
+
+/**
+ * Duck-type guard: can this backend resolve the top-level window under a
+ * point? Mirrors the other capability guards — present with a non-function
+ * value fails closed, and an absent capability makes the M4.4 point gate
+ * deny (never silently allow) whenever an app allowlist is configured.
+ */
+export function hasWindowAtPoint(backend: unknown): backend is WindowAtPointCapability {
+	return typeof backend === 'object'
+		&& backend !== null
+		&& typeof (backend as {windowAtPoint?: unknown}).windowAtPoint === 'function';
+}
 
 // ─── Action enum (single source of truth) ────────────────────────────────────
 export const ActionEnum = z.enum([
@@ -170,6 +215,18 @@ type ScreenshotPayload = {
 	png: Buffer;
 	width: number;
 	height: number;
+};
+
+/**
+ * One coordinate mapped through a reference frame (M3.5 math, unchanged):
+ * `desktop` is the point on the frame's DESKTOP grid — physical screen
+ * pixels, the grid the M4.4 window-at-point lookup and the OS both see — and
+ * `input` is the same point on the backend's logical input grid
+ * (desktop ÷ dpi/96), rounded once at the final input step.
+ */
+type MappedImagePoint = {
+	desktop: {x: number; y: number};
+	input: PlatformPoint;
 };
 
 /** The v1 jimp surface the legacy capture path uses (structural, no jimp types). */
@@ -282,7 +339,7 @@ export class ComputerExecutor {
 					throw new Error('coordinate is required for mouse_move. Provide [x, y] within the image dimensions shown in the last screenshot.');
 				}
 
-				const target = await this.mapImagePoint(coordinate, display);
+				const {input: target} = await this.mapImagePoint(coordinate, display);
 				await this.runInput(async () => this.moveBackend(target), signal);
 				this.allowAction(action);
 				return jsonResult({ok: true});
@@ -305,20 +362,24 @@ export class ComputerExecutor {
 				}
 
 				const target = await this.mapImagePoint(coordinate, display);
-				let start: PlatformPoint | undefined;
+				let start: MappedImagePoint | undefined;
 				if (start_coordinate) {
 					start = await this.mapImagePoint(start_coordinate, display);
 				}
 
+				// M4.4: BOTH ends of the drag must sit over an allowed window
+				// (identical start/target points dedupe to one lookup).
+				await this.assertPointsAllowed(action, start !== undefined ? [start.desktop, target.desktop] : [target.desktop]);
+
 				await this.runInput(async () => {
 					if (start !== undefined) {
-						await this.moveBackend(start);
+						await this.moveBackend(start.input);
 					}
 
 					await this.backend.down('left');
 					this.heldButtons.add('left');
 					try {
-						await this.moveBackend(target);
+						await this.moveBackend(target.input);
 					} finally {
 						await this.backend.up('left');
 						this.heldButtons.delete('left');
@@ -340,8 +401,9 @@ export class ComputerExecutor {
 				const {direction, amount: rawAmount} = parseScrollText(text);
 				const amount = normalizeScrollAmount(this.platform, rawAmount);
 				const target = await this.mapImagePoint(coordinate, display);
+				await this.assertPointsAllowed(action, [target.desktop]);
 				await this.runInput(async () => {
-					await this.moveBackend(target);
+					await this.moveBackend(target.input);
 					await this.backend.scroll(direction, amount);
 				}, signal);
 				this.allowAction(action);
@@ -373,15 +435,16 @@ export class ComputerExecutor {
 
 			case 'left_mouse_down':
 			case 'left_mouse_up': {
-				let target: PlatformPoint | undefined;
+				let target: MappedImagePoint | undefined;
 				if (coordinate) {
 					target = await this.mapImagePoint(coordinate, display);
+					await this.assertPointsAllowed(action, [target.desktop]);
 				}
 
 				const pressing = action === 'left_mouse_down';
 				await this.runInput(async () => {
 					if (target !== undefined) {
-						await this.moveBackend(target);
+						await this.moveBackend(target.input);
 					}
 
 					if (pressing) {
@@ -553,6 +616,104 @@ export class ComputerExecutor {
 	}
 
 	/**
+	 * The M4.4 point gate: before any coordinate-based input is dispatched,
+	 * resolve the top-level window under each DESKTOP-grid point and require
+	 * it to be on the effective app allowlist. Fail closed on every unknown:
+	 *
+	 * - no allowlist configured → zero lookups (the common case stays free);
+	 * - an allowlist without the windowAtPoint capability → POLICY_DENIED;
+	 * - a lookup that throws, a `found:false` point, or a window with no
+	 *   readable exe → POLICY_DENIED;
+	 * - a found window → guard.assertPointAppAllowed decides on title/exe.
+	 *
+	 * Identical points (a drag whose start equals its target) dedupe to one
+	 * lookup. Every denial is audit-logged and thrown as a POLICY_DENIED
+	 * ToolError; the registration layer maps it to a compact error result.
+	 */
+	private async assertPointsAllowed(action: ComputerAction, points: readonly {x: number; y: number}[]): Promise<void> {
+		if (!hasAppAllowlist()) {
+			return;
+		}
+
+		if (!hasWindowAtPoint(this.backend)) {
+			auditLog({
+				tool: 'computer',
+				action,
+				outcome: 'blocked',
+				detail: 'app allowlist active but the backend cannot resolve the window at a point',
+			});
+			// eslint-disable-next-line @typescript-eslint/only-throw-error
+			throw toolError(
+				'POLICY_DENIED',
+				'Input is restricted to allowed applications on this server, and the active input backend cannot verify which window sits under the target point. '
+				+ 'Do not retry this action; use a different approach or inform the user.',
+			);
+		}
+
+		const pointBackend = this.backend;
+		const seen = new Set<string>();
+		for (const point of points) {
+			const key = `${point.x},${point.y}`;
+			if (seen.has(key)) {
+				continue; // A drag whose start equals its target: one lookup is enough.
+			}
+
+			seen.add(key);
+			let at: WindowAtPointResult;
+			try {
+				// eslint-disable-next-line no-await-in-loop
+				at = await pointBackend.windowAtPoint(point.x, point.y);
+			} catch (err) {
+				const message = err instanceof Error ? err.message : String(err);
+				auditLog({
+					tool: 'computer',
+					action,
+					outcome: 'blocked',
+					detail: `windowAtPoint failed at (${Math.round(point.x)}, ${Math.round(point.y)}): ${message}`,
+				});
+				// eslint-disable-next-line @typescript-eslint/only-throw-error
+				throw toolError(
+					'POLICY_DENIED',
+					`The window under the target point (${Math.round(point.x)}, ${Math.round(point.y)}) could not be verified, so the input was blocked. `
+					+ 'Take a fresh screenshot, pick coordinates over an allowed application, and retry there. Do not retry the same point.',
+				);
+			}
+
+			if (!at.found) {
+				auditLog({
+					tool: 'computer',
+					action,
+					outcome: 'blocked',
+					detail: `no window at point (${Math.round(point.x)}, ${Math.round(point.y)})`,
+				});
+				// eslint-disable-next-line @typescript-eslint/only-throw-error
+				throw toolError(
+					'POLICY_DENIED',
+					`The target point (${Math.round(point.x)}, ${Math.round(point.y)}) does not sit over any window (bare desktop or off-screen), and input is restricted to allowed applications. `
+					+ 'Take a fresh screenshot and pick coordinates over an allowed application. Do not retry the same point.',
+				);
+			}
+
+			if (typeof at.exe !== 'string' || at.exe.trim() === '') {
+				auditLog({
+					tool: 'computer',
+					action,
+					outcome: 'blocked',
+					detail: `window at point (${Math.round(point.x)}, ${Math.round(point.y)}) has no process identity`,
+				});
+				// eslint-disable-next-line @typescript-eslint/only-throw-error
+				throw toolError(
+					'POLICY_DENIED',
+					`The window at the target point (${Math.round(point.x)}, ${Math.round(point.y)}) — "${at.title}" — has no readable process identity, so it cannot be verified against the allowlist. `
+					+ 'Pick a point over an allowed application, or ask the user to extend the allowlist. Do not retry the same point.',
+				);
+			}
+
+			assertPointAppAllowed('computer', action, at.title, at.exe);
+		}
+	}
+
+	/**
 	 * Serialize an input dispatch through the lock, queueing FIFO.
 	 *
 	 * Top-level dispatch only — every caller here (action bodies and
@@ -622,12 +783,12 @@ export class ComputerExecutor {
 	}
 
 	/**
-	 * Image pixel → backend input point, through the reference frame:
-	 * imageToDesktop (origin + point/scale) lands on the frame's desktop
-	 * grid, then ÷ (dpi/96) lands on the backend's logical input grid. The
-	 * caller rounds once, at the final input step.
+	 * One coordinate mapped through the reference frame (M3.5 math, unchanged):
+	 * `desktop` is the point on the frame's DESKTOP grid — physical screen
+	 * pixels, the grid the M4.4 window-at-point lookup and the OS both see —
+	 * and `input` is the same point on the backend's logical input grid.
 	 */
-	private async mapImagePoint(coord: [number, number], display: number | undefined): Promise<PlatformPoint> {
+	private async mapImagePoint(coord: [number, number], display: number | undefined): Promise<MappedImagePoint> {
 		const frame = await this.referenceFrame(display);
 		if (coord[0] < 0 || coord[1] < 0 || coord[0] >= frame.size.width || coord[1] >= frame.size.height) {
 			const where = display === undefined
@@ -639,7 +800,7 @@ export class ComputerExecutor {
 
 		const desktop = imageToDesktop({x: coord[0], y: coord[1]}, frame);
 		const displayScale = frame.dpi / DPI_LOGICAL_BASELINE;
-		return {x: desktop.x / displayScale, y: desktop.y / displayScale};
+		return {desktop, input: {x: desktop.x / displayScale, y: desktop.y / displayScale}};
 	}
 
 	/** Move to a mapped point, rounding once at the input boundary. */
@@ -678,14 +839,17 @@ export class ComputerExecutor {
 	 */
 	private async clickAction(button: MouseButton, args: ComputerActionArgs, clicks: number, signal: AbortSignal | undefined): Promise<CallToolResult> {
 		const {action, coordinate, text, display} = args;
-		let target: PlatformPoint | undefined;
+		let target: MappedImagePoint | undefined;
 		if (coordinate) {
 			target = await this.mapImagePoint(coordinate, display);
+			// M4.4: the click must land over an allowed window, not just any
+			// window the (already-passed) foreground gate saw.
+			await this.assertPointsAllowed(action, [target.desktop]);
 		}
 
 		await this.runInput(async () => {
 			if (target !== undefined) {
-				await this.moveBackend(target);
+				await this.moveBackend(target.input);
 			}
 
 			if (text === undefined) {

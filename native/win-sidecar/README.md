@@ -85,6 +85,7 @@ All output is pure ASCII: non-ASCII characters in titles etc. are JSON-escaped
 | `windows.list`     | —                                        | `[{hwnd,title,pid,exe}]`                                   |
 | `windows.focus`    | `hwnd`                                   | `{hwnd,focused:true}`                                      |
 | `windows.close`    | `hwnd`                                   | `{hwnd,posted:true}`                                       |
+| `windowAtPoint`    | `x`,`y`                                  | `{found,hwnd,title,pid,exe}`                               |
 | `hotkey.register`  | `modifiers`, `key`                       | `{id}`                                                     |
 | `hotkey.unregister`| `id`                                     | `{id,unregistered:true}`                                   |
 

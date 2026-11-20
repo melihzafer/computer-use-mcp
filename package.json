@@ -36,6 +36,8 @@
     "clean": "node scripts/clean.mjs",
     "build": "tsc --project tsconfig.build.json",
     "build:mcpb": "node build-mcpb.mjs",
+    "build:sidecar": "powershell -NoProfile -ExecutionPolicy Bypass -File native/win-sidecar/build.ps1",
+    "check:sidecar": "node -e \"const {existsSync}=require('node:fs'); if(!existsSync('native/win-sidecar/sidecar.exe')) process.exit(1)\"",
     "prepublishOnly": "npm run clean && npm run build"
   },
   "dependencies": {

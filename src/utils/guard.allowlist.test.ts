@@ -6,8 +6,9 @@ import {join} from 'node:path';
 import {
 	afterEach, beforeEach, describe, expect, it,
 } from 'vitest';
+import {isToolError, type ToolError} from '../core/errors.js';
 import {
-	getAllowedApps, hasAppAllowlist, isAppAllowed, assertActiveAppAllowed,
+	getAllowedApps, hasAppAllowlist, isAppAllowed, assertActiveAppAllowed, assertPointAppAllowed,
 } from './guard.js';
 
 // İzlenen env anahtarları
@@ -552,6 +553,213 @@ describe('executable identity matching (M1 F1)', () => {
 			expect(hasAppAllowlist()).toBe(true);
 			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:chrome, title:untitled';
 			expect(hasAppAllowlist()).toBe(true);
+		});
+	});
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// M4.4 — assertPointAppAllowed (input POINT hedefindeki pencere)
+// ────────────────────────────────────────────────────────────────────────────
+describe('assertPointAppAllowed (M4.4 point allowlist)', () => {
+	let envSnap: EnvSnapshot;
+	const tempFiles: string[] = [];
+
+	beforeEach(() => {
+		envSnap = snapshotEnv();
+		delete process.env.COMPUTER_USE_ALLOWED_APPS;
+		delete process.env.COMPUTER_USE_AUDIT_LOG;
+	});
+
+	afterEach(() => {
+		restoreEnv(envSnap);
+		for (const file of tempFiles) {
+			try {
+				if (existsSync(file)) {
+					rmSync(file);
+				}
+			} catch {
+				// Temizleme hatalarını yoksay
+			}
+		}
+
+		tempFiles.length = 0;
+	});
+
+	/** Çağrının POLICY_DENIED ToolError fırlattığını doğrula ve hatayı döndür. */
+	function expectPointDenied(call: () => void): ToolError {
+		let thrown: unknown;
+		try {
+			call();
+			expect.fail('assertPointAppAllowed should have thrown');
+		} catch (error) {
+			thrown = error;
+		}
+
+		expect(isToolError(thrown)).toBe(true);
+		return thrown as ToolError;
+	}
+
+	// Özellik kapalı — no-op
+	describe('feature off (env unset)', () => {
+		it('is a no-op: never throws for any title/exe pair', () => {
+			expect(() => {
+				assertPointAppAllowed('computer', 'left_click', 'Google Chrome', 'chrome.exe');
+			}).not.toThrow();
+			expect(() => {
+				assertPointAppAllowed('computer', 'left_click', undefined, undefined);
+			}).not.toThrow();
+			expect(() => {
+				assertPointAppAllowed('computer', 'scroll', '', '');
+			}).not.toThrow();
+			expect(() => {
+				assertPointAppAllowed('computer', 'type', null as unknown as string, undefined);
+			}).not.toThrow();
+		});
+	});
+
+	// İzinli kimlik — throw yok
+	describe('feature on, allowed point app', () => {
+		it('does NOT throw when the point exe matches an exe: entry', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:notepad';
+			expect(() => {
+				assertPointAppAllowed('computer', 'left_click', 'Untitled - Notepad', 'notepad.exe');
+			}).not.toThrow();
+			expect(() => {
+				assertPointAppAllowed('computer', 'left_click', 'Whatever Title', 'C:\\Windows\\System32\\notepad.exe');
+			}).not.toThrow();
+		});
+
+		it('does NOT throw when the point exe matches a bare entry', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'notepad';
+			expect(() => {
+				assertPointAppAllowed('computer', 'left_click', 'Some Title', 'notepad.exe');
+			}).not.toThrow();
+		});
+
+		it('does NOT throw when a title: entry matches the point title', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'title:untitled';
+			expect(() => {
+				assertPointAppAllowed('computer', 'left_click', 'Untitled - Notepad', 'notepad.exe');
+			}).not.toThrow();
+		});
+	});
+
+	// Reddedilen kimlik
+	describe('feature on, denied point app', () => {
+		it('throws POLICY_DENIED when neither title nor exe is on the allowlist', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:notepad';
+			const error = expectPointDenied(() => {
+				assertPointAppAllowed('computer', 'left_click', 'Google Chrome', 'chrome.exe');
+			});
+			expect(error.code).toBe('POLICY_DENIED');
+		});
+
+		it('error copy names the point window\'s title AND exe', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:notepad';
+			const error = expectPointDenied(() => {
+				assertPointAppAllowed('computer', 'left_click', 'Google Chrome', 'chrome.exe');
+			});
+			expect(error.message).toContain('Google Chrome');
+			expect(error.message).toContain('chrome.exe');
+		});
+
+		it('error copy mentions COMPUTER_USE_ALLOWED_APPS and stays actionable', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:notepad';
+			const error = expectPointDenied(() => {
+				assertPointAppAllowed('computer', 'scroll', 'Denied Viewer', 'denied.exe');
+			});
+			expect(error.message).toContain('COMPUTER_USE_ALLOWED_APPS=exe:notepad');
+			expect(error.message.toLowerCase()).toMatch(/pick|allowed|ask the user/);
+		});
+
+		it('a spoofed title cannot grant a non-matching exe', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:notepad';
+			const error = expectPointDenied(() => {
+				assertPointAppAllowed('computer', 'left_click', 'Untitled - Notepad', 'chrome.exe');
+			});
+			expect(error.code).toBe('POLICY_DENIED');
+		});
+	});
+
+	// Bilinmeyen süreç kimliği — fail closed
+	describe('feature on, unknown exe fails closed', () => {
+		it('throws even though the TITLE would match a bare entry', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'notepad';
+			const error = expectPointDenied(() => {
+				assertPointAppAllowed('computer', 'left_click', 'Untitled - Notepad', undefined);
+			});
+			expect(error.code).toBe('POLICY_DENIED');
+		});
+
+		it('throws for undefined, empty and whitespace exe even with a title: allowlist', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'title:untitled';
+			expect(() => {
+				assertPointAppAllowed('computer', 'left_click', 'Untitled - Notepad', undefined);
+			}).toThrow();
+			expect(() => {
+				assertPointAppAllowed('computer', 'left_click', 'Untitled - Notepad', '');
+			}).toThrow();
+			expect(() => {
+				assertPointAppAllowed('computer', 'left_click', 'Untitled - Notepad', '   ');
+			}).toThrow();
+		});
+
+		it('names the window title in the unknown-identity denial', () => {
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'notepad';
+			const error = expectPointDenied(() => {
+				assertPointAppAllowed('computer', 'left_click', 'Untitled - Notepad', undefined);
+			});
+			expect(error.code).toBe('POLICY_DENIED');
+			expect(error.message).toContain('Untitled - Notepad');
+		});
+	});
+
+	// Audit — reddedilen nokta kaydı
+	describe('audit log — blocked point', () => {
+		it('appends a JSONL record naming the denied point window', () => {
+			const logPath = tmpLogPath();
+			tempFiles.push(logPath);
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:notepad';
+			process.env.COMPUTER_USE_AUDIT_LOG = logPath;
+
+			expectPointDenied(() => {
+				assertPointAppAllowed('computer', 'left_click', 'Google Chrome', 'chrome.exe');
+			});
+
+			expect(existsSync(logPath)).toBe(true);
+			const record = JSON.parse(readFileSync(logPath, 'utf8').trim()) as Record<string, unknown>;
+			expect(record.outcome).toBe('blocked');
+			expect(record.tool).toBe('computer');
+			expect(record.action).toBe('left_click');
+			const detail = record.detail as string;
+			expect(detail).toContain('Google Chrome');
+			expect(detail).toContain('chrome.exe');
+		});
+
+		it('appends a blocked record for the unknown-identity denial too', () => {
+			const logPath = tmpLogPath();
+			tempFiles.push(logPath);
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:notepad';
+			process.env.COMPUTER_USE_AUDIT_LOG = logPath;
+
+			expectPointDenied(() => {
+				assertPointAppAllowed('computer', 'type', 'Some Window', undefined);
+			});
+
+			const record = JSON.parse(readFileSync(logPath, 'utf8').trim()) as Record<string, unknown>;
+			expect(record.outcome).toBe('blocked');
+			expect(record.action).toBe('type');
+		});
+
+		it('writes NO blocked record when the point app is allowed', () => {
+			const logPath = tmpLogPath();
+			tempFiles.push(logPath);
+			process.env.COMPUTER_USE_ALLOWED_APPS = 'exe:notepad';
+			process.env.COMPUTER_USE_AUDIT_LOG = logPath;
+
+			assertPointAppAllowed('computer', 'left_click', 'Untitled - Notepad', 'notepad.exe');
+
+			expect(existsSync(logPath)).toBe(false);
 		});
 	});
 });

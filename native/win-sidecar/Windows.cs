@@ -1,6 +1,7 @@
-// Window enumeration (Z order, visible, non-cloaked, with a title), focus and
-// graceful close (PostMessage WM_CLOSE). exe comes from
-// QueryFullProcessImageNameW so it works for elevated processes too.
+// Window enumeration (Z order, visible, non-cloaked, with a title), focus,
+// graceful close (PostMessage WM_CLOSE) and the point lookup (WindowFromPoint
+// climbed to its GA_ROOT owner). exe comes from QueryFullProcessImageNameW so
+// it works for elevated processes too.
 
 using System;
 using System.Collections.Generic;
@@ -15,8 +16,16 @@ namespace WinSidecar
         private const uint ProcessQueryLimitedInformation = 0x1000;
         private const int DwmwaCloaked = 14;
         private const int SwRestore = 9;
+        private const uint GaRoot = 2;
 
         private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT
+        {
+            public int X;
+            public int Y;
+        }
 
         [DllImport("user32.dll")]
         private static extern bool EnumWindows(EnumWindowsProc proc, IntPtr lParam);
@@ -41,6 +50,12 @@ namespace WinSidecar
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetWindowTextW(IntPtr hwnd, StringBuilder text, int maxCount);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(POINT point);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
 
         [DllImport("user32.dll")]
         private static extern int GetWindowTextLengthW(IntPtr hwnd);
@@ -147,7 +162,54 @@ namespace WinSidecar
             return r;
         }
 
+        // The top-level window under a physical screen point (M4.4).
+        // WindowFromPoint hits the immediate child window, so climb to the
+        // GA_ROOT owner and attribute the point to the application window;
+        // the identity (exe) is what the allowlist gate checks. A point over
+        // the desktop or a dead handle is {found:false}, never an error —
+        // the host's allowlist fails closed on it either way.
+        public static Dictionary<string, object> AtPoint(Dictionary<string, object> p)
+        {
+            int x = Rpc.RequireInt(p, "x");
+            int y = Rpc.RequireInt(p, "y");
+            POINT pt = new POINT();
+            pt.X = x;
+            pt.Y = y;
+            IntPtr hwnd = WindowFromPoint(pt);
+            if (hwnd == IntPtr.Zero)
+            {
+                return PointNotFound();
+            }
+            IntPtr root = GetAncestor(hwnd, GaRoot);
+            if (root != IntPtr.Zero)
+            {
+                hwnd = root;
+            }
+            if (!IsWindow(hwnd))
+            {
+                return PointNotFound();
+            }
+            uint pid;
+            GetWindowThreadProcessId(hwnd, out pid);
+            StringBuilder sb = new StringBuilder(512);
+            GetWindowTextW(hwnd, sb, sb.Capacity);
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["found"] = true;
+            d["hwnd"] = hwnd.ToInt64();
+            d["title"] = sb.ToString();
+            d["pid"] = pid;
+            d["exe"] = GetProcessImage(pid);
+            return d;
+        }
+
         // ---- internals -------------------------------------------------------
+
+        private static Dictionary<string, object> PointNotFound()
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["found"] = false;
+            return d;
+        }
 
         private static bool IsCloaked(IntPtr hwnd)
         {

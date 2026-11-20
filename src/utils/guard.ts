@@ -43,6 +43,7 @@
  */
 import {appendFileSync} from 'node:fs';
 import {TOOL_CATALOG} from '../core/catalog.js';
+import {toolError} from '../core/errors.js';
 import type {ActionTier, PolicyConfig, ToolCatalogEntry} from '../core/types.js';
 import {loadPolicy} from '../policy/engine.js';
 import {isActionAllowed} from '../policy/target.js';
@@ -544,5 +545,68 @@ export function assertActiveAppAllowed(
 		const titleText = activeTitle ? `The focused window is "${activeTitle}".` : 'The focused window could not be determined.';
 		throw new Error(`Input is restricted to specific applications (COMPUTER_USE_ALLOWED_APPS=${allowed.join(',')}). ${titleText} `
 			+ 'Focus an allowed application first (use list_windows and manage_window with action "focus"), then retry.');
+	}
+}
+
+/**
+ * Throw a POLICY_DENIED {@link ToolError} when the effective policy configures
+ * an app allowlist and the window under an input POINT is not on it (M4.4).
+ * No-op when the feature is off.
+ *
+ * Unlike {@link assertActiveAppAllowed} (which gates on the FOREGROUND
+ * window), this gates on the window actually sitting under the coordinates
+ * about to receive input — the case the foreground check misses, e.g. a
+ * click aimed at a non-allowed window that merely happens to be visible.
+ * Because the point identity is resolved by the OS, not inferred from a
+ * title, a missing/empty `pointExe` fails closed BEFORE any matching: a
+ * spoofable window title must never grant point input. With a real exe the
+ * untouched M1 matching applies via {@link isAppAllowed} (`title:` entries
+ * match titles, `exe:`/bare entries match the executable).
+ */
+export function assertPointAppAllowed(
+	tool: string,
+	action: string | undefined,
+	pointTitle: string | undefined,
+	pointExe: string | undefined,
+): void {
+	const allowed = loadPolicy().policy.allowedApps;
+	if (allowed.length === 0) {
+		return;
+	}
+
+	// Fail closed before any matching: without a process identity the point
+	// can never be verified, and a title alone is spoofable.
+	const hasPointExe = typeof pointExe === 'string' && pointExe.trim().length > 0;
+	if (!hasPointExe) {
+		auditLog({
+			tool,
+			action,
+			outcome: 'blocked',
+			detail: `no process identity at point: ${pointTitle ?? 'unknown'}`,
+		});
+		// eslint-disable-next-line @typescript-eslint/only-throw-error
+		throw toolError(
+			'POLICY_DENIED',
+			`Input at this point is restricted to allowed applications (COMPUTER_USE_ALLOWED_APPS=${allowed.join(',')}). `
+			+ `The window at the target point ("${pointTitle ?? 'unknown'}") has no readable process identity, so it cannot be verified. `
+			+ 'Pick a point over an allowed application, or ask the user to extend the allowlist. Do not retry the same point.',
+		);
+	}
+
+	if (!isAppAllowed(pointTitle, pointExe)) {
+		auditLog({
+			tool,
+			action,
+			outcome: 'blocked',
+			detail: `app not allowed at point: ${pointTitle ?? 'unknown'} (${pointExe})`,
+		});
+		// eslint-disable-next-line @typescript-eslint/only-throw-error
+		throw toolError(
+			'POLICY_DENIED',
+			`Input at this point is restricted to allowed applications (COMPUTER_USE_ALLOWED_APPS=${allowed.join(',')}). `
+			+ `The window at the target point is "${pointTitle ?? 'unknown'}" (process "${pointExe}"), which is not on the allowlist. `
+			+ 'Pick a point over an allowed application instead, or ask the user to add this application to the allowlist. '
+			+ 'Do not retry the same point.',
+		);
 	}
 }

@@ -36,6 +36,25 @@ jobs:
         run: npm run check:ps:strict
       - name: Test
         run: npm run test --if-present
+      - name: Build Windows sidecar
+        if: matrix.os == 'windows-latest'
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File native/win-sidecar/build.ps1
+      - name: Smoke test Windows sidecar
+        if: matrix.os == 'windows-latest'
+        run: |
+          $output = '{"id":1,"method":"ping"}' | native/win-sidecar/sidecar.exe
+          Write-Host $output
+          if (-not ($output | Select-String -SimpleMatch '"pong":true')) {
+            Write-Error 'Sidecar smoke test failed: no "pong":true in output'
+            exit 1
+          }
+      - name: Upload Windows sidecar artifact
+        if: matrix.os == 'windows-latest' && matrix.node-version == 'lts/*'
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-sidecar-x64
+          path: native/win-sidecar/sidecar.exe
+          if-no-files-found: error
       - name: Prepare MCPB artifact
         if: matrix.os == 'ubuntu-latest' && matrix.node-version == 'lts/*'
         run: |
@@ -71,6 +90,13 @@ jobs:
         run: npm ci
       - name: Build
         run: npm run build --if-present
+      - name: Download Windows sidecar artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: win-sidecar-x64
+          path: native/win-sidecar
+      - name: Check Windows sidecar binary
+        run: npm run check:sidecar
       - name: Build MCPB
         run: npm run build:mcpb
       - name: Update server.json version and SHA256

@@ -274,6 +274,15 @@ async function roundTrip<T>(
 	return promise;
 }
 
+/** Spawn the lazily-created sidecar with a ping so roundTrip can attach to it. */
+async function primeClient(harness: FakeSpawnHarness, client: SidecarClient): Promise<void> {
+	const boot = client.ping();
+	const first = await waitForProcess(harness, 0);
+	await until(() => first.requests.length === 1, 'the ping request line');
+	first.respond(1, {});
+	await boot;
+}
+
 const DISPLAY = {
 	id: 1,
 	name: 'Primary',
@@ -801,5 +810,73 @@ describe('typed method wrappers', () => {
 		await roundTrip(harness, 'windows.close', {id: 4242}, {}, async () => client.closeWindow(4242));
 		expect(await roundTrip(harness, 'hotkey.register', {keys: 'ctrl+alt+q'}, {id: 9}, async () => client.registerHotkey('ctrl+alt+q'))).toEqual({id: 9});
 		await roundTrip(harness, 'hotkey.unregister', {id: 9}, {}, async () => client.unregisterHotkey(9));
+	});
+});
+
+describe('windowAtPoint', () => {
+	it('maps a found window result (with and without an exe) through the exact protocol line', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const found = {
+			found: true,
+			hwnd: 4242,
+			title: 'Notepad',
+			pid: 1234,
+			exe: 'C:\\Windows\\System32\\notepad.exe',
+		};
+		expect(await roundTrip(harness, 'windowAtPoint', {x: 100, y: 200}, found, async () => client.windowAtPoint(100, 200))).toEqual(found);
+
+		const foundWithoutExe = {
+			found: true,
+			hwnd: 505,
+			title: '',
+			pid: 42,
+			exe: null,
+		};
+		expect(await roundTrip(harness, 'windowAtPoint', {x: -1, y: 0}, foundWithoutExe, async () => client.windowAtPoint(-1, 0))).toEqual(foundWithoutExe);
+	});
+
+	it('maps a not-found result to {found:false} without error', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const result = await roundTrip(harness, 'windowAtPoint', {x: 9999, y: 9999}, {found: false}, async () => client.windowAtPoint(9999, 9999));
+		expect(result).toEqual({found: false});
+	});
+
+	it('rejects malformed results as protocol errors', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const badFound = await expectSidecarError(
+			roundTrip(harness, 'windowAtPoint', {x: 1, y: 2}, {found: 'yes'}, async () => client.windowAtPoint(1, 2)),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badFound.message).toContain('found');
+
+		const badFields = await expectSidecarError(
+			roundTrip(harness, 'windowAtPoint', {x: 3, y: 4}, {
+				found: true,
+				hwnd: 'nope',
+				title: 'x',
+				pid: 1,
+				exe: null,
+			}, async () => client.windowAtPoint(3, 4)),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badFields.message).toContain('hwnd/pid');
+
+		const badExe = await expectSidecarError(
+			roundTrip(harness, 'windowAtPoint', {x: 5, y: 6}, {
+				found: true,
+				hwnd: 1,
+				title: 'x',
+				pid: 1,
+				exe: 7,
+			}, async () => client.windowAtPoint(5, 6)),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badExe.message).toContain('exe');
 	});
 });

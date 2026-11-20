@@ -121,6 +121,25 @@ export type SidecarWindowInfo = {
 	process?: string;
 };
 
+/**
+ * Result of `windowAtPoint` (M4.4): the top-level (GA_ROOT) window under a
+ * physical screen point. `found:false` — never an error — when the point
+ * hits no window (bare desktop, off-screen); the caller fails closed on it.
+ */
+export type SidecarWindowAtPoint =
+	| {found: false}
+	| {
+		found: true;
+		/** The root window's Win32 hwnd. */
+		hwnd: number;
+		/** The root window's title (possibly empty). */
+		title: string;
+		/** Owning process id. */
+		pid: number;
+		/** Full process image path from QueryFullProcessImageNameW, when readable; null otherwise. */
+		exe: string | null;
+	};
+
 /** Hotkey handle returned by `hotkey.register`; the same `id` arrives in `hotkey` event lines. */
 export type SidecarHotkeyRegistration = {id: number};
 
@@ -478,6 +497,17 @@ export class SidecarClient extends EventEmitter {
 	/** Close a window by hwnd, WM_CLOSE semantics (`windows.close`). */
 	async closeWindow(id: number): Promise<void> {
 		await this.request('windows.close', {id});
+	}
+
+	/**
+	 * The top-level window under a physical screen point (`windowAtPoint`).
+	 * The sidecar climbs `WindowFromPoint` to the GA_ROOT owner, so a point
+	 * over a child control is attributed to the application window. The
+	 * lookup itself never fails: a point over nothing resolves
+	 * `{found:false}` and the caller's allowlist fails closed on it.
+	 */
+	async windowAtPoint(x: number, y: number): Promise<SidecarWindowAtPoint> {
+		return this.toWindowAtPoint(await this.request('windowAtPoint', {x, y}));
 	}
 
 	/**
@@ -937,6 +967,34 @@ export class SidecarClient extends EventEmitter {
 
 			return info;
 		});
+	}
+
+	/** Map and validate a `windowAtPoint` result. */
+	private toWindowAtPoint(raw: unknown): SidecarWindowAtPoint {
+		if (!isRecord(raw) || typeof raw.found !== 'boolean') {
+			throw this.protocolError('windowAtPoint', 'expected a record with a boolean "found"');
+		}
+
+		if (!raw.found) {
+			return {found: false};
+		}
+
+		const {hwnd, title, pid, exe} = raw;
+		if (!isFiniteNumber(hwnd) || typeof title !== 'string' || !isFiniteNumber(pid)) {
+			throw this.protocolError('windowAtPoint', 'a found window record must have numeric hwnd/pid and a string title');
+		}
+
+		if (typeof exe !== 'string' && exe !== null) {
+			throw this.protocolError('windowAtPoint', 'the window exe must be a string or null');
+		}
+
+		return {
+			found: true,
+			hwnd,
+			title,
+			pid,
+			exe,
+		};
 	}
 
 	/** Map and validate a `hotkey.register` result. */
