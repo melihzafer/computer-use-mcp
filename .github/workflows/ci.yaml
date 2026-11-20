@@ -30,6 +30,8 @@ jobs:
         run: npm ci
       - name: Lint
         run: npm run lint --if-present
+      - name: PowerShell builder check
+        run: npm run check:ps
       - name: Build
         run: npm run build --if-present
       - name: Test
