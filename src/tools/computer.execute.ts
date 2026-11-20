@@ -1,44 +1,94 @@
 /**
- * Reusable executor for all `computer` tool actions.
- * computer.ts, computer_batch, and macros all call executeComputerAction().
+ * The computer executor (M3.5 / WS3.5).
+ *
+ * `executeComputerAction(args)` keeps its exact v1 signature and delegates to
+ * the process-wide {@link ComputerExecutor}; computer.ts, batch.ts, forms.ts
+ * and macros.ts keep calling it unchanged. The executor runs every action
+ * through the locked M3.5 data flow:
+ *
+ *   guard (assertActionAllowed + the per-app allowlist)
+ *     → e-stop checkpoint (a no-op hook until the e-stop milestone lands)
+ *     → InputLock.runExclusive for input actions
+ *     → PlatformBackend (injectable; production wires the lazy nut
+ *       augmentation below)
+ *     → FrameStore (captures mint frames over the backend/physical grid)
+ *     → encodeCapture (preset "max", ONE true-colour PNG, SVG crosshair).
+ *
+ * Frame convention: a capture's frame records the ENCODED image as `size`,
+ * `scale = encodedWidth / displayPhysicalWidth`, the display origin,
+ * `dpi = 96 × displayScale`, and a `layoutHash` from `frameFingerprint` over
+ * logical extents + dpiScale. Click coordinates map image → desktop through
+ * the frame (`imageToDesktop`), then desktop → the backend's input grid by
+ * dividing by `dpi/96`, rounding once at the final input step — exactly the
+ * v1 formulas, now derived from one stored frame instead of re-measured
+ * scales.
+ *
+ * Native-module policy: NOTHING from @nut-tree-fork/nut-js or jimp is
+ * imported at module load. The production backend (cursor position,
+ * active-window title, key down/up, per-monitor PowerShell capture, Linux
+ * xdotool typing, the darwin screencapture fallback) loads them lazily, so
+ * unit tests import this file with only a fake backend and no native
+ * modules. The v1 win32 per-monitor PS capture path (PNG → sharp raw →
+ * encodeCapture) and the `COMPUTER_USE_LEGACY_CAPTURE=1` jimp path are both
+ * kept below.
  */
-import {
-	mouse,
-	keyboard,
-	Point,
-	screen,
-	Button,
-	imageToJimp,
-	straightTo,
-	getActiveWindow,
-} from '@nut-tree-fork/nut-js';
 import {execFileSync} from 'node:child_process';
 import {readFileSync, unlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {setTimeout} from 'node:timers/promises';
-import Jimp from 'jimp';
+import {setTimeout as defaultSleep} from 'node:timers/promises';
 import sharp from 'sharp';
+import type {Matrix4x4} from 'sharp';
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
 import {z} from 'zod';
-import {toKeys} from '../xdotoolStringToKeys.js';
-import {jsonResult} from '../utils/response.js';
+import {computePresetSize, encodeCapture, isLegacyCaptureEnabled} from '../core/imagePipeline.js';
+import {InputLock} from '../core/inputLock.js';
+import {desktopToImage, imageToDesktop, type Frame} from '../core/screenspace.js';
+import {FrameStore} from '../core/session.js';
+import type {
+	CaptureOptions, CaptureResult, DisplayInfo, MouseButton, PlatformPoint,
+} from '../platform/backend.js';
 import {runPowerShellJson} from '../platform/win/ps.js';
-import {
-	assertActionAllowed, auditLog, assertActiveAppAllowed, hasAppAllowlist,
-} from '../utils/guard.js';
 import {getForegroundProcessExe} from '../utils/foreground.js';
 import {
-	getSizeToApiScale, parseScrollText, clampDuration, normalizeScrollAmount, clampRegion, resolveDpiScale,
-	assertCoordInDisplayBounds, capZoomOutput, PNG_ENCODE_OPTIONS, CAPTURE_PS_SCRIPT, API_MAX_LONG_EDGE,
+	assertActionAllowed, assertActiveAppAllowed, auditLog, hasAppAllowlist,
+} from '../utils/guard.js';
+import {jsonResult} from '../utils/response.js';
+import {listWindowsDisplays, pickDisplay, type DisplayInfo as ToolsDisplayInfo} from './displays.helpers.js';
+import {
+	API_MAX_LONG_EDGE,
+	CAPTURE_PS_SCRIPT,
+	buildCrosshairOverlaySvg,
+	clampDuration,
+	clampRegion,
+	capZoomOutput,
+	cropRawBgra,
+	DPI_LOGICAL_BASELINE,
+	dpiFromScale,
+	fingerprintDisplayLayout,
+	getSizeToApiScale,
+	hasActiveWindowTitle,
+	hasCursorPosition,
+	hasKeyHold,
+	normalizeScrollAmount,
+	parseKeyCombo,
+	parseScrollText,
+	PNG_ENCODE_OPTIONS,
+	resolveDpiScale,
 } from './computer.helpers.js';
-import {listWindowsDisplays, pickDisplay} from './displays.helpers.js';
-import type {DisplayInfo} from './displays.helpers.js';
+import type {
+	ActiveWindowTitleCapability,
+	AugmentedPlatformBackend,
+	CursorPositionCapability,
+	KeyHoldCapability,
+} from './computer.helpers.js';
 
-// ─── nut-js global config ─────────────────────────────────────────────────────
-mouse.config.autoDelayMs = 20;
-mouse.config.mouseSpeed = 1000;
-keyboard.config.autoDelayMs = 10;
+// One-stop re-exports: consumers of the executor import the augmentation
+// contract and its guards from here, next to the class that consumes them.
+export type {
+	AugmentedPlatformBackend, ActiveWindowTitleCapability, CursorPositionCapability, KeyHoldCapability,
+} from './computer.helpers.js';
+export {hasActiveWindowTitle, hasCursorPosition, hasKeyHold} from './computer.helpers.js';
 
 // ─── Action enum (single source of truth) ────────────────────────────────────
 export const ActionEnum = z.enum([
@@ -73,6 +123,40 @@ export type ComputerActionArgs = {
 	display?: number;
 };
 
+/** Options accepted by {@link ComputerExecutor.execute}. */
+export type ExecuteActionOptions = {
+	/**
+	 * Cancels a QUEUED input-lock acquisition (a batch being aborted); a
+	 * signal that fires after acquisition is ignored so a started action
+	 * always finishes and releases what it holds.
+	 */
+	signal?: AbortSignal | undefined;
+};
+
+/** Per-call injectables for {@link ComputerExecutor}. */
+export type ComputerExecutorDeps = {
+	/** Platform backend driving input and capture (the nut augmentation in production). */
+	backend: AugmentedPlatformBackend;
+	/** Frame store for minted frames; default: a fresh process-local store. */
+	frameStore?: FrameStore | undefined;
+	/** Input mutex serializing input actions; default: a fresh lock. */
+	lock?: InputLock | undefined;
+	/** Environment (legacy-capture flag); default: `process.env`. */
+	env?: NodeJS.ProcessEnv | undefined;
+	/** Platform id (scroll-unit normalisation, capture fallbacks); default: `process.platform`. */
+	platform?: NodeJS.Platform | undefined;
+	/** Millisecond clock for frame capture times; default: `Date.now`. */
+	clock?: (() => number) | undefined;
+	/** Injectable wait; default: `timers/promises` setTimeout. */
+	sleep?: ((ms: number) => Promise<void>) | undefined;
+	/**
+	 * E-stop checkpoint (no-op hook): consulted after the guard, before the
+	 * lock. The e-stop milestone swaps this for a throwing implementation;
+	 * tests inject their own to verify nothing runs past a stop.
+	 */
+	eStopCheckpoint?: (() => void | Promise<void>) | undefined;
+};
+
 // ─── Read-only actions (no per-app allowlist check needed) ───────────────────
 const READ_ONLY_ACTIONS = new Set<ComputerAction>([
 	'get_screenshot',
@@ -81,7 +165,944 @@ const READ_ONLY_ACTIONS = new Set<ComputerAction>([
 	'wait',
 ]);
 
-// ─── xdotool helpers ──────────────────────────────────────────────────────────
+/** A captured screenshot as the executor hands it to the model. */
+type ScreenshotPayload = {
+	png: Buffer;
+	width: number;
+	height: number;
+};
+
+/** The v1 jimp surface the legacy capture path uses (structural, no jimp types). */
+type LegacyImage = {
+	getWidth(): number;
+	getHeight(): number;
+	resize(width: number, height: number): unknown;
+	clone(): LegacyImage;
+	crop(x: number, y: number, width: number, height: number): LegacyImage;
+	setPixelColor(hex: number, x: number, y: number): unknown;
+	getBufferAsync(mime: 'image/png'): Promise<Buffer>;
+};
+
+/** Static jimp facade: only `read` is used by the legacy capture path. */
+type JimpStatic = {read(buffer: Buffer): Promise<LegacyImage>};
+
+// ─── The executor ────────────────────────────────────────────────────────────
+
+export class ComputerExecutor {
+	private readonly backend: AugmentedPlatformBackend;
+	private readonly frameStore: FrameStore;
+	private readonly lock: InputLock;
+	private readonly env: NodeJS.ProcessEnv;
+	private readonly platform: NodeJS.Platform;
+	private readonly clock: () => number;
+	private readonly sleep: (ms: number) => Promise<void>;
+	private readonly eStopCheckpoint: () => void | Promise<void>;
+	/** The most recently minted capture frame — the grid clicks default to. */
+	private lastFrame: Frame | undefined;
+	/** Latest frame per display id, for display-parametrised coordinates. */
+	private readonly framesByDisplay = new Map<string, Frame>();
+	/** Cold-start frame over the primary's grid, used before any capture. */
+	private syntheticFrame: Frame | undefined;
+	/** Key combos currently held down (keyDown without a matching keyUp). */
+	private readonly heldKeyCombos: string[][] = [];
+	/** Mouse buttons currently held down (down without a matching up). */
+	private readonly heldButtons = new Set<MouseButton>();
+
+	constructor(deps: ComputerExecutorDeps) {
+		this.backend = deps.backend;
+		this.frameStore = deps.frameStore ?? new FrameStore();
+		this.lock = deps.lock ?? new InputLock();
+		this.env = deps.env ?? process.env;
+		this.platform = deps.platform ?? process.platform;
+		this.clock = deps.clock ?? Date.now;
+		this.sleep = deps.sleep ?? defaultSleep;
+		this.eStopCheckpoint = deps.eStopCheckpoint ?? (async () => {/* no-op checkpoint by default */});
+	}
+
+	/**
+	 * Run one computer action through the M3.5 data flow. Returns the tool
+	 * result; every failure throws an actionable error (the registration
+	 * layer maps it to an MCP error result).
+	 */
+	async execute(args: ComputerActionArgs, options: ExecuteActionOptions = {}): Promise<CallToolResult> {
+		const {action, coordinate, text, duration, start_coordinate, region, display} = args;
+		const {signal} = options;
+
+		// 1. Global action allowlist / read-only guard
+		assertActionAllowed('computer', action);
+
+		// 2. E-stop checkpoint — no-op hook until the e-stop milestone
+		await this.eStopCheckpoint();
+
+		// 3. Per-app allowlist gate (input actions only, zero-overhead when off)
+		if (!READ_ONLY_ACTIONS.has(action)) {
+			await this.assertAppAllowlist(action);
+		}
+
+		// 4. Action switch
+		switch (action) {
+			case 'key': {
+				if (!text) {
+					throw new Error('text is required for key. Provide a key name like "Return", "ctrl+s", or "alt+tab".');
+				}
+
+				const keys = parseKeyCombo(text);
+				await this.runInput(async () => this.backend.pressKey(keys), signal);
+				this.allowAction(action);
+				return jsonResult({ok: true});
+			}
+
+			case 'type': {
+				if (!text) {
+					throw new Error('text is required for type. Provide the string to type. For long text prefer clipboard_write + ctrl+v instead.');
+				}
+
+				await this.runInput(async () => this.backend.typeText(text), signal);
+				this.allowAction(action);
+				return jsonResult({ok: true});
+			}
+
+			case 'get_cursor_position': {
+				if (!hasCursorPosition(this.backend)) {
+					throw new Error('The active input backend cannot report the cursor position.');
+				}
+
+				const frame = await this.referenceFrame(undefined);
+				const position = await this.backend.getCursorPosition();
+				// Cursor is in the backend's logical grid; scale to the frame's
+				// desktop grid, then map desktop → image exactly like clicks.
+				const displayScale = frame.dpi / DPI_LOGICAL_BASELINE;
+				const image = desktopToImage({x: position.x * displayScale, y: position.y * displayScale}, frame);
+				this.allowAction(action);
+				return jsonResult({x: Math.round(image.x), y: Math.round(image.y)});
+			}
+
+			case 'mouse_move': {
+				if (!coordinate) {
+					throw new Error('coordinate is required for mouse_move. Provide [x, y] within the image dimensions shown in the last screenshot.');
+				}
+
+				const target = await this.mapImagePoint(coordinate, display);
+				await this.runInput(async () => this.moveBackend(target), signal);
+				this.allowAction(action);
+				return jsonResult({ok: true});
+			}
+
+			case 'left_click':
+				return this.clickAction('left', args, 1, signal);
+			case 'right_click':
+				return this.clickAction('right', args, 1, signal);
+			case 'middle_click':
+				return this.clickAction('middle', args, 1, signal);
+			case 'double_click':
+				return this.clickAction('left', args, 2, signal);
+			case 'triple_click':
+				return this.clickAction('left', args, 3, signal);
+
+			case 'left_click_drag': {
+				if (!coordinate) {
+					throw new Error('coordinate is required for left_click_drag. Provide the drag target [x, y].');
+				}
+
+				const target = await this.mapImagePoint(coordinate, display);
+				let start: PlatformPoint | undefined;
+				if (start_coordinate) {
+					start = await this.mapImagePoint(start_coordinate, display);
+				}
+
+				await this.runInput(async () => {
+					if (start !== undefined) {
+						await this.moveBackend(start);
+					}
+
+					await this.backend.down('left');
+					this.heldButtons.add('left');
+					try {
+						await this.moveBackend(target);
+					} finally {
+						await this.backend.up('left');
+						this.heldButtons.delete('left');
+					}
+				}, signal);
+				this.allowAction(action);
+				return jsonResult({ok: true});
+			}
+
+			case 'scroll': {
+				if (!coordinate) {
+					throw new Error('coordinate is required for scroll. Provide [x, y] of the element to scroll.');
+				}
+
+				if (!text) {
+					throw new Error('text is required for scroll. Provide a direction like "down", "up:300", "left", or "right:500".');
+				}
+
+				const {direction, amount: rawAmount} = parseScrollText(text);
+				const amount = normalizeScrollAmount(this.platform, rawAmount);
+				const target = await this.mapImagePoint(coordinate, display);
+				await this.runInput(async () => {
+					await this.moveBackend(target);
+					await this.backend.scroll(direction, amount);
+				}, signal);
+				this.allowAction(action);
+				return jsonResult({ok: true});
+			}
+
+			case 'hold_key': {
+				if (!text) {
+					throw new Error('text is required for hold_key. Provide a key combo to hold, e.g. "shift", "ctrl+shift".');
+				}
+
+				if (!hasKeyHold(this.backend)) {
+					throw new Error('The active input backend cannot hold keys, so hold_key is unavailable.');
+				}
+
+				const holdDuration = clampDuration(duration, 1);
+				const keys = parseKeyCombo(text);
+				await this.runInput(async () => {
+					await this.holdKeys(keys);
+					try {
+						await this.sleep(holdDuration * 1000);
+					} finally {
+						await this.releaseKeys(keys);
+					}
+				}, signal);
+				this.allowAction(action);
+				return jsonResult({ok: true});
+			}
+
+			case 'left_mouse_down':
+			case 'left_mouse_up': {
+				let target: PlatformPoint | undefined;
+				if (coordinate) {
+					target = await this.mapImagePoint(coordinate, display);
+				}
+
+				const pressing = action === 'left_mouse_down';
+				await this.runInput(async () => {
+					if (target !== undefined) {
+						await this.moveBackend(target);
+					}
+
+					if (pressing) {
+						await this.backend.down('left');
+						this.heldButtons.add('left');
+					} else {
+						await this.backend.up('left');
+						this.heldButtons.delete('left');
+					}
+				}, signal);
+				this.allowAction(action);
+				return jsonResult({ok: true});
+			}
+
+			case 'wait': {
+				const waitDuration = clampDuration(duration, 1);
+				await this.sleep(waitDuration * 1000);
+				this.allowAction(action);
+				return jsonResult({ok: true, waited_seconds: waitDuration});
+			}
+
+			case 'get_screenshot': {
+				const delay = clampDuration(duration, 1);
+				await this.sleep(delay * 1000);
+				if (isLegacyCaptureEnabled(this.env)) {
+					return this.legacyScreenshot(display);
+				}
+
+				const capture = await this.captureForDisplay(display);
+				const {displays, layoutHash} = await this.displayLayout();
+				const displayScale = resolveDpiScale(undefined, capture.scale);
+				const target = computePresetSize(capture.width, capture.height, 'max');
+				const frameScale = target.width / capture.width;
+
+				// Cursor mapping uses the frame's captured size: the cursor is
+				// reported in the backend's logical grid, so scale it onto the
+				// capture grid (× displayScale), subtract the origin and scale
+				// into encoded-image pixels — desktopToImage's exact map — then
+				// clamp onto the image so an off-frame cursor still draws.
+				let overlay: string | undefined;
+				if (hasCursorPosition(this.backend)) {
+					const cursor = await this.backend.getCursorPosition();
+					const cursorX = clampNumber(((cursor.x * displayScale) - capture.origin.x) * frameScale, 0, target.width - 1);
+					const cursorY = clampNumber(((cursor.y * displayScale) - capture.origin.y) * frameScale, 0, target.height - 1);
+					overlay = buildCrosshairOverlaySvg(Math.round(cursorX), Math.round(cursorY), target.width, target.height);
+				}
+
+				const encoded = await encodeCapture(
+					capture.data,
+					{width: capture.width, height: capture.height},
+					{preset: 'max', ...(overlay !== undefined ? {overlaySvg: overlay} : {})},
+				);
+				const frame = this.mintFrame(capture, encoded, layoutHash);
+				const note = this.displayNote(displays, frame, display);
+				this.allowAction(action);
+				return this.screenshotResult({png: encoded.png, width: encoded.width, height: encoded.height}, frame, note);
+			}
+
+			case 'zoom': {
+				if (!region) {
+					throw new Error('region is required for zoom. Provide [x, y, width, height] in image coordinates from the last screenshot.');
+				}
+
+				if (isLegacyCaptureEnabled(this.env)) {
+					return this.legacyZoom(display, region);
+				}
+
+				const frame = await this.referenceFrame(display);
+				const capture = await this.captureForDisplay(parseDisplayId(frame.displayId));
+				// The region is expressed in the reference frame's image grid;
+				// the fresh capture may differ in resolution, so map
+				// proportionally (v1 semantics: region × capture / api image).
+				const regionScale = capture.width / frame.size.width;
+				const rawRegion: [number, number, number, number] = [
+					Math.round(region[0] * regionScale),
+					Math.round(region[1] * regionScale),
+					Math.round(region[2] * regionScale),
+					Math.round(region[3] * regionScale),
+				];
+				const [cropX, cropY, cropWidth, cropHeight] = clampRegion(rawRegion, capture.width, capture.height);
+				const cropped = cropRawBgra(capture.data, {width: capture.width, height: capture.height}, {
+					x: cropX, y: cropY, width: cropWidth, height: cropHeight,
+				});
+
+				// Upscale small regions for readability (long edge up to the
+				// 1568 budget), then cap to the API pixel budget.
+				const zoomLongEdge = Math.max(cropWidth, cropHeight);
+				const upscaleFactor = zoomLongEdge < API_MAX_LONG_EDGE ? API_MAX_LONG_EDGE / zoomLongEdge : 1;
+				const capped = capZoomOutput(Math.round(cropWidth * upscaleFactor), Math.round(cropHeight * upscaleFactor));
+				const encoded = await encodeCapture(
+					cropped.data,
+					{width: cropped.width, height: cropped.height},
+					{resize: {width: capped.width, height: capped.height}},
+				);
+				this.allowAction(action);
+				return {
+					content: [
+						{
+							type: 'text',
+							text: JSON.stringify({
+								zoomed_width: encoded.width,
+								zoomed_height: encoded.height,
+								original_region: {
+									x: region[0], y: region[1], width: region[2], height: region[3],
+								},
+								api_image_size: {width: frame.size.width, height: frame.size.height},
+							}),
+						},
+						{type: 'image', data: encoded.png.toString('base64'), mimeType: 'image/png'},
+					],
+				};
+			}
+		}
+	}
+
+	/**
+	 * Release everything this executor currently holds — key combos and
+	 * mouse buttons — best-effort. Called by the batch on abort/error and
+	 * safe to call any time: an already-clean executor does nothing.
+	 */
+	async releaseHeldInput(): Promise<void> {
+		await this.runInput(async () => {
+			const combos = [...this.heldKeyCombos];
+			this.heldKeyCombos.length = 0;
+			const buttons = [...this.heldButtons];
+			this.heldButtons.clear();
+			for (const combo of combos) {
+				try {
+					// eslint-disable-next-line no-await-in-loop
+					await this.backend.keyUp?.(combo);
+				} catch {
+					// Best-effort release: never mask the original failure.
+				}
+			}
+
+			for (const button of buttons) {
+				try {
+					// eslint-disable-next-line no-await-in-loop
+					await this.backend.up(button);
+				} catch {
+					// Best-effort release: never mask the original failure.
+				}
+			}
+		}, undefined);
+	}
+
+	// ─── Guards, checkpoints, audit ──────────────────────────────────────────
+
+	private allowAction(action: ComputerAction): void {
+		auditLog({tool: 'computer', action, outcome: 'allowed'});
+	}
+
+	/** Per-app allowlist gate — zero-overhead when the feature is off. */
+	private async assertAppAllowlist(action: ComputerAction): Promise<void> {
+		if (!hasAppAllowlist()) {
+			return;
+		}
+
+		let activeTitle: string | null = null;
+		if (hasActiveWindowTitle(this.backend)) {
+			activeTitle = await this.backend.getActiveWindowTitle();
+		}
+
+		// The REAL foreground executable, so `exe:`/bare entries match the
+		// process identity, not a spoofable window title (M1 F1). Unknown exe
+		// fails closed for exe-based entries.
+		const exe = await getForegroundProcessExe();
+		assertActiveAppAllowed('computer', action, activeTitle, exe);
+	}
+
+	/**
+	 * Serialize an input dispatch through the lock, queueing FIFO.
+	 *
+	 * Top-level dispatch only — every caller here (action bodies and
+	 * `releaseHeldInput`) is entered from outside the lock, so NO reentrancy
+	 * token is passed: a shared instance-level owner would let independent
+	 * concurrent `execute()` calls match the current holder and barge through
+	 * `InputLock.runExclusive`'s reentrant fast path instead of queueing.
+	 */
+	private async runInput<T>(task: () => T | Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+		return this.lock.runExclusive(task, signal !== undefined ? {signal} : {});
+	}
+
+	// ─── Coordinate mapping ──────────────────────────────────────────────────
+
+	/**
+	 * The frame the call's coordinates refer to: the latest frame for an
+	 * explicit display (an actionable error when none exists — take that
+	 * screenshot first), else the latest capture overall, else a synthesized
+	 * frame over the primary's grid (v1 parity: clicks before any screenshot).
+	 */
+	private async referenceFrame(display: number | undefined): Promise<Frame> {
+		if (display !== undefined) {
+			const frame = this.framesByDisplay.get(String(display));
+			if (frame === undefined) {
+				throw new Error(`No screenshot has been taken for display ${display} in this session yet, so coordinates for that display cannot be mapped. `
+					+ `Take a get_screenshot with display=${display} first, then pass coordinates from that image.`);
+			}
+
+			return frame;
+		}
+
+		return this.lastFrame ?? this.synthesizeReferenceFrame();
+	}
+
+	/**
+	 * Cold-start frame over the primary display's grid: v1's no-screenshot
+	 * click math (coord ÷ apiScale in the logical grid) folded into one
+	 * stored frame. Cached for the executor's lifetime — the first capture
+	 * replaces it as the reference, and a layout change before any capture
+	 * is not something the model can act on anyway.
+	 */
+	private async synthesizeReferenceFrame(): Promise<Frame> {
+		if (this.syntheticFrame !== undefined) {
+			return this.syntheticFrame;
+		}
+
+		const {displays, layoutHash} = await this.displayLayout();
+		const primary = displays.find((item) => item.primary) ?? displays[0];
+		if (primary === undefined) {
+			throw new Error('No displays are currently available, so coordinates cannot be mapped. Retry, or take a screenshot once a display is connected.');
+		}
+
+		const displayScale = resolveDpiScale(undefined, primary.scale);
+		const logicalWidth = primary.width / displayScale;
+		const logicalHeight = primary.height / displayScale;
+		const apiScale = getSizeToApiScale(logicalWidth, logicalHeight);
+		this.syntheticFrame = this.frameStore.putFrame({
+			displayId: String(primary.id),
+			origin: {x: primary.x, y: primary.y},
+			size: {width: Math.floor(logicalWidth * apiScale), height: Math.floor(logicalHeight * apiScale)},
+			scale: apiScale,
+			dpi: DPI_LOGICAL_BASELINE,
+			layoutHash,
+			capturedAt: this.clock(),
+		});
+		return this.syntheticFrame;
+	}
+
+	/**
+	 * Image pixel → backend input point, through the reference frame:
+	 * imageToDesktop (origin + point/scale) lands on the frame's desktop
+	 * grid, then ÷ (dpi/96) lands on the backend's logical input grid. The
+	 * caller rounds once, at the final input step.
+	 */
+	private async mapImagePoint(coord: [number, number], display: number | undefined): Promise<PlatformPoint> {
+		const frame = await this.referenceFrame(display);
+		if (coord[0] < 0 || coord[1] < 0 || coord[0] >= frame.size.width || coord[1] >= frame.size.height) {
+			const where = display === undefined
+				? 'the most recent screenshot'
+				: `the most recent screenshot of display ${display}`;
+			throw new Error(`Coordinates (${coord[0]}, ${coord[1]}) are outside the bounds of ${where} (image_width=${frame.size.width}, image_height=${frame.size.height}). `
+				+ 'Coordinates must be within the reported image dimensions. Take a new screenshot (get_screenshot) and try again.');
+		}
+
+		const desktop = imageToDesktop({x: coord[0], y: coord[1]}, frame);
+		const displayScale = frame.dpi / DPI_LOGICAL_BASELINE;
+		return {x: desktop.x / displayScale, y: desktop.y / displayScale};
+	}
+
+	/** Move to a mapped point, rounding once at the input boundary. */
+	private async moveBackend(point: PlatformPoint): Promise<void> {
+		await this.backend.move(Math.round(point.x), Math.round(point.y));
+	}
+
+	// ─── Held keys and buttons ───────────────────────────────────────────────
+
+	/** Press-and-track a combo; tracking only after the press succeeded. */
+	private async holdKeys(keys: string[]): Promise<void> {
+		await this.backend.keyDown?.(keys);
+		this.heldKeyCombos.push(keys);
+	}
+
+	/** Release-and-untrack a combo (identity match); best-effort. */
+	private async releaseKeys(keys: string[]): Promise<void> {
+		const index = this.heldKeyCombos.indexOf(keys);
+		if (index !== -1) {
+			this.heldKeyCombos.splice(index, 1);
+		}
+
+		try {
+			await this.backend.keyUp?.(keys);
+		} catch {
+			// Best-effort release: never mask the original failure.
+		}
+	}
+
+	// ─── Click family ─────────────────────────────────────────────────────────
+
+	/**
+	 * One click-family action: optional move, then `clicks` clicks of the
+	 * button, with an optional modifier combo held across the clicks (v1
+	 * semantics: press, click, release in a finally).
+	 */
+	private async clickAction(button: MouseButton, args: ComputerActionArgs, clicks: number, signal: AbortSignal | undefined): Promise<CallToolResult> {
+		const {action, coordinate, text, display} = args;
+		let target: PlatformPoint | undefined;
+		if (coordinate) {
+			target = await this.mapImagePoint(coordinate, display);
+		}
+
+		await this.runInput(async () => {
+			if (target !== undefined) {
+				await this.moveBackend(target);
+			}
+
+			if (text === undefined) {
+				for (let click = 0; click < clicks; click++) {
+					// eslint-disable-next-line no-await-in-loop
+					await this.backend.click(button);
+				}
+
+				return;
+			}
+
+			const modifiers = parseKeyCombo(text);
+			if (!hasKeyHold(this.backend)) {
+				throw new Error(`The active input backend cannot hold the "${text}" modifier combo during a ${action}. Provide no text, or use a backend with key hold support.`);
+			}
+
+			await this.holdKeys(modifiers);
+			try {
+				for (let click = 0; click < clicks; click++) {
+					// eslint-disable-next-line no-await-in-loop
+					await this.backend.click(button);
+				}
+			} finally {
+				await this.releaseKeys(modifiers);
+			}
+		}, signal);
+		this.allowAction(action);
+		return jsonResult({ok: true});
+	}
+
+	// ─── Capture, frames, results ────────────────────────────────────────────
+
+	/** Capture a display (or the primary when no display is requested). */
+	private async captureForDisplay(display: number | undefined): Promise<CaptureResult> {
+		return display === undefined ? this.backend.capture() : this.backend.capture({displayId: display});
+	}
+
+	/** The display list plus its layout fingerprint, in one backend read. */
+	private async displayLayout(): Promise<{displays: DisplayInfo[]; layoutHash: string}> {
+		const displays = await this.backend.listDisplays();
+		return {displays, layoutHash: fingerprintDisplayLayout(displays)};
+	}
+
+	/**
+	 * Mint and remember the frame for one encoded capture (M3.5 convention):
+	 * size = the ENCODED image, scale = encodedWidth / captureWidth (the
+	 * capture grid is the display's physical grid), origin = display origin,
+	 * dpi = 96 × the display scale the backend reported.
+	 */
+	private mintFrame(capture: CaptureResult, encoded: {width: number; height: number}, layoutHash: string): Frame {
+		const displayScale = resolveDpiScale(undefined, capture.scale);
+		const frame = this.frameStore.putFrame({
+			displayId: String(capture.displayId),
+			origin: {x: capture.origin.x, y: capture.origin.y},
+			size: {width: encoded.width, height: encoded.height},
+			scale: encoded.width / capture.width,
+			dpi: dpiFromScale(displayScale),
+			layoutHash,
+			capturedAt: this.clock(),
+		});
+		this.lastFrame = frame;
+		this.framesByDisplay.set(frame.displayId, frame);
+		return frame;
+	}
+
+	/** v1 note copy for a non-primary display capture. */
+	private displayNote(displays: readonly DisplayInfo[], frame: Frame, display: number | undefined): string {
+		if (display === undefined) {
+			return '';
+		}
+
+		const captured = displays.find((item) => String(item.id) === frame.displayId);
+		if (captured === undefined || captured.primary) {
+			return '';
+		}
+
+		return `Captured from display ${captured.id} (${captured.name}). Coordinates in this image are relative to this display's origin.`;
+	}
+
+	/** The get_screenshot result: metadata text plus the PNG, v1 shape. */
+	private screenshotResult(payload: ScreenshotPayload, frame: Frame, note: string): CallToolResult {
+		return {
+			content: [
+				{
+					type: 'text',
+					text: JSON.stringify({
+						image_width: payload.width,
+						image_height: payload.height,
+						frame_id: frame.frameId,
+						scale: frame.scale,
+						...(note !== '' ? {note} : {}),
+					}),
+				},
+				{type: 'image', data: payload.png.toString('base64'), mimeType: 'image/png'},
+			],
+		};
+	}
+
+	// ─── Legacy jimp capture path (COMPUTER_USE_LEGACY_CAPTURE=1) ────────────
+	//
+	// The v1 capture/encode mechanics, kept verbatim where possible: jimp
+	// grabs, the v1 crosshair pixel drawing and the v1 cursor math. The only
+	// deliberate change: the capture also mints a frame (same convention as
+	// the encodeCapture path), so clicks after a legacy screenshot map
+	// through the exact same frame store as everything else.
+
+	private async legacyScreenshot(display: number | undefined): Promise<CallToolResult> {
+		const nut = await loadNut();
+		const jimp = await loadJimp();
+
+		// v1 fetchDisplays: win32 → the PMv2-aware script; other platforms →
+		// a single synthetic display from nut-js dimensions.
+		let displayInfo: ToolsDisplayInfo | undefined;
+		if (display !== undefined) {
+			if (this.platform === 'win32') {
+				displayInfo = pickDisplay(await listWindowsDisplays(), display);
+			} else {
+				const width = await nut.screen.width();
+				const height = await nut.screen.height();
+				displayInfo = pickDisplay([{
+					id: 0, name: 'Display 0', x: 0, y: 0, width, height, primary: true, is_primary: true, scale: 1,
+				}], display);
+			}
+		}
+
+		let image: LegacyImage;
+		if (displayInfo !== undefined && this.platform === 'win32') {
+			// Capture the monitor's PHYSICAL bounds so the image stays consistent
+			// with the display coordinates above (nut grabScreen only covers the
+			// primary, DPI-virtualized).
+			image = await this.legacyGrabMonitorWin32(jimp, displayInfo.x, displayInfo.y, displayInfo.width, displayInfo.height);
+		} else {
+			image = await this.legacyGrabScreen(nut, jimp);
+		}
+
+		const captureWidth = image.getWidth();
+		const captureHeight = image.getHeight();
+
+		// Shrink to the API budget (v1)
+		const apiScaleFactor = getSizeToApiScale(captureWidth, captureHeight);
+		if (apiScaleFactor < 1) {
+			image.resize(
+				Math.floor(captureWidth * apiScaleFactor),
+				Math.floor(captureHeight * apiScaleFactor),
+			);
+		}
+
+		// v1 cursor mapping into the API image
+		const cursorPos = await nut.mouse.getPosition();
+		let cursorInImageX: number;
+		let cursorInImageY: number;
+		if (displayInfo !== undefined) {
+			const dpiScale = resolveDpiScale(this.env.COMPUTER_USE_DPI_SCALE, displayInfo.scale);
+			const monitorApiScale = getSizeToApiScale(displayInfo.width, displayInfo.height);
+			cursorInImageX = Math.floor(((cursorPos.x * dpiScale) - displayInfo.x) / monitorApiScale);
+			cursorInImageY = Math.floor(((cursorPos.y * dpiScale) - displayInfo.y) / monitorApiScale);
+		} else {
+			// v1 primary branch: cursor ÷ (1/apiScale) = cursor × apiScale.
+			const logicalWidth = await nut.screen.width();
+			const logicalHeight = await nut.screen.height();
+			const apiScaleFactor = getSizeToApiScale(logicalWidth, logicalHeight);
+			cursorInImageX = Math.floor(cursorPos.x * apiScaleFactor);
+			cursorInImageY = Math.floor(cursorPos.y * apiScaleFactor);
+		}
+
+		// v1 red crosshair, drawn as a 3px band around the cursor rows/columns
+		const crosshairSize = 20;
+		const crosshairColor = 0xFF0000FF;
+		const imageWidth = image.getWidth();
+		const imageHeight = image.getHeight();
+		for (let x = Math.max(0, cursorInImageX - crosshairSize); x <= Math.min(imageWidth - 1, cursorInImageX + crosshairSize); x++) {
+			if (cursorInImageY >= 0 && cursorInImageY < imageHeight) {
+				image.setPixelColor(crosshairColor, x, cursorInImageY);
+				if (cursorInImageY > 0) {
+					image.setPixelColor(crosshairColor, x, cursorInImageY - 1);
+				}
+
+				if (cursorInImageY < imageHeight - 1) {
+					image.setPixelColor(crosshairColor, x, cursorInImageY + 1);
+				}
+			}
+		}
+
+		for (let y = Math.max(0, cursorInImageY - crosshairSize); y <= Math.min(imageHeight - 1, cursorInImageY + crosshairSize); y++) {
+			if (cursorInImageX >= 0 && cursorInImageX < imageWidth) {
+				image.setPixelColor(crosshairColor, cursorInImageX, y);
+				if (cursorInImageX > 0) {
+					image.setPixelColor(crosshairColor, cursorInImageX - 1, y);
+				}
+
+				if (cursorInImageX < imageWidth - 1) {
+					image.setPixelColor(crosshairColor, cursorInImageX + 1, y);
+				}
+			}
+		}
+
+		const pngBuffer = await image.getBufferAsync('image/png');
+		// `quality` intentionally omitted — sharp only applies it to palette
+		// PNGs, which would quantize the screenshot to 256 colours.
+		const optimizedBuffer = await sharp(pngBuffer).png(PNG_ENCODE_OPTIONS).toBuffer();
+
+		const {displays, layoutHash} = await this.displayLayout();
+		const displayScale = displayInfo !== undefined && this.platform === 'win32'
+			? resolveDpiScale(this.env.COMPUTER_USE_DPI_SCALE, displayInfo.scale)
+			: 1;
+		const frame = this.frameStore.putFrame({
+			displayId: String(displayInfo?.id ?? 0),
+			origin: {x: displayInfo?.x ?? 0, y: displayInfo?.y ?? 0},
+			size: {width: imageWidth, height: imageHeight},
+			scale: imageWidth / captureWidth,
+			dpi: dpiFromScale(displayScale),
+			layoutHash,
+			capturedAt: this.clock(),
+		});
+		this.lastFrame = frame;
+		this.framesByDisplay.set(frame.displayId, frame);
+		const note = this.displayNote(displays, frame, display);
+		this.allowAction('get_screenshot');
+		return this.screenshotResult({png: optimizedBuffer, width: imageWidth, height: imageHeight}, frame, note);
+	}
+
+	/** The v1 zoom: crop the fresh capture, upscale, cap, encode. No frame. */
+	private async legacyZoom(display: number | undefined, region: [number, number, number, number]): Promise<CallToolResult> {
+		const nut = await loadNut();
+		const jimp = await loadJimp();
+
+		let displayInfo: ToolsDisplayInfo | undefined;
+		if (display !== undefined) {
+			if (this.platform === 'win32') {
+				displayInfo = pickDisplay(await listWindowsDisplays(), display);
+			} else {
+				const width = await nut.screen.width();
+				const height = await nut.screen.height();
+				displayInfo = pickDisplay([{
+					id: 0, name: 'Display 0', x: 0, y: 0, width, height, primary: true, is_primary: true, scale: 1,
+				}], display);
+			}
+		}
+
+		let rawImage: LegacyImage;
+		if (displayInfo !== undefined && this.platform === 'win32') {
+			// Same capture path as get_screenshot: the monitor's PHYSICAL
+			// resolution, so the region math stays consistent with the image.
+			rawImage = await this.legacyGrabMonitorWin32(jimp, displayInfo.x, displayInfo.y, displayInfo.width, displayInfo.height);
+		} else {
+			rawImage = await this.legacyGrabScreen(nut, jimp);
+		}
+
+		const rawWidth = rawImage.getWidth();
+		const rawHeight = rawImage.getHeight();
+		const captureToApiScale = getSizeToApiScale(rawWidth, rawHeight);
+		const apiWidth = Math.floor(rawWidth * captureToApiScale);
+		const apiHeight = Math.floor(rawHeight * captureToApiScale);
+
+		const captureScale = 1 / captureToApiScale;
+		const rawRegion: [number, number, number, number] = [
+			Math.round(region[0] * captureScale),
+			Math.round(region[1] * captureScale),
+			Math.round(region[2] * captureScale),
+			Math.round(region[3] * captureScale),
+		];
+
+		const [cropX, cropY, cropWidth, cropHeight] = clampRegion(rawRegion, rawWidth, rawHeight);
+		const cropped = rawImage.clone().crop(cropX, cropY, cropWidth, cropHeight);
+
+		// Upscale small regions for readability (up to a 1568 long edge), then
+		// cap to the API limits (WS1.4: 1568x1568 outputs exceeded the budget).
+		const zoomLongEdge = Math.max(cropWidth, cropHeight);
+		const upscaleFactor = zoomLongEdge < API_MAX_LONG_EDGE ? API_MAX_LONG_EDGE / zoomLongEdge : 1;
+		const capped = capZoomOutput(Math.round(cropWidth * upscaleFactor), Math.round(cropHeight * upscaleFactor));
+		cropped.resize(capped.width, capped.height);
+
+		const pngBuffer = await cropped.getBufferAsync('image/png');
+		// `quality` intentionally omitted — sharp only applies it to palette
+		// PNGs, which would quantize the zoom to 256 colours.
+		const optimizedBuffer = await sharp(pngBuffer).png(PNG_ENCODE_OPTIONS).toBuffer();
+
+		this.allowAction('zoom');
+		return {
+			content: [
+				{
+					type: 'text',
+					text: JSON.stringify({
+						zoomed_width: capped.width,
+						zoomed_height: capped.height,
+						original_region: {
+							x: region[0], y: region[1], width: region[2], height: region[3],
+						},
+						api_image_size: {width: apiWidth, height: apiHeight},
+					}),
+				},
+				{type: 'image', data: optimizedBuffer.toString('base64'), mimeType: 'image/png'},
+			],
+		};
+	}
+
+	/**
+	 * v1 grabScreen: nut-js first; on failure the win32 PowerShell fallback
+	 * captures the primary monitor's physical bounds, darwin falls back to
+	 * the `screencapture` CLI, linux rethrows with the graphical-session hint.
+	 */
+	private async legacyGrabScreen(nut: NutModule, jimp: JimpStatic): Promise<LegacyImage> {
+		try {
+			return nut.imageToJimp(await nut.screen.grab()) as unknown as LegacyImage;
+		} catch (err) {
+			const errMsg = err instanceof Error ? err.message : String(err);
+
+			if (this.platform === 'win32') {
+				try {
+					const displays = await listWindowsDisplays();
+					const primary = displays.find((item) => item.primary) ?? displays[0];
+					if (!primary) {
+						throw new Error('Windows did not report any displays.');
+					}
+
+					return await this.legacyGrabMonitorWin32(jimp, primary.x, primary.y, primary.width, primary.height);
+				} catch (winErr) {
+					const winErrMsg = winErr instanceof Error ? winErr.message : String(winErr);
+					throw new Error(`Failed to capture screen using nut-js and PowerShell fallback. nut-js: ${errMsg}; PowerShell: ${winErrMsg}`);
+				}
+			}
+
+			if (this.platform === 'darwin') {
+				// Fallback: use the screencapture CLI (macOS only)
+				const tmpPath = join(tmpdir(), `computer-use-mcp-${Date.now()}.png`);
+				try {
+					execFileSync('screencapture', ['-x', tmpPath]);
+					const buffer = readFileSync(tmpPath);
+					return await jimp.read(buffer);
+				} finally {
+					try {
+						unlinkSync(tmpPath);
+					} catch {/* ignore cleanup errors */}
+				}
+			}
+
+			if (this.platform === 'linux') {
+				throw new Error(`Screen capture failed on Linux: ${errMsg}. `
+					+ 'Ensure a graphical session is available (DISPLAY set, X11 or XWayland running) so nut-js can grab the screen.');
+			}
+
+			throw new Error(`Screen capture failed on ${this.platform}: ${errMsg}`);
+		}
+	}
+
+	/**
+	 * On win32, capture a specific monitor region using System.Drawing via the
+	 * safe PowerShell runner (WS1.4). Coordinates are PHYSICAL screen pixels;
+	 * the static Per-Monitor-V2-aware script (CAPTURE_PS_SCRIPT) receives them
+	 * as JSON in the CU_ARGS env var, never in the script text.
+	 */
+	private async legacyGrabMonitorWin32(jimp: JimpStatic, x: number, y: number, width: number, height: number): Promise<LegacyImage> {
+		if (!Number.isInteger(x) || !Number.isInteger(y) || !Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+			throw new Error(`Invalid monitor bounds for capture: x=${x}, y=${y}, width=${width}, height=${height}`);
+		}
+
+		const tmpPath = join(tmpdir(), `computer-use-mcp-mon-${Date.now()}-${process.pid}.png`);
+		await runPowerShellJson(CAPTURE_PS_SCRIPT, [x, y, width, height, tmpPath], {timeout: 15_000});
+
+		let buffer: Buffer;
+		try {
+			buffer = readFileSync(tmpPath);
+		} finally {
+			try {
+				unlinkSync(tmpPath);
+			} catch {/* ignore cleanup errors */}
+		}
+
+		return jimp.read(buffer);
+	}
+}
+
+// ─── Small shared utilities ──────────────────────────────────────────────────
+
+function clampNumber(value: number, min: number, max: number): number {
+	return Math.min(Math.max(value, min), max);
+}
+
+/** Parse a frame's display id back into a capture displayId; undefined = primary. */
+function parseDisplayId(displayId: string): number | undefined {
+	const parsed = Number.parseInt(displayId, 10);
+	return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+// ─── Production backend: the lazy nut augmentation ──────────────────────────
+
+/** The nut-js module surface the augmentation uses (type-only, never loaded at import). */
+// eslint-disable-next-line @typescript-eslint/consistent-type-imports
+type NutModule = typeof import('@nut-tree-fork/nut-js');
+
+let nutModulePromise: Promise<NutModule> | undefined;
+
+/**
+ * Load nut-js lazily (production only) and apply the v1 timing contract
+ * exactly once: mouse autoDelay 20ms, mouseSpeed 1000, keyboard autoDelay
+ * 10ms. Memoized so the config is applied once per process.
+ */
+async function loadNut(): Promise<NutModule> {
+	nutModulePromise ??= import('@nut-tree-fork/nut-js').then((nut) => {
+		nut.mouse.config.autoDelayMs = 20;
+		nut.mouse.config.mouseSpeed = 1000;
+		nut.keyboard.config.autoDelayMs = 10;
+		return nut;
+	});
+	return nutModulePromise;
+}
+
+let jimpPromise: Promise<JimpStatic> | undefined;
+
+/** Load jimp lazily — only the `COMPUTER_USE_LEGACY_CAPTURE=1` path needs it. */
+async function loadJimp(): Promise<JimpStatic> {
+	jimpPromise ??= import('jimp').then((module) => module.default as unknown as JimpStatic);
+	return jimpPromise;
+}
+
+// ─── xdotool helpers (Linux typing) ──────────────────────────────────────────
+
 let xdotoolAvailable: boolean | undefined;
 function hasXdotool(): boolean {
 	if (xdotoolAvailable === undefined) {
@@ -109,12 +1130,12 @@ function xdotoolEnv(): NodeJS.ProcessEnv {
 	return process.env;
 }
 
-function xdotoolType(text: string): void {
+function xdotoolType(nut: NutModule, text: string): void {
 	execFileSync('xdotool', [
 		'type',
 		'--clearmodifiers',
 		'--delay',
-		String(keyboard.config.autoDelayMs),
+		String(nut.keyboard.config.autoDelayMs),
 		'--',
 		text,
 	], {
@@ -122,73 +1143,42 @@ function xdotoolType(text: string): void {
 	});
 }
 
-// ─── Screen grab helpers ──────────────────────────────────────────────────────
+// ─── PNG → raw BGRA (sharp) ──────────────────────────────────────────────────
 
 /**
- * Grab the full primary screen.
- * win32: nut-js first; on failure, the Per-Monitor-V2-aware PowerShell
- * fallback captures the primary monitor's physical bounds.
- * darwin: nut-js first, then the `screencapture` CLI.
- * linux: nut-js only — there is no `screencapture` here (WS1.4: the old code
- * fell through to the macOS CLI on Linux and died with ENOENT).
+ * Band-swap matrix handing the PNG-decode RGBA → BGRA swap to libvips — the
+ * byte order encodeCapture's 'bgra' layout expects. An involution: the same
+ * matrix swaps back inside the encode pipeline.
  */
-async function grabScreen(): Promise<ReturnType<typeof imageToJimp>> {
-	try {
-		return imageToJimp(await screen.grab());
-	} catch (err) {
-		const errMsg = err instanceof Error ? err.message : String(err);
+const RGBA_TO_BGRA_RECOMB: Matrix4x4 = [
+	[0, 0, 1, 0],
+	[0, 1, 0, 0],
+	[1, 0, 0, 0],
+	[0, 0, 0, 1],
+];
 
-		if (process.platform === 'win32') {
-			try {
-				const displays = await listWindowsDisplays();
-				const primary = displays.find((d) => d.primary) ?? displays[0];
-				if (!primary) {
-					throw new Error('Windows did not report any displays.');
-				}
-
-				return await grabMonitorWin32(primary.x, primary.y, primary.width, primary.height);
-			} catch (winErr) {
-				const winErrMsg = winErr instanceof Error ? winErr.message : String(winErr);
-				throw new Error(`Failed to capture screen using nut-js and PowerShell fallback. nut-js: ${errMsg}; PowerShell: ${winErrMsg}`);
-			}
-		}
-
-		if (process.platform === 'darwin') {
-			// Fallback: use screencapture CLI (macOS only)
-			const tmpPath = join(tmpdir(), `computer-use-mcp-${Date.now()}.png`);
-			try {
-				execFileSync('screencapture', ['-x', tmpPath]);
-				const buffer = readFileSync(tmpPath);
-				return (await Jimp.read(buffer)) as unknown as ReturnType<typeof imageToJimp>;
-			} finally {
-				try {
-					unlinkSync(tmpPath);
-				} catch {/* ignore cleanup errors */}
-			}
-		}
-
-		if (process.platform === 'linux') {
-			throw new Error(`Screen capture failed on Linux: ${errMsg}. `
-				+ 'Ensure a graphical session is available (DISPLAY set, X11 or XWayland running) so nut-js can grab the screen.');
-		}
-
-		throw new Error(`Screen capture failed on ${process.platform}: ${errMsg}`);
-	}
+/**
+ * Decode a capture PNG into the raw BGRA grid the image pipeline encodes
+ * from (PNG → sharp raw → encodeCapture). Used by the win32 per-monitor
+ * PowerShell capture path and the darwin screencapture fallback.
+ */
+export async function pngToRawBgra(png: Buffer): Promise<{data: Buffer; width: number; height: number}> {
+	const {data, info} = await sharp(png)
+		.ensureAlpha()
+		.recomb(RGBA_TO_BGRA_RECOMB)
+		.raw()
+		.toBuffer({resolveWithObject: true});
+	return {data, width: info.width, height: info.height};
 }
 
-/**
- * On win32, capture a specific monitor region using System.Drawing via the
- * safe PowerShell runner (WS1.4). Coordinates (x, y, w, h) are in PHYSICAL
- * screen pixels; the static Per-Monitor-V2-aware script (CAPTURE_PS_SCRIPT)
- * receives them as JSON in the CU_ARGS env var, never in the script text.
- */
-async function grabMonitorWin32(x: number, y: number, w: number, h: number): Promise<ReturnType<typeof imageToJimp>> {
-	if (!Number.isInteger(x) || !Number.isInteger(y) || !Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0) {
-		throw new Error(`Invalid monitor bounds for capture: x=${x}, y=${y}, width=${w}, height=${h}`);
+/** Capture a monitor's physical bounds via the static PMv2-aware PS script. */
+async function psCaptureMonitor(x: number, y: number, width: number, height: number): Promise<{data: Buffer; width: number; height: number}> {
+	if (!Number.isInteger(x) || !Number.isInteger(y) || !Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+		throw new Error(`Invalid monitor bounds for capture: x=${x}, y=${y}, width=${width}, height=${height}`);
 	}
 
 	const tmpPath = join(tmpdir(), `computer-use-mcp-mon-${Date.now()}-${process.pid}.png`);
-	await runPowerShellJson(CAPTURE_PS_SCRIPT, [x, y, w, h, tmpPath], {timeout: 15_000});
+	await runPowerShellJson(CAPTURE_PS_SCRIPT, [x, y, width, height, tmpPath], {timeout: 15_000});
 
 	let buffer: Buffer;
 	try {
@@ -199,579 +1189,216 @@ async function grabMonitorWin32(x: number, y: number, w: number, h: number): Pro
 		} catch {/* ignore cleanup errors */}
 	}
 
-	return (await Jimp.read(buffer)) as unknown as ReturnType<typeof imageToJimp>;
+	return pngToRawBgra(buffer);
 }
 
-// ─── Coordinate scaling helpers ───────────────────────────────────────────────
-
-/**
- * Scale factor from API image coords to logical (nut-js) coords on the primary display.
- */
-async function getApiToLogicalScale(): Promise<number> {
-	const logicalWidth = await screen.width();
-	const logicalHeight = await screen.height();
-	const apiScaleFactor = getSizeToApiScale(logicalWidth, logicalHeight);
-	return 1 / apiScaleFactor;
+/** The darwin `screencapture` CLI fallback → raw BGRA. */
+async function darwinScreencapture(): Promise<{data: Buffer; width: number; height: number}> {
+	const tmpPath = join(tmpdir(), `computer-use-mcp-${Date.now()}.png`);
+	try {
+		execFileSync('screencapture', ['-x', tmpPath]);
+		const buffer = readFileSync(tmpPath);
+		return await pngToRawBgra(buffer);
+	} finally {
+		try {
+			unlinkSync(tmpPath);
+		} catch {/* ignore cleanup errors */}
+	}
 }
 
-// ─── Display list helper ──────────────────────────────────────────────────────
+/** The production backend: nut-js plus the M3.5 augmentation capabilities. */
+export type ProductionBackend = AugmentedPlatformBackend &
+	CursorPositionCapability &
+	ActiveWindowTitleCapability &
+	KeyHoldCapability;
+
+let productionBackendPromise: Promise<ProductionBackend> | undefined;
 
 /**
- * Fetch the display list for the `display` parameter.
- * win32: the Per-Monitor-V2-aware static script (physical pixels + per-monitor
- * scale) via listWindowsDisplays(); a failure THROWS rather than silently
- * pretending the machine has a single nut-js display (WS1.4) — clicking a
- * synthetic display's bounds would target the wrong monitor.
- * Other platforms return a single synthetic display from nut-js dimensions.
+ * The process-wide production backend (lazy, native modules load here and
+ * only here). Per-monitor capture on win32 uses the v1 PowerShell path
+ * (PNG → sharp raw → encodeCapture grid); primary captures use nut's grab
+ * with the v1 platform fallbacks (win32 PS, darwin screencapture, linux
+ * error). Typing routes through xdotool on Linux when available.
  */
-async function fetchDisplays(): Promise<DisplayInfo[]> {
+export async function getProductionBackend(): Promise<ProductionBackend> {
+	productionBackendPromise ??= buildProductionBackend();
+	return productionBackendPromise;
+}
+
+async function buildProductionBackend(): Promise<ProductionBackend> {
+	const nut = await loadNut();
+	const {toKeys} = await import('../xdotoolStringToKeys.js');
+	const {NutBackend} = await import('../platform/nut/backend.js');
+	const nutBackend = new NutBackend();
+
+	return {
+		capture: async (options: CaptureOptions = {}) => productionCapture(nutBackend, options),
+		listDisplays: async () => productionListDisplays(nutBackend),
+		move: async (x, y) => nutBackend.move(x, y),
+		click: async (button) => nutBackend.click(button),
+		down: async (button) => nutBackend.down(button),
+		up: async (button) => nutBackend.up(button),
+		scroll: async (direction, amount) => nutBackend.scroll(direction, amount),
+		typeText: async (text) => productionTypeText(nut, text),
+		pressKey: async (keys) => nutBackend.pressKey(keys),
+		async keyDown(keys: string[]) {
+			const nutKeys = toKeys(keys.join('+'));
+			await nut.keyboard.pressKey(...nutKeys);
+		},
+		async keyUp(keys: string[]) {
+			const nutKeys = toKeys(keys.join('+'));
+			await nut.keyboard.releaseKey(...nutKeys);
+		},
+		async getCursorPosition() {
+			const position = await nut.mouse.getPosition();
+			return {x: position.x, y: position.y};
+		},
+		async getActiveWindowTitle() {
+			try {
+				return await (await nut.getActiveWindow()).getTitle();
+			} catch {
+				return '';
+			}
+		},
+	};
+}
+
+/**
+ * win32: the PMv2-aware display list (physical bounds + per-monitor scale).
+ * Other platforms: nut's own single-display list.
+ */
+// eslint-disable-next-line @typescript-eslint/consistent-type-imports
+async function productionListDisplays(nutBackend: InstanceType<typeof import('../platform/nut/backend.js').NutBackend>): Promise<DisplayInfo[]> {
 	if (process.platform === 'win32') {
 		const displays = await listWindowsDisplays();
 		if (displays.length === 0) {
 			throw new Error('Windows did not report any displays. Retry, or omit the display parameter to use the primary screen.');
 		}
 
-		return displays;
+		return displays.map((item) => ({
+			id: item.id, name: item.name, x: item.x, y: item.y,
+			width: item.width, height: item.height, scale: item.scale, primary: item.primary,
+		}));
 	}
 
-	const w = await screen.width();
-	const h = await screen.height();
-	return [{
-		id: 0, name: 'Display 0', x: 0, y: 0, width: w, height: h, primary: true, is_primary: true, scale: 1,
-	}];
+	return nutBackend.listDisplays();
 }
 
-// ─── Main executor ────────────────────────────────────────────────────────────
+/**
+ * Production capture: per-display requests on win32 go straight to the v1
+ * per-monitor PowerShell path (physical pixels, per-monitor origin/scale);
+ * everything else nut-grabs the primary with the v1 fallbacks. Display ids
+ * are validated with the v1 pickDisplay error copy so an unknown id fails
+ * before any native call.
+ */
+// eslint-disable-next-line @typescript-eslint/consistent-type-imports
+async function productionCapture(nutBackend: InstanceType<typeof import('../platform/nut/backend.js').NutBackend>, options: CaptureOptions): Promise<CaptureResult> {
+	const {displayId} = options;
+	if (displayId !== undefined) {
+		if (process.platform === 'win32') {
+			const displays = await listWindowsDisplays();
+			const target = displays.find((item) => item.id === displayId);
+			if (target === undefined) {
+				const validIds = displays.map((item) => item.id).join(', ');
+				throw new Error(`Display index ${displayId} is not valid. Valid ids: [${validIds}]. Call list_displays to see all connected monitors.`);
+			}
 
+			const raw = await psCaptureMonitor(target.x, target.y, target.width, target.height);
+			return {
+				data: raw.data,
+				width: raw.width,
+				height: raw.height,
+				origin: {x: target.x, y: target.y},
+				scale: target.scale,
+				displayId: target.id,
+			};
+		}
+
+		// nut can only grab the primary; validate the id exactly like v1.
+		const displays = await nutBackend.listDisplays();
+		if (!displays.some((item) => item.id === displayId)) {
+			const validIds = displays.map((item) => item.id).join(', ');
+			throw new Error(`Display index ${displayId} is not valid. Valid ids: [${validIds}]. Call list_displays to see all connected monitors.`);
+		}
+
+		return nutBackend.capture({displayId});
+	}
+
+	try {
+		return await nutBackend.capture();
+	} catch (err) {
+		const message = err instanceof Error ? err.message : String(err);
+
+		if (process.platform === 'win32') {
+			// v1 fallback: PS capture of the primary's physical bounds.
+			try {
+				const displays = await listWindowsDisplays();
+				const primary = displays.find((item) => item.primary) ?? displays[0];
+				if (!primary) {
+					throw new Error('Windows did not report any displays.');
+				}
+
+				const raw = await psCaptureMonitor(primary.x, primary.y, primary.width, primary.height);
+				return {
+					data: raw.data,
+					width: raw.width,
+					height: raw.height,
+					origin: {x: primary.x, y: primary.y},
+					scale: primary.scale,
+					displayId: primary.id,
+				};
+			} catch (winErr) {
+				const winMessage = winErr instanceof Error ? winErr.message : String(winErr);
+				throw new Error(`Failed to capture screen using nut-js and PowerShell fallback. nut-js: ${message}; PowerShell: ${winMessage}`);
+			}
+		}
+
+		if (process.platform === 'darwin') {
+			const raw = await darwinScreencapture();
+			return {
+				data: raw.data, width: raw.width, height: raw.height, origin: {x: 0, y: 0}, scale: 1, displayId: 0,
+			};
+		}
+
+		if (process.platform === 'linux') {
+			throw new Error(`Screen capture failed on Linux: ${message}. `
+				+ 'Ensure a graphical session is available (DISPLAY set, X11 or XWayland running) so nut-js can grab the screen.');
+		}
+
+		throw new Error(`Screen capture failed on ${process.platform}: ${message}`);
+	}
+}
+
+/** Linux typing through xdotool when available (v1), else nut's keyboard. */
+async function productionTypeText(nut: NutModule, text: string): Promise<void> {
+	if (process.platform === 'linux' && hasXdotool()) {
+		xdotoolType(nut, text);
+		return;
+	}
+
+	await nut.keyboard.type(text);
+}
+
+// ─── The process-wide default executor ───────────────────────────────────────
+
+let defaultExecutorPromise: Promise<ComputerExecutor> | undefined;
+
+/**
+ * The process-wide executor: constructed on first use over the production
+ * backend, with the default frame store, input lock, clock and sleep. M3.6
+ * consumers (forms, macros) keep using {@link executeComputerAction}; tests
+ * and the batch inject their own instances.
+ */
+export async function getComputerExecutor(): Promise<ComputerExecutor> {
+	defaultExecutorPromise ??= getProductionBackend().then((backend) => new ComputerExecutor({backend}));
+	return defaultExecutorPromise;
+}
+
+/**
+ * Run one computer action on the process-wide executor (v1 signature,
+ * unchanged): computer.ts, batch.ts, forms.ts and macros.ts all call this.
+ */
 export async function executeComputerAction(args: ComputerActionArgs): Promise<CallToolResult> {
-	const {action, coordinate, text, duration, start_coordinate, region, display} = args;
-
-	// 1. Global action allowlist / read-only guard
-	assertActionAllowed('computer', action);
-
-	// 2. Per-app allowlist gate (input actions only, zero-overhead when feature is off)
-	if (!READ_ONLY_ACTIONS.has(action) && hasAppAllowlist()) {
-		let activeTitle: string | null = null;
-		try {
-			const win = await getActiveWindow();
-			activeTitle = await win.getTitle();
-		} catch {/* null on failure — assertActiveAppAllowed handles null */}
-
-		// M1 F1: resolve the REAL foreground executable so `exe:`/bare entries
-		// match the process identity, not a spoofable window title. Unknown
-		// exe → guard fails closed for exe-based entries. The outer
-		// hasAppAllowlist() gate above guarantees the feature is ON here.
-		const exe = await getForegroundProcessExe();
-		assertActiveAppAllowed('computer', action, activeTitle, exe);
-	}
-
-	// ─── Resolve display info when display param is set ───────────────────────
-	let displayInfo: DisplayInfo | undefined;
-	if (display !== undefined) {
-		const displays = await fetchDisplays();
-		displayInfo = pickDisplay(displays, display);
-	}
-
-	// ─── Coordinate scaling ───────────────────────────────────────────────────
-	// Translates API image-space coordinates to absolute nut-js (logical) coords.
-	const scaleCoord = async (coord: [number, number]): Promise<[number, number]> => {
-		if (displayInfo) {
-			// Bounds check in the display's coordinate space (lenient: the
-			// display scaled to at most a 1920-long-edge space — wider than the
-			// actual API image, so stale/differently-scaled captures of the SAME
-			// monitor are tolerated; coordinates beyond it belong to a
-			// different display).
-			// WS1.4: previously out-of-range coordinates silently became clicks on
-			// the wrong monitor instead of an actionable error.
-			assertCoordInDisplayBounds(coord, displayInfo);
-
-			// Model coordinates are relative to the per-display screenshot, which was
-			// captured at the monitor's PHYSICAL resolution (displayInfo.width/height
-			// and displayInfo.x/y come from the PMv2-aware Screen.Bounds — physical
-			// pixels). nut-js mouse positioning works in LOGICAL pixels, so on a
-			// DPI-scaled monitor we must divide physical coords by the scale factor.
-			// WS1.4: the display script now reports each monitor's own DPI scale; an
-			// explicit COMPUTER_USE_DPI_SCALE override still wins.
-			const dpiScale = resolveDpiScale(process.env.COMPUTER_USE_DPI_SCALE, displayInfo.scale);
-			const apiScaleFactor = getSizeToApiScale(displayInfo.width, displayInfo.height);
-			// Clamp into the monitor: a coordinate from the lenient band beyond
-			// the actual screenshot edge would otherwise map past the monitor's
-			// physical edge and click a NEIGHBOURING monitor — the exact bug
-			// WS1.4 fixes.
-			const physicalInMonitorX = Math.max(0, Math.min(coord[0] / apiScaleFactor, displayInfo.width - 1));
-			const physicalInMonitorY = Math.max(0, Math.min(coord[1] / apiScaleFactor, displayInfo.height - 1));
-			// Absolute physical position on the virtual desktop, then physical→logical.
-			const absX = Math.round((physicalInMonitorX + displayInfo.x) / dpiScale);
-			const absY = Math.round((physicalInMonitorY + displayInfo.y) / dpiScale);
-			return [absX, absY];
-		}
-
-		// Primary display path (unchanged from original)
-		const scale = await getApiToLogicalScale();
-		const scaled: [number, number] = [
-			Math.round(coord[0] * scale),
-			Math.round(coord[1] * scale),
-		];
-		const [x, y] = scaled;
-		const [width, height] = [await screen.width(), await screen.height()];
-		if (x < 0 || x >= width || y < 0 || y >= height) {
-			throw new Error(`Coordinates (${coord[0]}, ${coord[1]}) are outside the display bounds of ${Math.round(width / scale)}x${Math.round(height / scale)}. `
-				+ 'Coordinates must be within the most recent screenshot\'s reported image_width/image_height. '
-				+ 'Take a new screenshot (get_screenshot) and try again.');
-		}
-
-		return scaled;
-	};
-
-	let scaledCoordinate: [number, number] | undefined;
-	if (coordinate) {
-		scaledCoordinate = await scaleCoord(coordinate);
-	}
-
-	// ─── Action switch ────────────────────────────────────────────────────────
-	switch (action) {
-		case 'key': {
-			if (!text) {
-				throw new Error('text is required for key. Provide a key name like "Return", "ctrl+s", or "alt+tab".');
-			}
-
-			const keys = toKeys(text);
-			try {
-				await keyboard.pressKey(...keys);
-			} finally {
-				await keyboard.releaseKey(...keys);
-			}
-
-			auditLog({tool: 'computer', action, outcome: 'allowed'});
-			return jsonResult({ok: true});
-		}
-
-		case 'type': {
-			if (!text) {
-				throw new Error('text is required for type. Provide the string to type. For long text prefer clipboard_write + ctrl+v instead.');
-			}
-
-			if (process.platform === 'linux' && hasXdotool()) {
-				xdotoolType(text);
-			} else {
-				await keyboard.type(text);
-			}
-
-			auditLog({tool: 'computer', action, outcome: 'allowed'});
-			return jsonResult({ok: true});
-		}
-
-		case 'get_cursor_position': {
-			const pos = await mouse.getPosition();
-			const scale = await getApiToLogicalScale();
-			auditLog({tool: 'computer', action, outcome: 'allowed'});
-			return jsonResult({
-				x: Math.round(pos.x / scale),
-				y: Math.round(pos.y / scale),
-			});
-		}
-
-		case 'mouse_move': {
-			if (!scaledCoordinate) {
-				throw new Error('coordinate is required for mouse_move. Provide [x, y] within the image dimensions shown in the last screenshot.');
-			}
-
-			await mouse.setPosition(new Point(scaledCoordinate[0], scaledCoordinate[1]));
-			auditLog({tool: 'computer', action, outcome: 'allowed'});
-			return jsonResult({ok: true});
-		}
-
-		case 'left_click': {
-			if (scaledCoordinate) {
-				await mouse.setPosition(new Point(scaledCoordinate[0], scaledCoordinate[1]));
-			}
-
-			if (text) {
-				const modifiers = toKeys(text);
-				await keyboard.pressKey(...modifiers);
-				try {
-					await mouse.leftClick();
-				} finally {
-					await keyboard.releaseKey(...modifiers);
-				}
-			} else {
-				await mouse.leftClick();
-			}
-
-			auditLog({tool: 'computer', action, outcome: 'allowed'});
-			return jsonResult({ok: true});
-		}
-
-		case 'left_click_drag': {
-			if (!scaledCoordinate) {
-				throw new Error('coordinate is required for left_click_drag. Provide the drag target [x, y].');
-			}
-
-			if (start_coordinate) {
-				const scaledStart = await scaleCoord(start_coordinate);
-				await mouse.setPosition(new Point(scaledStart[0], scaledStart[1]));
-			}
-
-			try {
-				await mouse.drag(straightTo(new Point(scaledCoordinate[0], scaledCoordinate[1])));
-			} catch (error) {
-				try {
-					await mouse.releaseButton(Button.LEFT);
-				} catch {/* ignore */}
-
-				throw error;
-			}
-
-			auditLog({tool: 'computer', action, outcome: 'allowed'});
-			return jsonResult({ok: true});
-		}
-
-		case 'right_click': {
-			if (scaledCoordinate) {
-				await mouse.setPosition(new Point(scaledCoordinate[0], scaledCoordinate[1]));
-			}
-
-			if (text) {
-				const modifiers = toKeys(text);
-				await keyboard.pressKey(...modifiers);
-				try {
-					await mouse.rightClick();
-				} finally {
-					await keyboard.releaseKey(...modifiers);
-				}
-			} else {
-				await mouse.rightClick();
-			}
-
-			auditLog({tool: 'computer', action, outcome: 'allowed'});
-			return jsonResult({ok: true});
-		}
-
-		case 'middle_click': {
-			if (scaledCoordinate) {
-				await mouse.setPosition(new Point(scaledCoordinate[0], scaledCoordinate[1]));
-			}
-
-			if (text) {
-				const modifiers = toKeys(text);
-				await keyboard.pressKey(...modifiers);
-				try {
-					await mouse.click(Button.MIDDLE);
-				} finally {
-					await keyboard.releaseKey(...modifiers);
-				}
-			} else {
-				await mouse.click(Button.MIDDLE);
-			}
-
-			auditLog({tool: 'computer', action, outcome: 'allowed'});
-			return jsonResult({ok: true});
-		}
-
-		case 'double_click': {
-			if (scaledCoordinate) {
-				await mouse.setPosition(new Point(scaledCoordinate[0], scaledCoordinate[1]));
-			}
-
-			if (text) {
-				const modifiers = toKeys(text);
-				await keyboard.pressKey(...modifiers);
-				try {
-					await mouse.doubleClick(Button.LEFT);
-				} finally {
-					await keyboard.releaseKey(...modifiers);
-				}
-			} else {
-				await mouse.doubleClick(Button.LEFT);
-			}
-
-			auditLog({tool: 'computer', action, outcome: 'allowed'});
-			return jsonResult({ok: true});
-		}
-
-		case 'triple_click': {
-			if (scaledCoordinate) {
-				await mouse.setPosition(new Point(scaledCoordinate[0], scaledCoordinate[1]));
-			}
-
-			if (text) {
-				const modifiers = toKeys(text);
-				await keyboard.pressKey(...modifiers);
-				try {
-					await mouse.leftClick();
-					await mouse.leftClick();
-					await mouse.leftClick();
-				} finally {
-					await keyboard.releaseKey(...modifiers);
-				}
-			} else {
-				await mouse.leftClick();
-				await mouse.leftClick();
-				await mouse.leftClick();
-			}
-
-			auditLog({tool: 'computer', action, outcome: 'allowed'});
-			return jsonResult({ok: true});
-		}
-
-		case 'hold_key': {
-			if (!text) {
-				throw new Error('text is required for hold_key. Provide a key combo to hold, e.g. "shift", "ctrl+shift".');
-			}
-
-			const holdDuration = clampDuration(duration, 1);
-			const keys = toKeys(text);
-			await keyboard.pressKey(...keys);
-			try {
-				await setTimeout(holdDuration * 1000);
-			} finally {
-				await keyboard.releaseKey(...keys);
-			}
-
-			auditLog({tool: 'computer', action, outcome: 'allowed'});
-			return jsonResult({ok: true});
-		}
-
-		case 'left_mouse_down': {
-			if (scaledCoordinate) {
-				await mouse.setPosition(new Point(scaledCoordinate[0], scaledCoordinate[1]));
-			}
-
-			await mouse.pressButton(Button.LEFT);
-			auditLog({tool: 'computer', action, outcome: 'allowed'});
-			return jsonResult({ok: true});
-		}
-
-		case 'left_mouse_up': {
-			if (scaledCoordinate) {
-				await mouse.setPosition(new Point(scaledCoordinate[0], scaledCoordinate[1]));
-			}
-
-			await mouse.releaseButton(Button.LEFT);
-			auditLog({tool: 'computer', action, outcome: 'allowed'});
-			return jsonResult({ok: true});
-		}
-
-		case 'wait': {
-			const waitDuration = clampDuration(duration, 1);
-			await setTimeout(waitDuration * 1000);
-			auditLog({tool: 'computer', action, outcome: 'allowed'});
-			return jsonResult({ok: true, waited_seconds: waitDuration});
-		}
-
-		case 'scroll': {
-			if (!scaledCoordinate) {
-				throw new Error('coordinate is required for scroll. Provide [x, y] of the element to scroll.');
-			}
-
-			if (!text) {
-				throw new Error('text is required for scroll. Provide a direction like "down", "up:300", "left", or "right:500".');
-			}
-
-			const {direction, amount: rawAmount} = parseScrollText(text);
-			const amount = normalizeScrollAmount(process.platform, rawAmount);
-
-			await mouse.setPosition(new Point(scaledCoordinate[0], scaledCoordinate[1]));
-
-			switch (direction) {
-				case 'up':
-					await mouse.scrollUp(amount);
-					break;
-				case 'down':
-					await mouse.scrollDown(amount);
-					break;
-				case 'left':
-					await mouse.scrollLeft(amount);
-					break;
-				case 'right':
-					await mouse.scrollRight(amount);
-					break;
-			}
-
-			auditLog({tool: 'computer', action, outcome: 'allowed'});
-			return jsonResult({ok: true});
-		}
-
-		case 'get_screenshot': {
-			const delay = clampDuration(duration, 1);
-			await setTimeout(delay * 1000);
-
-			let image: ReturnType<typeof imageToJimp>;
-
-			if (displayInfo && process.platform === 'win32') {
-				// Belirli bir monitör (birincil dahil) — PMv2 duyarlı win32
-				// System.Drawing betiğiyle FİZİKSEL çözünürlükte yakalanır, böylece
-				// görüntü boyutları scaleCoord'in kullandığı fiziksel Bounds ile
-				// tutarlı kalır (nut-js grabScreen yalnızca birincil monitörü ve
-				// DPI sanallaştırmasıyla mantıksal boyutu yakalar).
-				image = await grabMonitorWin32(displayInfo.x, displayInfo.y, displayInfo.width, displayInfo.height);
-			} else {
-				image = await grabScreen();
-			}
-
-			// API limit için boyutu küçült
-			const apiScaleFactor = getSizeToApiScale(image.getWidth(), image.getHeight());
-			if (apiScaleFactor < 1) {
-				image.resize(
-					Math.floor(image.getWidth() * apiScaleFactor),
-					Math.floor(image.getHeight() * apiScaleFactor),
-				);
-			}
-
-			// Imleç konumunu API koordinat uzayına çevir
-			const cursorPos = await mouse.getPosition();
-			let cursorInImageX: number;
-			let cursorInImageY: number;
-			if (displayInfo) {
-				// nut-js imleci MANTIKSAL pikselde bildirir; monitörün kendi DPI
-				// ölçeğiyle fiziksele çevir, monitör kökenini düş, ardından API
-				// ölçeğiyle görüntü uzayına küçült (WS1.4: eskiden monitör
-				// kökeniyle birincil ekran ölçeği karıştırılıyordu).
-				const dpiScale = resolveDpiScale(process.env.COMPUTER_USE_DPI_SCALE, displayInfo.scale);
-				const monitorApiScale = getSizeToApiScale(displayInfo.width, displayInfo.height);
-				cursorInImageX = Math.floor(((cursorPos.x * dpiScale) - displayInfo.x) / monitorApiScale);
-				cursorInImageY = Math.floor(((cursorPos.y * dpiScale) - displayInfo.y) / monitorApiScale);
-			} else {
-				const scale = await getApiToLogicalScale();
-				cursorInImageX = Math.floor(cursorPos.x / scale);
-				cursorInImageY = Math.floor(cursorPos.y / scale);
-			}
-
-			// Kırmızı crosshair çiz
-			const crosshairSize = 20;
-			const crosshairColor = 0xFF0000FF;
-			const imageWidth = image.getWidth();
-			const imageHeight = image.getHeight();
-
-			for (let x = Math.max(0, cursorInImageX - crosshairSize); x <= Math.min(imageWidth - 1, cursorInImageX + crosshairSize); x++) {
-				if (cursorInImageY >= 0 && cursorInImageY < imageHeight) {
-					image.setPixelColor(crosshairColor, x, cursorInImageY);
-					if (cursorInImageY > 0) {
-						image.setPixelColor(crosshairColor, x, cursorInImageY - 1);
-					}
-
-					if (cursorInImageY < imageHeight - 1) {
-						image.setPixelColor(crosshairColor, x, cursorInImageY + 1);
-					}
-				}
-			}
-
-			for (let y = Math.max(0, cursorInImageY - crosshairSize); y <= Math.min(imageHeight - 1, cursorInImageY + crosshairSize); y++) {
-				if (cursorInImageX >= 0 && cursorInImageX < imageWidth) {
-					image.setPixelColor(crosshairColor, cursorInImageX, y);
-					if (cursorInImageX > 0) {
-						image.setPixelColor(crosshairColor, cursorInImageX - 1, y);
-					}
-
-					if (cursorInImageX < imageWidth - 1) {
-						image.setPixelColor(crosshairColor, cursorInImageX + 1, y);
-					}
-				}
-			}
-
-			const pngBuffer = await image.getBufferAsync('image/png');
-			// WS1.4: `quality` intentionally omitted — sharp only applies it to
-			// palette PNGs, which would quantize the screenshot to 256 colours.
-			const optimizedBuffer = await sharp(pngBuffer)
-				.png(PNG_ENCODE_OPTIONS)
-				.toBuffer();
-
-			const base64Data = optimizedBuffer.toString('base64');
-
-			const extraNote = displayInfo && !displayInfo.is_primary
-				? ` Captured from display ${displayInfo.id} (${displayInfo.name}). Coordinates in this image are relative to this display's origin.`
-				: '';
-
-			auditLog({tool: 'computer', action, outcome: 'allowed'});
-			return {
-				content: [
-					{
-						type: 'text',
-						text: JSON.stringify({
-							image_width: imageWidth,
-							image_height: imageHeight,
-							...(extraNote ? {note: extraNote.trim()} : {}),
-						}),
-					},
-					{
-						type: 'image',
-						data: base64Data,
-						mimeType: 'image/png',
-					},
-				],
-			};
-		}
-
-		case 'zoom': {
-			if (!region) {
-				throw new Error('region is required for zoom. Provide [x, y, width, height] in image coordinates from the last screenshot.');
-			}
-
-			let rawImage: ReturnType<typeof imageToJimp>;
-
-			if (displayInfo && process.platform === 'win32') {
-				// get_screenshot ile aynı yakalama yolu: monitörün FİZİKSEL
-				// çözünürlüğü, böylece region matematiği görüntüyle tutarlı.
-				rawImage = await grabMonitorWin32(displayInfo.x, displayInfo.y, displayInfo.width, displayInfo.height);
-			} else {
-				rawImage = await grabScreen();
-			}
-
-			const rawW = rawImage.getWidth();
-			const rawH = rawImage.getHeight();
-			const captureToApiScale = getSizeToApiScale(rawW, rawH);
-			const apiW = Math.floor(rawW * captureToApiScale);
-			const apiH = Math.floor(rawH * captureToApiScale);
-
-			const captureScale = 1 / captureToApiScale;
-			const rawRegion: [number, number, number, number] = [
-				Math.round(region[0] * captureScale),
-				Math.round(region[1] * captureScale),
-				Math.round(region[2] * captureScale),
-				Math.round(region[3] * captureScale),
-			];
-
-			const [rx, ry, rw, rh] = clampRegion(rawRegion, rawW, rawH);
-			const cropped = rawImage.clone().crop(rx, ry, rw, rh);
-
-			// Küçük bölümleri okunabilirliği artırmak için büyüt (uzun kenar
-			// 1568 hedefine kadar), ardından API limitlerine göre küçült
-			// (WS1.4: 1568x1568 gibi çıktılar 1.15MP bütçesini aşıyordu).
-			const zoomLongEdge = Math.max(rw, rh);
-			const upscaleFactor = zoomLongEdge < API_MAX_LONG_EDGE ? API_MAX_LONG_EDGE / zoomLongEdge : 1;
-			const capped = capZoomOutput(Math.round(rw * upscaleFactor), Math.round(rh * upscaleFactor));
-			const zoomedW = capped.width;
-			const zoomedH = capped.height;
-			cropped.resize(zoomedW, zoomedH);
-
-			const pngBuffer = await cropped.getBufferAsync('image/png');
-			// WS1.4: `quality` intentionally omitted — sharp only applies it to
-			// palette PNGs, which would quantize the zoom to 256 colours.
-			const optimizedBuffer = await sharp(pngBuffer)
-				.png(PNG_ENCODE_OPTIONS)
-				.toBuffer();
-
-			auditLog({tool: 'computer', action, outcome: 'allowed'});
-			return {
-				content: [
-					{
-						type: 'text',
-						text: JSON.stringify({
-							zoomed_width: zoomedW,
-							zoomed_height: zoomedH,
-							original_region: {
-								x: region[0], y: region[1], width: region[2], height: region[3],
-							},
-							api_image_size: {width: apiW, height: apiH},
-						}),
-					},
-					{
-						type: 'image',
-						data: optimizedBuffer.toString('base64'),
-						mimeType: 'image/png',
-					},
-				],
-			};
-		}
-	}
+	return (await getComputerExecutor()).execute(args);
 }

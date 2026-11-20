@@ -1,8 +1,41 @@
+/**
+ * The batch runner (M3.5 / WS3.5).
+ *
+ * `computer_batch` runs up to 50 computer actions in ONE call
+ * (click → type → key), cutting model round-trips. v1 stopped at the
+ * first error and returned a per-step summary; M3.5 keeps that surface
+ * and adds the cooperative stop machinery a multi-step run needs:
+ *
+ * - {@link runComputerBatch} wraps the loop in `createRunControl`:
+ *   `throwIfAborted()` is the checkpoint BETWEEN steps (a started step
+ *   always finishes, so the executor's own `finally` blocks release
+ *   what they hold), and every stop classifies as `completed |
+ *   aborted | deadline_exceeded | stopped_on_error`.
+ * - The host's request signal (`extra.signal`) is forwarded into every
+ *   `executor.execute(step, {signal})`, so a QUEUED input-lock
+ *   acquisition cancels the moment the host cancels the call.
+ * - Every early stop first awaits `executor.releaseHeldInput()` — a
+ *   batch must never strand a held key or mouse button mid-sequence.
+ * - Payloads stay small: per-step records carry only the step's data
+ *   (never its image blocks); the run keeps exactly ONE image — the
+ *   final one — plus the last minted `frame_id`.
+ * - Progress is opt-in per call (`extra._meta.progressToken`) and
+ *   best-effort by contract: a failed notification never fails the
+ *   batch.
+ */
 import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
-import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
+import {ProgressNotificationSchema, type CallToolResult, type ProgressNotification} from '@modelcontextprotocol/sdk/types.js';
 import {z} from 'zod';
+import {DeadlineExceededError, createRunControl} from '../core/stepRunner.js';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
-import {ActionEnum, executeComputerAction} from './computer.execute.js';
+import {
+	ActionEnum,
+	getComputerExecutor,
+	type ComputerActionArgs,
+	type ExecuteActionOptions,
+} from './computer.execute.js';
+
+// ─── Tool schema (unchanged from v1) ────────────────────────────────────────
 
 const coordinateSchema = z.array(z.number()).length(2);
 
@@ -15,6 +48,433 @@ const actionSchema = z.object({
 	region: z.array(z.number()).length(4).optional(),
 	display: z.number().int().min(0).optional(),
 }).strict();
+
+/** One validated batch step, exactly as the SDK hands it to the handler. */
+type ValidatedAction = z.infer<typeof actionSchema>;
+
+// ─── Run types ──────────────────────────────────────────────────────────────
+
+/** How a batch run ended. */
+export type BatchStatus = 'completed' | 'aborted' | 'deadline_exceeded' | 'stopped_on_error';
+
+/** One step record in the batch summary. */
+export type BatchStepRecord = {
+	/** 0-based position in the requested action list. */
+	index: number;
+	/** The action name that ran at this position. */
+	action: string;
+	/** True when the step executed without throwing. */
+	ok: boolean;
+	/**
+	 * The step's data result: the first text block of the executor's
+	 * result parsed as JSON (falling back to the raw text). Image blocks
+	 * are never carried per-step — the run keeps only the final one.
+	 */
+	result?: unknown;
+	/** The failure message; present only when `ok` is false. */
+	error?: string;
+};
+
+/** The summary object serialized into the batch's text block. */
+export type BatchSummary = {
+	/** True only when every step that ran succeeded. */
+	ok: boolean;
+	/** How the run ended; see {@link BatchStatus}. */
+	status: BatchStatus;
+	/** Total steps requested. */
+	total: number;
+	/** Steps that ran and succeeded. */
+	completed: number;
+	/** Steps that ran and failed. */
+	failed: number;
+	/** Per-step records, in order. */
+	steps: BatchStepRecord[];
+	/** Early stops only: 0-based index the run stopped at. */
+	stopped_at_step?: number;
+	/** Early stops only: steps that never started. */
+	remaining?: number;
+	/** Early stops only: why the run stopped. */
+	error?: string;
+	/** The last minted frame id, when a step captured a screenshot. */
+	frame_id?: string;
+	/** Human context for the final image and the stop. */
+	note?: string;
+};
+
+/** The final image block of a run, when any step produced one. */
+export type BatchImage = {data: string; mimeType: string};
+
+/** The result of one batch run: the summary plus the final image. */
+export type BatchRunResult = {
+	summary: BatchSummary;
+	/** The final image block; undefined when no step captured one. */
+	image: BatchImage | undefined;
+};
+
+/** Per-step progress report handed to {@link BatchRunOptions.onProgress}. */
+export type BatchProgress = {
+	/** 0-based index of the step that just finished. */
+	index: number;
+	/** The action name that just finished. */
+	action: string;
+	/** Whether that step succeeded. */
+	ok: boolean;
+	/** Steps finished so far, the failing one included. */
+	completed: number;
+	/** Total steps in the run. */
+	total: number;
+};
+
+/**
+ * Progress sink; best-effort by contract — a throwing or rejecting sink
+ * never fails the run.
+ */
+export type BatchOnProgress = (progress: BatchProgress) => void | Promise<void>;
+
+/**
+ * The executor surface the batch needs: the structural subset of
+ * `ComputerExecutor` (execute + releaseHeldInput), so production can
+ * pass the process-wide executor while tests inject a plain fake.
+ */
+export type BatchExecutor = {
+	execute(args: ComputerActionArgs, options?: ExecuteActionOptions): Promise<CallToolResult>;
+	releaseHeldInput(): Promise<void>;
+};
+
+/** Options accepted by {@link runComputerBatch}. */
+export type BatchRunOptions = {
+	/** Ordered steps; each is forwarded to the executor verbatim. */
+	actions: readonly ComputerActionArgs[];
+	/** Stop at the first failed step (default true); false collects every error. */
+	stopOnError?: boolean | undefined;
+	/** Cancels the run between steps and queued lock acquisitions. */
+	signal?: AbortSignal | undefined;
+	/** Total millisecond budget; undefined (default) means no deadline. */
+	deadlineMs?: number | undefined;
+	/** Executor; defaults to the process-wide `getComputerExecutor()`. */
+	executor?: BatchExecutor | undefined;
+	/** Injectable clock for the deadline; defaults to `Date.now`. */
+	clock?: (() => number) | undefined;
+	/** Best-effort per-step progress sink. */
+	onProgress?: BatchOnProgress | undefined;
+};
+
+// ─── Deadline sanitisation ───────────────────────────────────────────────────
+
+/**
+ * Sanitize `COMPUTER_USE_BATCH_TIMEOUT_MS` into a whole-batch deadline:
+ * a positive finite integer of milliseconds is honoured, anything else
+ * (unset, empty, non-numeric, fractional, zero, negative, infinite)
+ * means NO deadline — a bad env value must never brick the tool.
+ */
+export function parseBatchTimeoutMs(raw: string | undefined): number | undefined {
+	const value = Number(raw);
+	return Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+// ─── Progress forwarding ─────────────────────────────────────────────────────
+
+/**
+ * Build the best-effort progress sink that forwards per-step updates to
+ * the requesting client as `notifications/progress`. The handler gates
+ * creation on `extra._meta?.progressToken`; every notification is
+ * validated through `ProgressNotificationSchema` and sent without
+ * blocking the batch, and a failed send is swallowed — progress must
+ * never fail (or stall) the run.
+ */
+export function batchProgressForwarder(
+	progressToken: string | number,
+	sendNotification: (notification: ProgressNotification) => Promise<void>,
+): BatchOnProgress {
+	return (progress) => {
+		try {
+			const notification = ProgressNotificationSchema.parse({
+				method: 'notifications/progress',
+				params: {
+					progressToken,
+					progress: progress.completed,
+					total: progress.total,
+					message: `step ${progress.index + 1}/${progress.total}: ${progress.action}${progress.ok ? '' : ' (failed)'}`,
+				},
+			});
+
+			// En iyi çaba: bildirim başarısız olsa bile batch düşmez.
+			void sendNotification(notification).catch(() => {
+				// Bir bildirim hatası asla batch'i düşürmez.
+			});
+		} catch {
+			// The schema gate rejected the payload; never fail the batch.
+		}
+	};
+}
+
+// ─── The runner ──────────────────────────────────────────────────────────────
+
+/** v1 note for a completed run whose response carries an image. */
+const FINAL_IMAGE_NOTE = 'The final screenshot is included in the response. If multiple get_screenshot/zoom actions ran, only the last image is included to keep the payload small.';
+
+/** Repo-standard error text extraction. */
+function errorMessage(err: unknown): string {
+	return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * The step's data result: its first text block parsed as JSON, falling
+ * back to the raw text when it does not parse. Undefined when the
+ * executor produced no text block. Image blocks are never included.
+ */
+function parseStepResult(result: CallToolResult): unknown {
+	const block = result.content?.find((content): content is {type: 'text'; text: string} => content.type === 'text');
+	if (block === undefined) {
+		return undefined;
+	}
+
+	try {
+		return JSON.parse(block.text) as unknown;
+	} catch {
+		return block.text;
+	}
+}
+
+/** Read a minted frame id off a parsed step result, when it carries one. */
+function frameIdOf(data: unknown): string | undefined {
+	if (typeof data !== 'object' || data === null) {
+		return undefined;
+	}
+
+	const frameId = (data as {frame_id?: unknown}).frame_id;
+	return typeof frameId === 'string' ? frameId : undefined;
+}
+
+/** The executor result's image block as the run keeps it, when it has one. */
+function findImageBlock(result: CallToolResult): BatchImage | undefined {
+	const block = result.content?.find((content): content is {type: 'image'; data: string; mimeType: string} => content.type === 'image');
+	return block === undefined ? undefined : {data: block.data, mimeType: block.mimeType};
+}
+
+/** Forward one step's progress; a failing sink never fails the run. */
+async function reportProgress(onProgress: BatchOnProgress | undefined, progress: BatchProgress): Promise<void> {
+	if (onProgress === undefined) {
+		return;
+	}
+
+	try {
+		await onProgress(progress);
+	} catch {
+		// İlerleme bildirimi en iyi çaba: batch'i asla düşürmez.
+	}
+}
+
+/**
+ * Run a batch of computer actions sequentially under cooperative stop
+ * control. Each step goes to `executor.execute(step, {signal})` — the
+ * forwarded signal cancels QUEUED lock acquisitions, while a STARTED
+ * step always finishes so held input is released by the executor's own
+ * `finally` blocks. Between steps the run control's checkpoint
+ * classifies the stop:
+ *
+ * - `completed` — every step ran (failures included when `stopOnError`
+ *   is false);
+ * - `aborted` — the host cancelled (`signal`), or a queued acquisition
+ *   was cancelled mid-run;
+ * - `deadline_exceeded` — the whole-batch budget ran out;
+ * - `stopped_on_error` — a step failed with `stopOnError` on.
+ *
+ * Every early stop first awaits `executor.releaseHeldInput()`, so no
+ * held key or mouse button outlives a cancelled sequence. The result
+ * keeps payloads small: one record per step (data only), plus the FINAL
+ * image block and the last minted `frame_id`.
+ */
+export async function runComputerBatch(options: BatchRunOptions): Promise<BatchRunResult> {
+	const {actions, stopOnError, signal, deadlineMs, clock, onProgress} = options;
+	const executor: BatchExecutor = options.executor ?? await getComputerExecutor();
+	const stopAtFirstError = stopOnError ?? true;
+
+	// Between-steps checkpoint bundle: abort signal + deadline + clock.
+	const control = createRunControl({deadlineMs, signal, clock});
+
+	const steps: BatchStepRecord[] = [];
+	let image: BatchImage | undefined;
+	let frameId: string | undefined;
+
+	const stopEarly = async (
+		status: Exclude<BatchStatus, 'completed'>,
+		stoppedAt: number,
+		remaining: number,
+		reason: unknown,
+		note: string,
+	): Promise<BatchRunResult> => {
+		// A batch must never strand held keys/buttons mid-sequence.
+		await executor.releaseHeldInput();
+		const completed = steps.filter((step) => step.ok).length;
+		return {
+			summary: {
+				ok: false,
+				status,
+				total: actions.length,
+				completed,
+				failed: steps.length - completed,
+				steps,
+				stopped_at_step: stoppedAt,
+				remaining,
+				error: errorMessage(reason),
+				...(frameId !== undefined ? {frame_id: frameId} : {}),
+				note,
+			},
+			image,
+		};
+	};
+
+	for (let index = 0; index < actions.length; index++) {
+		// Checkpoint between steps: an already-aborted signal stops
+		// before step 0; a started step is always allowed to finish.
+		try {
+			control.throwIfAborted();
+		} catch (err) {
+			const remaining = actions.length - index;
+			const deadline = err instanceof DeadlineExceededError;
+			// eslint-disable-next-line no-await-in-loop
+			const stopped = await stopEarly(
+				deadline ? 'deadline_exceeded' : 'aborted',
+				index,
+				remaining,
+				err,
+				deadline
+					? `Deadline exceeded before step ${index}: ${remaining} step(s) not executed.`
+					: `Aborted before step ${index}: ${remaining} step(s) not executed. Held keys and mouse buttons were released.`,
+			);
+			return stopped;
+		}
+
+		const step = actions[index]!;
+		let record:
+			| {index: number; action: string; ok: true; result?: unknown}
+			| {index: number; action: string; ok: false; error: string};
+		try {
+			// Sequential execution is intentional — actions must run in order.
+			// eslint-disable-next-line no-await-in-loop
+			const result = await executor.execute(step, {signal});
+
+			const data = parseStepResult(result);
+			const stepFrameId = frameIdOf(data);
+			if (stepFrameId !== undefined) {
+				frameId = stepFrameId;
+			}
+
+			const imageBlock = findImageBlock(result);
+			if (imageBlock !== undefined) {
+				image = imageBlock;
+			}
+
+			record = {
+				index,
+				action: step.action,
+				ok: true,
+				...(data !== undefined ? {result: data} : {}),
+			};
+		} catch (err) {
+			// A queued lock acquisition cancelled by the signal means the
+			// step never ran — classify the stop as an abort rather than
+			// recording a phantom failed step.
+			if (signal?.aborted === true) {
+				const remaining = actions.length - index;
+				// eslint-disable-next-line no-await-in-loop
+				const stopped = await stopEarly(
+					'aborted',
+					index,
+					remaining,
+					err,
+					`Aborted before step ${index}: ${remaining} step(s) not executed. Held keys and mouse buttons were released.`,
+				);
+				return stopped;
+			}
+
+			record = {
+				index,
+				action: step.action,
+				ok: false,
+				error: errorMessage(err),
+			};
+		}
+
+		steps.push(record);
+
+		// Best-effort per-step progress; never fails the run.
+		// eslint-disable-next-line no-await-in-loop
+		await reportProgress(onProgress, {
+			index,
+			action: step.action,
+			ok: record.ok,
+			completed: steps.length,
+			total: actions.length,
+		});
+
+		if (!record.ok && stopAtFirstError) {
+			const remaining = actions.length - index - 1;
+			// eslint-disable-next-line no-await-in-loop
+			const stopped = await stopEarly(
+				'stopped_on_error',
+				index,
+				remaining,
+				record.error,
+				`Stopped at step ${index} (action: ${step.action}). ${remaining} step(s) not executed. Set stop_on_error:false to collect all errors instead.`,
+			);
+			return stopped;
+		}
+	}
+
+	const completed = steps.filter((step) => step.ok).length;
+	const failed = steps.length - completed;
+	return {
+		summary: {
+			ok: failed === 0,
+			status: 'completed',
+			total: actions.length,
+			completed,
+			failed,
+			steps,
+			...(frameId !== undefined ? {frame_id: frameId} : {}),
+			...(image !== undefined ? {note: FINAL_IMAGE_NOTE} : {}),
+		},
+		image,
+	};
+}
+
+// ─── Tool registration ───────────────────────────────────────────────────────
+
+/**
+ * Map one SDK-validated step onto the executor's args. The zod length
+ * checks (`.length(2)` / `.length(4)`) make the tuple casts safe; the
+ * strict schema means nothing else can ride along.
+ */
+function toComputerActionArgs(step: ValidatedAction): ComputerActionArgs {
+	const mapped: ComputerActionArgs = {action: step.action};
+	if (step.coordinate !== undefined) {
+		mapped.coordinate = step.coordinate as [number, number];
+	}
+
+	if (step.text !== undefined) {
+		mapped.text = step.text;
+	}
+
+	if (step.duration !== undefined) {
+		mapped.duration = step.duration;
+	}
+
+	if (step.start_coordinate !== undefined) {
+		mapped.start_coordinate = step.start_coordinate as [number, number];
+	}
+
+	if (step.region !== undefined) {
+		mapped.region = step.region as [number, number, number, number];
+	}
+
+	if (step.display !== undefined) {
+		mapped.display = step.display;
+	}
+
+	return mapped;
+}
 
 export function registerBatch(server: McpServer): void {
 	server.registerTool(
@@ -32,108 +492,44 @@ export function registerBatch(server: McpServer): void {
 			}).strict(),
 			annotations: {readOnlyHint: false},
 		},
-		async (args) => {
+		async (args, extra) => {
 			const {actions, stop_on_error: stopOnError = true} = args as {
-				actions: z.infer<typeof actionSchema>[];
+				actions: ValidatedAction[];
 				stop_on_error?: boolean;
 			};
 
 			assertActionAllowed('computer_batch');
 
-			type StepResult = {index: number; action: string; ok: boolean; error?: string};
-			const steps: StepResult[] = [];
-			let lastImage: {data: string; mimeType: string} | undefined;
+			// Request context straight into the run: the host's abort
+			// signal becomes the between-steps checkpoint, and a progress
+			// token opts the call into per-step notifications.
+			const progressToken = extra._meta?.progressToken;
+			const onProgress = progressToken === undefined
+				? undefined
+				: batchProgressForwarder(progressToken, extra.sendNotification);
+			const deadlineMs = parseBatchTimeoutMs(process.env.COMPUTER_USE_BATCH_TIMEOUT_MS);
 
-			for (let i = 0; i < actions.length; i++) {
-				const step = actions[i]!;
-				try {
-					const execArgs: Parameters<typeof executeComputerAction>[0] = {action: step.action};
-					if (step.coordinate !== undefined) {
-						execArgs.coordinate = step.coordinate as [number, number];
-					}
+			const executor = await getComputerExecutor();
+			const run = await runComputerBatch({
+				actions: actions.map(toComputerActionArgs),
+				stopOnError,
+				signal: extra.signal,
+				deadlineMs,
+				executor,
+				onProgress,
+			});
 
-					if (step.text !== undefined) {
-						execArgs.text = step.text;
-					}
-
-					if (step.duration !== undefined) {
-						execArgs.duration = step.duration;
-					}
-
-					if (step.start_coordinate !== undefined) {
-						execArgs.start_coordinate = step.start_coordinate as [number, number];
-					}
-
-					if (step.region !== undefined) {
-						execArgs.region = step.region as [number, number, number, number];
-					}
-
-					if (step.display !== undefined) {
-						execArgs.display = step.display;
-					}
-
-					// Sequential execution is intentional — actions must run in order
-					// eslint-disable-next-line no-await-in-loop
-					const result = await executeComputerAction(execArgs);
-
-					steps.push({index: i, action: step.action, ok: true});
-
-					// Son ekran görüntüsünü sakla; birden fazla varsa sadece en son tutulur
-					const imgContent = result.content?.find((c): c is {type: 'image'; data: string; mimeType: string} => c.type === 'image');
-					if (imgContent) {
-						lastImage = {data: imgContent.data, mimeType: imgContent.mimeType};
-					}
-				} catch (err) {
-					const errorMsg = err instanceof Error ? err.message : String(err);
-					steps.push({
-						index: i, action: step.action, ok: false, error: errorMsg,
-					});
-
-					if (stopOnError) {
-						// Hata sonrası duruyoruz; kaçan adım sayısını da raporla
-						const remaining = actions.length - i - 1;
-						const content: CallToolResult['content'] = [
-							{
-								type: 'text',
-								text: JSON.stringify({
-									ok: false,
-									stopped_at_step: i,
-									error: errorMsg,
-									steps,
-									total: actions.length,
-									completed: i,
-									remaining,
-									note: `Stopped at step ${i} (action: ${step.action}). ${remaining} step(s) not executed. Set stop_on_error:false to collect all errors instead.`,
-								}, null, 2),
-							},
-						];
-						if (lastImage) {
-							content.push({type: 'image', data: lastImage.data, mimeType: lastImage.mimeType});
-						}
-
-						return {content};
-					}
-				}
+			const content: CallToolResult['content'] = [{type: 'text', text: JSON.stringify(run.summary, null, 2)}];
+			if (run.image !== undefined) {
+				content.push({type: 'image', data: run.image.data, mimeType: run.image.mimeType});
 			}
 
-			const allOk = steps.every((s) => s.ok);
-			const failedCount = steps.filter((s) => !s.ok).length;
-
-			const summaryText = JSON.stringify({
-				ok: allOk,
-				total: actions.length,
-				completed: steps.filter((s) => s.ok).length,
-				failed: failedCount,
-				steps,
-				...(lastImage ? {note: 'The final screenshot is included in the response. If multiple get_screenshot/zoom actions ran, only the last image is included to keep the payload small.'} : {}),
-			}, null, 2);
-
-			const content: CallToolResult['content'] = [{type: 'text', text: summaryText}];
-			if (lastImage) {
-				content.push({type: 'image', data: lastImage.data, mimeType: lastImage.mimeType});
+			// v1 parity: the batch-level allowed audit lands only when the
+			// whole sequence ran; every step audited itself in the executor.
+			if (run.summary.status === 'completed') {
+				auditLog({tool: 'computer_batch', outcome: 'allowed', detail: `${actions.length} actions`});
 			}
 
-			auditLog({tool: 'computer_batch', outcome: 'allowed', detail: `${actions.length} actions`});
 			return {content};
 		},
 	);

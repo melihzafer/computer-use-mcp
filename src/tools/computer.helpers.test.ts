@@ -1,4 +1,6 @@
 import {describe, it, expect} from 'vitest';
+import sharp from 'sharp';
+import type {CallToolResult, ProgressNotification} from '@modelcontextprotocol/sdk/types.js';
 import {
 	getSizeToApiScale,
 	parseScrollText,
@@ -12,8 +14,41 @@ import {
 	PNG_ENCODE_OPTIONS,
 	CAPTURE_PS_SCRIPT,
 	API_MAX_LONG_EDGE,
+	buildCrosshairOverlaySvg,
+	cropRawBgra,
+	dpiFromScale,
+	fingerprintDisplayLayout,
+	hasActiveWindowTitle,
+	hasCursorPosition,
+	hasKeyHold,
+	parseKeyCombo,
+	CROSSHAIR_ARM_PX,
+	CROSSHAIR_COLOR,
+	CROSSHAIR_STROKE_PX,
+	DPI_LOGICAL_BASELINE,
 } from './computer.helpers.js';
 import {PS_JSON_BEGIN, PS_JSON_END} from '../platform/win/ps.js';
+import {DeadlineExceededError, createRunControl} from '../core/stepRunner.js';
+import {FrameStore} from '../core/session.js';
+import {InputLock, type RunExclusiveOptions} from '../core/inputLock.js';
+import {computePresetSize} from '../core/imagePipeline.js';
+import {frameFingerprint} from '../core/screenspace.js';
+import {FakeBackend} from '../platform/fake/backend.js';
+import type {
+	CaptureOptions, CaptureResult, DisplayInfo, MouseButton, PlatformPoint,
+} from '../platform/backend.js';
+import {
+	batchProgressForwarder,
+	runComputerBatch,
+	type BatchExecutor,
+	type BatchOnProgress,
+	type BatchStepRecord,
+} from './batch.js';
+import {
+	ComputerExecutor,
+	type ComputerActionArgs,
+	type ComputerExecutorDeps,
+} from './computer.execute.js';
 
 describe('getSizeToApiScale', () => {
 	it('returns 1 for small images', () => {
@@ -374,5 +409,1064 @@ describe('CAPTURE_PS_SCRIPT (multi-monitor capture script)', () => {
 	it('frames its JSON output with the runner sentinels', () => {
 		expect(CAPTURE_PS_SCRIPT).toContain(`Write-Output '${PS_JSON_BEGIN}'`);
 		expect(CAPTURE_PS_SCRIPT).toContain(`Write-Output '${PS_JSON_END}'`);
+	});
+});
+
+// ─── M3.5: run control, pure helpers, executor, batch ──────────────────────────
+
+describe('createRunControl (RunControl)', () => {
+	it('expires immediately when the budget is already spent (deadlineMs 0)', () => {
+		const control = createRunControl({deadlineMs: 0, clock: () => 5_000});
+		expect(control.deadlineAt).toBe(5_000);
+		expect(control.expired()).toBe(true);
+		expect(control.remainingMs()).toBe(0);
+		expect(() => {
+			control.throwIfAborted();
+		}).toThrow(DeadlineExceededError);
+	});
+
+	it('throws DeadlineExceededError once the injected clock passes the budget', () => {
+		let now = 1_000;
+		const control = createRunControl({deadlineMs: 500, clock: () => now});
+		expect(control.startedAt).toBe(1_000);
+		expect(control.deadlineAt).toBe(1_500);
+		expect(control.remainingMs()).toBe(500);
+
+		now = 1_499;
+		expect(control.expired()).toBe(false);
+		expect(() => {
+			control.throwIfAborted();
+		}).not.toThrow();
+
+		now = 1_500;
+		expect(control.expired()).toBe(true);
+		expect(control.remainingMs()).toBe(0);
+
+		let thrown: unknown;
+		try {
+			control.throwIfAborted();
+			expect.fail('should have thrown');
+		} catch (error) {
+			thrown = error;
+		}
+
+		expect(thrown).toBeInstanceOf(DeadlineExceededError);
+		if (thrown instanceof DeadlineExceededError) {
+			expect(thrown.budgetMs).toBe(500);
+			expect(thrown.elapsedMs).toBe(500);
+			expect(thrown.message).toContain('500 ms were budgeted');
+		}
+
+		// the budget never reports negative once the clock runs past it
+		now = 9_999;
+		expect(control.remainingMs()).toBe(0);
+	});
+
+	it('rethrows the abort reason verbatim, distinguishable from a deadline stop', () => {
+		const controller = new AbortController();
+		const reason = new Error('host cancelled');
+		controller.abort(reason);
+		const control = createRunControl({signal: controller.signal, clock: () => 0});
+
+		let thrown: unknown;
+		try {
+			control.throwIfAborted();
+			expect.fail('should have thrown');
+		} catch (error) {
+			thrown = error;
+		}
+
+		expect(thrown).toBe(reason);
+		expect(thrown).not.toBeInstanceOf(DeadlineExceededError);
+	});
+
+	it('falls back to a defensive reason when the host aborted without one', () => {
+		const controller = new AbortController();
+		controller.abort();
+		const control = createRunControl({signal: controller.signal});
+		expect(() => {
+			control.throwIfAborted();
+		}).toThrow(/aborted/i);
+	});
+
+	it('gives the abort reason precedence over an expired deadline', () => {
+		const controller = new AbortController();
+		controller.abort(new Error('host cancelled'));
+		const control = createRunControl({deadlineMs: 0, signal: controller.signal, clock: () => 10});
+		expect(() => {
+			control.throwIfAborted();
+		}).toThrow('host cancelled');
+		expect(() => {
+			control.throwIfAborted();
+		}).not.toThrow(DeadlineExceededError);
+	});
+
+	it('has no deadline by default and never expires', () => {
+		const control = createRunControl({clock: () => 42});
+		expect(control.signal).toBeUndefined();
+		expect(control.startedAt).toBe(42);
+		expect(control.deadlineAt).toBeUndefined();
+		expect(control.remainingMs()).toBe(Number.POSITIVE_INFINITY);
+		expect(control.expired()).toBe(false);
+		expect(() => {
+			control.throwIfAborted();
+		}).not.toThrow();
+	});
+
+	it('rejects a degenerate deadline with TypeError (zero is valid)', () => {
+		expect(() => createRunControl({deadlineMs: -1})).toThrow(TypeError);
+		expect(() => createRunControl({deadlineMs: Number.NaN})).toThrow(TypeError);
+		expect(() => createRunControl({deadlineMs: Number.POSITIVE_INFINITY})).toThrow(TypeError);
+		expect(() => createRunControl({deadlineMs: 0})).not.toThrow();
+	});
+});
+
+describe('parseKeyCombo', () => {
+	it('splits a multi-key combo into lowercase parts', () => {
+		expect(parseKeyCombo('ctrl+shift+t')).toEqual(['ctrl', 'shift', 't']);
+		expect(parseKeyCombo('Ctrl+Shift+T')).toEqual(['ctrl', 'shift', 't']);
+		expect(parseKeyCombo('ALT+TAB')).toEqual(['alt', 'tab']);
+	});
+
+	it('returns a single lowercase key for a lone key name', () => {
+		expect(parseKeyCombo('Return')).toEqual(['return']);
+		expect(parseKeyCombo(' plus ')).toEqual(['plus']);
+	});
+
+	it('trims whitespace around parts and the whole combo', () => {
+		expect(parseKeyCombo(' ctrl + shift + t ')).toEqual(['ctrl', 'shift', 't']);
+	});
+
+	it('throws on empty input', () => {
+		expect(() => parseKeyCombo('')).toThrow(/key combo is required/i);
+		expect(() => parseKeyCombo('   ')).toThrow(/key combo is required/i);
+	});
+
+	it('throws on an empty part between separators', () => {
+		expect(() => parseKeyCombo('ctrl++s')).toThrow(/empty key name/i);
+		expect(() => parseKeyCombo('+alt')).toThrow(/empty key name/i);
+		expect(() => parseKeyCombo('shift+')).toThrow(/empty key name/i);
+	});
+});
+
+describe('cropRawBgra', () => {
+	/** A 4-byte-per-pixel grid whose pixels encode their own (x, y). */
+	function bgraGrid(width: number, height: number): Buffer {
+		const data = Buffer.alloc(width * height * 4);
+		for (let y = 0; y < height; y += 1) {
+			for (let x = 0; x < width; x += 1) {
+				const offset = ((y * width) + x) * 4;
+				data[offset] = x; // B: the column
+				data[offset + 1] = y; // G: the row
+				data[offset + 2] = 7; // R: constant
+				data[offset + 3] = 255; // A
+			}
+		}
+
+		return data;
+	}
+
+	it('crops a region honouring the source row stride', () => {
+		const source = bgraGrid(4, 3);
+		const crop = cropRawBgra(source, {width: 4, height: 3}, {
+			x: 1, y: 1, width: 2, height: 2,
+		});
+		expect(crop.width).toBe(2);
+		expect(crop.height).toBe(2);
+		expect(crop.data).toHaveLength(2 * 2 * 4);
+		// every output pixel is the source pixel at the same logical spot — a
+		// naive contiguous slice would smuggle in the skipped row tails
+		expect([...crop.data.subarray(0, 4)]).toEqual([1, 1, 7, 255]); // source (1,1)
+		expect([...crop.data.subarray(4, 8)]).toEqual([2, 1, 7, 255]); // source (2,1)
+		expect([...crop.data.subarray(8, 12)]).toEqual([1, 2, 7, 255]); // source (1,2)
+		expect([...crop.data.subarray(12, 16)]).toEqual([2, 2, 7, 255]); // source (2,2)
+	});
+
+	it('returns the identical bytes for a full-frame crop', () => {
+		const source = bgraGrid(3, 2);
+		const crop = cropRawBgra(source, {width: 3, height: 2}, {
+			x: 0, y: 0, width: 3, height: 2,
+		});
+		expect(crop.data.equals(source)).toBe(true);
+	});
+
+	it('accepts a one-pixel crop at the far corner', () => {
+		const source = bgraGrid(4, 3);
+		const crop = cropRawBgra(source, {width: 4, height: 3}, {
+			x: 3, y: 2, width: 1, height: 1,
+		});
+		expect([...crop.data]).toEqual([3, 2, 7, 255]);
+	});
+
+	it('throws when the buffer length does not match 4 bytes per pixel', () => {
+		const threeChannel = Buffer.alloc(4 * 3 * 3); // wrong channel count
+		expect(() => cropRawBgra(threeChannel, {width: 4, height: 3}, {
+			x: 0, y: 0, width: 1, height: 1,
+		})).toThrow(/needs exactly 48 bytes/);
+	});
+
+	it('throws on out-of-bounds or degenerate regions', () => {
+		const source = bgraGrid(4, 3);
+		expect(() => cropRawBgra(source, {width: 4, height: 3}, {
+			x: 3, y: 0, width: 2, height: 1,
+		})).toThrow(/outside the 4x3 capture bounds/);
+		expect(() => cropRawBgra(source, {width: 4, height: 3}, {
+			x: -1, y: 0, width: 1, height: 1,
+		})).toThrow(/outside the 4x3 capture bounds/);
+		expect(() => cropRawBgra(source, {width: 4, height: 3}, {
+			x: 0, y: 2, width: 1, height: 2,
+		})).toThrow(/outside the 4x3 capture bounds/);
+		expect(() => cropRawBgra(source, {width: 4, height: 3}, {
+			x: 0, y: 0, width: 0, height: 1,
+		})).toThrow(/outside the 4x3 capture bounds/);
+	});
+
+	it('throws on non-integer regions and degenerate source dimensions', () => {
+		const source = bgraGrid(4, 3);
+		expect(() => cropRawBgra(source, {width: 4, height: 3}, {
+			x: 0.5, y: 0, width: 1, height: 1,
+		})).toThrow(/integer coordinates/);
+		expect(() => cropRawBgra(source, {width: 0, height: 3}, {
+			x: 0, y: 0, width: 1, height: 1,
+		})).toThrow(/positive integers/);
+	});
+
+	it('throws when handed a non-Buffer', () => {
+		expect(() => cropRawBgra('not a buffer' as unknown as Buffer, {width: 1, height: 1}, {
+			x: 0, y: 0, width: 1, height: 1,
+		})).toThrow(/expects a raw pixel Buffer/);
+	});
+});
+
+describe('buildCrosshairOverlaySvg', () => {
+	it('draws one horizontal and one vertical arm crossing at the point', () => {
+		const svg = buildCrosshairOverlaySvg(40, 30, 100, 80);
+		expect(svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80" viewBox="0 0 100 80">')).toBe(true);
+		expect(svg.endsWith('</svg>')).toBe(true);
+		const horizontal = `<line x1="${40 - CROSSHAIR_ARM_PX}" y1="30" x2="${40 + CROSSHAIR_ARM_PX}" y2="30" `
+			+ `stroke="${CROSSHAIR_COLOR}" stroke-width="${CROSSHAIR_STROKE_PX}"/>`;
+		const vertical = `<line x1="40" y1="${30 - CROSSHAIR_ARM_PX}" x2="40" y2="${30 + CROSSHAIR_ARM_PX}" `
+			+ `stroke="${CROSSHAIR_COLOR}" stroke-width="${CROSSHAIR_STROKE_PX}"/>`;
+		expect(svg).toContain(horizontal);
+		expect(svg).toContain(vertical);
+	});
+
+	it('clamps the point into the image so an off-frame cursor still draws', () => {
+		const svg = buildCrosshairOverlaySvg(-50, 900, 100, 80);
+		expect(svg).toContain(`x1="${-CROSSHAIR_ARM_PX}" y1="79"`);
+		expect(svg).toContain(`y1="${79 - CROSSHAIR_ARM_PX}"`);
+	});
+
+	it('rejects non-finite points and non-positive dimensions', () => {
+		expect(() => buildCrosshairOverlaySvg(Number.NaN, 10, 100, 80)).toThrow(/finite numbers/);
+		expect(() => buildCrosshairOverlaySvg(10, Number.POSITIVE_INFINITY, 100, 80)).toThrow(/finite numbers/);
+		expect(() => buildCrosshairOverlaySvg(10, 10, 0, 80)).toThrow(/positive integers/);
+		expect(() => buildCrosshairOverlaySvg(10, 10, 100.5, 80)).toThrow(/positive integers/);
+	});
+});
+
+describe('dpiFromScale', () => {
+	it('derives Windows dpi as 96 x display scale', () => {
+		expect(dpiFromScale(1)).toBe(96);
+		expect(dpiFromScale(1.25)).toBe(120);
+		expect(dpiFromScale(1.5)).toBe(144);
+		expect(dpiFromScale(2)).toBe(192);
+		expect(dpiFromScale(1.25)).toBe(DPI_LOGICAL_BASELINE * 1.25);
+	});
+
+	it('throws on non-finite or non-positive scales', () => {
+		expect(() => dpiFromScale(0)).toThrow(/greater than zero/);
+		expect(() => dpiFromScale(-1.5)).toThrow(/greater than zero/);
+		expect(() => dpiFromScale(Number.NaN)).toThrow(/greater than zero/);
+		expect(() => dpiFromScale(Number.POSITIVE_INFINITY)).toThrow(/greater than zero/);
+	});
+});
+
+describe('backend capability guards (fail-closed)', () => {
+	it('hasCursorPosition accepts only a callable getCursorPosition', () => {
+		expect(hasCursorPosition({
+			async getCursorPosition() {
+				return {x: 1, y: 2};
+			},
+		})).toBe(true);
+		expect(hasCursorPosition({getCursorPosition: 'yes'})).toBe(false);
+		expect(hasCursorPosition({})).toBe(false);
+		expect(hasCursorPosition(null)).toBe(false);
+		expect(hasCursorPosition(undefined)).toBe(false);
+		expect(hasCursorPosition(42)).toBe(false);
+	});
+
+	it('hasActiveWindowTitle accepts only a callable getActiveWindowTitle', () => {
+		expect(hasActiveWindowTitle({
+			async getActiveWindowTitle() {
+				return 'title';
+			},
+		})).toBe(true);
+		expect(hasActiveWindowTitle({getActiveWindowTitle: true})).toBe(false);
+		expect(hasActiveWindowTitle({})).toBe(false);
+		expect(hasActiveWindowTitle(null)).toBe(false);
+	});
+
+	it('hasKeyHold requires BOTH keyDown and keyUp to be callable', () => {
+		expect(hasKeyHold({
+			async keyDown() {/* present */},
+			async keyUp() {/* present */},
+		})).toBe(true);
+		expect(hasKeyHold({async keyDown() {/* present */}})).toBe(false);
+		expect(hasKeyHold({async keyUp() {/* present */}})).toBe(false);
+		expect(hasKeyHold({keyDown: 'x', async keyUp() {/* present */}})).toBe(false);
+		expect(hasKeyHold(null)).toBe(false);
+	});
+});
+
+describe('fingerprintDisplayLayout', () => {
+	const primary = {
+		id: 0, name: 'Display 0', x: 0, y: 0, width: 1920, height: 1080, scale: 1, primary: true,
+	};
+	const secondary = {
+		id: 1, name: 'Display 1', x: -2400, y: 0, width: 2400, height: 1350, scale: 1.25, primary: false,
+	};
+
+	it('is enumeration-order independent and deterministic', () => {
+		const one = fingerprintDisplayLayout([primary, secondary]);
+		const other = fingerprintDisplayLayout([secondary, primary]);
+		expect(one).toBe(other);
+		expect(one).toMatch(/^[0-9a-f]{8}$/);
+		expect(fingerprintDisplayLayout([primary, secondary])).toBe(one);
+	});
+
+	it('hashes LOGICAL extents (physical/scale) with the scale alongside', () => {
+		// 2400x1350 @1.25 is logical 1920x1080 — the extent a frame fingerprint
+		// sees — while the 1.25 scale stays in the hash and keeps a scaled tile
+		// distinct from an unscaled 1920x1080 one.
+		const scaled = fingerprintDisplayLayout([secondary]);
+		const logical = frameFingerprint([{
+			displayId: '1',
+			origin: {x: -2400, y: 0},
+			size: {width: 1920, height: 1080},
+			scale: 1.25,
+		}]);
+		expect(scaled).toBe(logical);
+		const unscaled = fingerprintDisplayLayout([{
+			...secondary, width: 1920, height: 1080, scale: 1,
+		}]);
+		expect(scaled).not.toBe(unscaled);
+	});
+
+	it('changes when a display moves, resizes, changes scale or disappears', () => {
+		const secondaryHash = fingerprintDisplayLayout([secondary]);
+		expect(fingerprintDisplayLayout([{...secondary, x: -1920}])).not.toBe(secondaryHash);
+		expect(fingerprintDisplayLayout([{...secondary, width: 2560, height: 1440}])).not.toBe(secondaryHash);
+		expect(fingerprintDisplayLayout([{...secondary, scale: 1.5}])).not.toBe(secondaryHash);
+		expect(fingerprintDisplayLayout([primary])).not.toBe(fingerprintDisplayLayout([primary, secondary]));
+	});
+});
+
+// ─── Fake backend: real-sized solid-fill BGRA + input augmentation ────────────
+
+const DUAL_PRIMARY: DisplayInfo = {
+	id: 0, name: 'Display 0', x: 0, y: 0, width: 1920, height: 1080, scale: 1, primary: true,
+};
+const DUAL_SECONDARY: DisplayInfo = {
+	id: 1, name: 'Display 1', x: -2400, y: 0, width: 2400, height: 1350, scale: 1.25, primary: false,
+};
+
+/**
+ * FakeBackend subclass returning REAL-sized solid-fill BGRA captures (the
+ * grid encodeCapture consumes), plus the M3.5 augmentation capabilities:
+ * cursor position, held keys, and click failure injection.
+ */
+class FakeBgraBackend extends FakeBackend {
+	/** Every click() throws while this is set (failure injection). */
+	clickFailure: Error | undefined;
+	/** When set, the next typeText() first awaits this promise (lock gating). */
+	typeGate: Promise<void> | undefined;
+
+	readonly keyDownCalls: string[][] = [];
+	readonly keyUpCalls: string[][] = [];
+	readonly captureCalls: {displayId: number | undefined}[] = [];
+	listDisplaysCalls = 0;
+
+	/** Solid BGRA fill of upcoming captures (B, G, R, A byte order). */
+	private fill: [number, number, number, number] = [0, 0, 255, 255];
+	private fillVersion = 0;
+	private readonly bufferCache = new Map<string, Buffer>();
+	private cursor: PlatformPoint = {x: 0, y: 0};
+
+	setFill(fill: [number, number, number, number]): void {
+		this.fill = fill;
+		this.fillVersion += 1;
+	}
+
+	override async listDisplays(): Promise<DisplayInfo[]> {
+		this.listDisplaysCalls += 1;
+		return [DUAL_PRIMARY, DUAL_SECONDARY].map((item) => ({...item}));
+	}
+
+	override async capture(options: CaptureOptions = {}): Promise<CaptureResult> {
+		const displayId = options.displayId ?? DUAL_PRIMARY.id;
+		const display = [DUAL_PRIMARY, DUAL_SECONDARY].find((item) => item.id === displayId);
+		if (display === undefined) {
+			throw new Error(`FakeBgraBackend has no display with id ${displayId}.`);
+		}
+
+		this.captureCalls.push({displayId});
+		return {
+			data: this.solidBuffer(display),
+			width: display.width,
+			height: display.height,
+			origin: {x: display.x, y: display.y},
+			scale: display.scale,
+			displayId: display.id,
+		};
+	}
+
+	override async move(x: number, y: number): Promise<void> {
+		this.cursor = {x, y};
+		await super.move(x, y);
+	}
+
+	override async click(button?: MouseButton): Promise<void> {
+		if (this.clickFailure !== undefined) {
+			throw this.clickFailure;
+		}
+
+		await super.click(button);
+	}
+
+	override async typeText(text: string): Promise<void> {
+		await super.typeText(text);
+		if (this.typeGate !== undefined) {
+			await this.typeGate;
+		}
+	}
+
+	async getCursorPosition(): Promise<PlatformPoint> {
+		return {...this.cursor};
+	}
+
+	async keyDown(keys: string[]): Promise<void> {
+		this.keyDownCalls.push([...keys]);
+	}
+
+	async keyUp(keys: string[]): Promise<void> {
+		this.keyUpCalls.push([...keys]);
+	}
+
+	/** Solid BGRA buffer for one display, cached per fill version. */
+	private solidBuffer(display: DisplayInfo): Buffer {
+		const key = `${display.id}|${this.fillVersion}`;
+		const cached = this.bufferCache.get(key);
+		if (cached !== undefined) {
+			return cached;
+		}
+
+		const [blue, green, red, alpha] = this.fill;
+		const rowBytes = display.width * 4;
+		const row = Buffer.alloc(rowBytes);
+		for (let x = 0; x < display.width; x += 1) {
+			const offset = x * 4;
+			row[offset] = blue;
+			row[offset + 1] = green;
+			row[offset + 2] = red;
+			row[offset + 3] = alpha;
+		}
+
+		const data = Buffer.alloc(rowBytes * display.height);
+		for (let y = 0; y < display.height; y += 1) {
+			row.copy(data, y * rowBytes);
+		}
+
+		this.bufferCache.set(key, data);
+		return data;
+	}
+}
+
+/** InputLock subclass tracing when tasks actually enter and exit the lock. */
+class TracingLock extends InputLock {
+	readonly events: string[] = [];
+
+	override async runExclusive<T>(task: () => T | Promise<T>, options: RunExclusiveOptions = {}): Promise<T> {
+		return super.runExclusive(async () => {
+			this.events.push('enter');
+			try {
+				return await task();
+			} finally {
+				this.events.push('exit');
+			}
+		}, options);
+	}
+}
+
+type Deferred = {promise: Promise<void>; resolve: () => void};
+
+function deferred(): Deferred {
+	let resolve!: () => void;
+	const promise = new Promise<void>((res) => {
+		resolve = res;
+	});
+	return {promise, resolve};
+}
+
+/** Drain microtask turns so queued lock continuations get a chance to run. */
+async function flush(turns = 8): Promise<void> {
+	for (let turn = 0; turn < turns; turn += 1) {
+		// eslint-disable-next-line no-await-in-loop
+		await Promise.resolve();
+	}
+}
+
+const TEST_CLOCK_MS = 1_729_000_000_000;
+
+/** Injectable wait: tests never sleep on real timers. */
+const noopSleep = async (): Promise<void> => {
+	// The injected clock defines "now"; nothing should ever actually wait.
+};
+
+/** An executor over the BGRA fake with deterministic injectables. */
+function makeExecutor(backend: FakeBgraBackend, overrides: Partial<ComputerExecutorDeps> = {}): ComputerExecutor {
+	return new ComputerExecutor({
+		backend,
+		frameStore: new FrameStore(),
+		env: {},
+		platform: 'win32',
+		clock: () => TEST_CLOCK_MS,
+		sleep: noopSleep,
+		...overrides,
+	});
+}
+
+/** The first text block of a tool result, parsed as JSON. */
+function firstTextJson(result: CallToolResult): Record<string, unknown> {
+	const block = result.content?.find((item): item is {type: 'text'; text: string} => item.type === 'text');
+	if (block === undefined) {
+		throw new Error('executor result carried no text block');
+	}
+
+	return JSON.parse(block.text) as Record<string, unknown>;
+}
+
+describe('ComputerExecutor (M3.5 data flow)', () => {
+	it('serializes concurrent input actions through the injected lock', async () => {
+		const backend = new FakeBgraBackend();
+		const gate = deferred();
+		backend.typeGate = gate.promise;
+		const lock = new TracingLock();
+		const executor = makeExecutor(backend, {lock});
+
+		const first = executor.execute({action: 'type', text: 'first'});
+		const second = executor.execute({action: 'key', text: 'Return'});
+		await flush();
+
+		// only the first action is inside the lock; the second is queued
+		expect(lock.events).toEqual(['enter']);
+		expect(lock.pendingCount).toBe(1);
+		expect(backend.getCalls().map((call) => call.method)).toEqual(['typeText']);
+
+		gate.resolve();
+		await Promise.all([first, second]);
+
+		// strict enter/exit alternation: no two tasks ever overlapped
+		expect(lock.events).toEqual(['enter', 'exit', 'enter', 'exit']);
+		expect(backend.getCalls().map((call) => call.method)).toEqual(['typeText', 'pressKey']);
+		expect(backend.getCalls().at(1)?.args).toEqual([['return']]);
+	}, 30_000);
+
+	it('mints one frame per screenshot and reports its id/scale/size', {timeout: 30_000}, async () => {
+		const backend = new FakeBgraBackend();
+		const frameStore = new FrameStore();
+		const executor = makeExecutor(backend, {frameStore});
+
+		const result = await executor.execute({action: 'get_screenshot'});
+		const meta = firstTextJson(result);
+
+		// primary capture is 1920x1080@1; the encode preset decides the size
+		const target = computePresetSize(1920, 1080, 'max');
+		expect(meta.image_width).toBe(target.width);
+		expect(meta.image_height).toBe(target.height);
+		expect(meta.scale).toBe(target.width / 1920);
+		expect(backend.captureCalls).toEqual([{displayId: 0}]);
+
+		// the reported frame_id resolves to the minted frame in the injected store
+		expect(frameStore.size()).toBe(1);
+		const frame = frameStore.getFrame(String(meta.frame_id));
+		expect(frame).toBeDefined();
+		if (frame !== undefined) {
+			expect(frame.displayId).toBe('0');
+			expect(frame.origin).toEqual({x: 0, y: 0});
+			expect(frame.size).toEqual({width: target.width, height: target.height});
+			expect(frame.scale).toBe(target.width / 1920);
+			expect(frame.dpi).toBe(DPI_LOGICAL_BASELINE);
+			expect(frame.capturedAt).toBe(TEST_CLOCK_MS);
+			expect(frame.layoutHash).toBe(fingerprintDisplayLayout(await backend.listDisplays()));
+		}
+
+		// the image block is a true-colour PNG of the encoded size
+		const imageBlock = result.content?.find((item): item is {type: 'image'; data: string; mimeType: string} => item.type === 'image');
+		expect(imageBlock?.mimeType).toBe('image/png');
+		const decoded = await sharp(Buffer.from(imageBlock!.data, 'base64')).metadata();
+		expect(decoded.width).toBe(target.width);
+		expect(decoded.height).toBe(target.height);
+	});
+
+	it('maps display-parametrised clicks through a negative-origin 125% frame', {timeout: 30_000}, async () => {
+		const backend = new FakeBgraBackend();
+		const executor = makeExecutor(backend);
+
+		// screenshot of the secondary display first: 2400x1350 @1.25 at (-2400, 0)
+		const shot = await executor.execute({action: 'get_screenshot', display: 1});
+		const shotMeta = firstTextJson(shot);
+		const target = computePresetSize(2400, 1350, 'max');
+		expect(shotMeta.image_width).toBe(target.width);
+		expect(shotMeta.image_height).toBe(target.height);
+		expect(shotMeta.note).toContain('display 1');
+		expect(backend.captureCalls).toEqual([{displayId: 1}]);
+
+		await executor.execute({action: 'left_click', coordinate: [400, 300], display: 1});
+
+		// image -> desktop through the frame (origin + point/scale), then
+		// desktop -> the 125% input grid, rounded once at the input step
+		const frameScale = target.width / 2400; // mintFrame: encoded.width / capture.width
+		const expectedX = Math.round((-2400 + (400 / frameScale)) / 1.25);
+		const expectedY = Math.round((0 + (300 / frameScale)) / 1.25);
+		const calls = backend.getCalls();
+		expect(calls.map((call) => call.method)).toEqual(['move', 'click']);
+		expect(calls.at(0)?.args).toEqual([expectedX, expectedY]);
+		expect(calls.at(1)?.args).toEqual(['left']);
+	});
+
+	it('releases a held modifier exactly once when the click fails', async () => {
+		const backend = new FakeBgraBackend();
+		backend.clickFailure = new Error('injected click failure');
+		const executor = makeExecutor(backend);
+
+		await expect(executor.execute({action: 'left_click', text: 'shift'})).rejects.toThrow('injected click failure');
+
+		// the combo was held for the click and released by the failure path
+		expect(backend.keyDownCalls).toEqual([['shift']]);
+		expect(backend.keyUpCalls).toEqual([['shift']]);
+
+		// the executor holds nothing afterwards: a cleanup pass is a no-op
+		await executor.releaseHeldInput();
+		expect(backend.keyUpCalls).toEqual([['shift']]);
+		expect(backend.getCalls().filter((call) => call.method === 'up')).toEqual([]);
+		expect(backend.getHeldButtons()).toEqual([]);
+	});
+
+	it('maps type/key/scroll actions onto backend calls in order', {timeout: 30_000}, async () => {
+		const backend = new FakeBgraBackend();
+		const executor = makeExecutor(backend);
+
+		// a screenshot first: the scroll coordinate refers to that frame
+		await executor.execute({action: 'get_screenshot'});
+		await executor.execute({action: 'type', text: 'hello world'});
+		await executor.execute({action: 'key', text: 'Ctrl+Shift+T'});
+		await executor.execute({action: 'scroll', coordinate: [100, 50], text: 'down:300'});
+
+		const calls = backend.getCalls();
+		expect(calls.map((call) => call.method)).toEqual(['typeText', 'pressKey', 'move', 'scroll']);
+		expect(calls.at(0)?.args).toEqual(['hello world']);
+		expect(calls.at(1)?.args).toEqual([['ctrl', 'shift', 't']]);
+
+		// the scroll moves through the screenshot frame, then ticks on win32:
+		// 300 px normalizes to Math.max(1, round(300 / 100)) = 3
+		const target = computePresetSize(1920, 1080, 'max');
+		const frameScale = target.width / 1920;
+		expect(calls.at(2)?.args).toEqual([Math.round(100 / frameScale), Math.round(50 / frameScale)]);
+		expect(calls.at(3)?.args).toEqual(['down', 3]);
+	});
+
+	it('stops at the e-stop checkpoint before any backend call', async () => {
+		const backend = new FakeBgraBackend();
+		const executor = makeExecutor(backend, {
+			eStopCheckpoint() {
+				throw new Error('e-stop engaged');
+			},
+		});
+
+		await expect(executor.execute({action: 'type', text: 'x'})).rejects.toThrow('e-stop engaged');
+		await expect(executor.execute({action: 'get_screenshot'})).rejects.toThrow('e-stop engaged');
+
+		expect(backend.getCalls()).toEqual([]);
+		expect(backend.captureCalls).toEqual([]);
+		expect(backend.listDisplaysCalls).toBe(0);
+	});
+});
+
+// ─── Batch runner ──────────────────────────────────────────────────────────────
+
+type FakeBatchExecutor = BatchExecutor & {
+	/** Args of every dispatched step, in order. */
+	calls: ComputerActionArgs[];
+	/** How many times releaseHeldInput ran (the early-stop cleanup). */
+	released: number;
+};
+
+/** Minimal structural executor whose steps and cleanups are recorded. */
+function fakeBatchExecutor(impl: (args: ComputerActionArgs) => CallToolResult | Promise<CallToolResult>): FakeBatchExecutor {
+	const calls: ComputerActionArgs[] = [];
+	const executor: FakeBatchExecutor = {
+		calls,
+		released: 0,
+		async execute(args: ComputerActionArgs): Promise<CallToolResult> {
+			calls.push({...args});
+			return impl(args);
+		},
+		async releaseHeldInput(): Promise<void> {
+			executor.released += 1;
+		},
+	};
+	return executor;
+}
+
+function jsonOk(): CallToolResult {
+	return {content: [{type: 'text', text: JSON.stringify({ok: true})}]};
+}
+
+/** The frame id a step record carries, when it parsed one. */
+function stepFrameId(step: BatchStepRecord | undefined): string | undefined {
+	if (step?.ok !== true) {
+		return undefined;
+	}
+
+	const result = step.result as {frame_id?: unknown} | undefined;
+	return typeof result?.frame_id === 'string' ? result.frame_id : undefined;
+}
+
+describe('runComputerBatch (M3.5)', () => {
+	it('keeps only the final image and the last step frame id (two screenshots)', {timeout: 60_000}, async () => {
+		const backend = new FakeBgraBackend();
+		const executor = makeExecutor(backend);
+		const controller = {abortedOnce: false};
+
+		const run = await runComputerBatch({
+			actions: [{action: 'get_screenshot'}, {action: 'get_screenshot'}],
+			executor,
+			onProgress(progress) {
+				if (progress.index === 0 && !controller.abortedOnce) {
+					controller.abortedOnce = true;
+					// repaint before the second capture so the images differ
+					backend.setFill([255, 0, 0, 255]); // solid blue in BGRA bytes
+				}
+			},
+		});
+
+		expect(run.summary.status).toBe('completed');
+		expect(run.summary.ok).toBe(true);
+		expect(run.summary.total).toBe(2);
+		expect(run.summary.completed).toBe(2);
+		expect(run.summary.steps).toHaveLength(2);
+
+		// ONE image block, and it is the SECOND capture: decode a centre pixel
+		// of the final PNG and it must carry the second fill, not the first
+		expect(run.image?.mimeType).toBe('image/png');
+		const png = Buffer.from(run.image!.data, 'base64');
+		const target = computePresetSize(1920, 1080, 'max');
+		const pixel = await sharp(png)
+			.extract({
+				left: Math.floor(target.width / 2),
+				top: Math.floor(target.height / 2),
+				width: 1,
+				height: 1,
+			})
+			.ensureAlpha()
+			.raw()
+			.toBuffer();
+		expect([...pixel]).toEqual([0, 0, 255, 255]); // RGBA: pure blue
+
+		// the summary carries the LAST step's frame id
+		const firstFrameId = stepFrameId(run.summary.steps.at(0));
+		const lastFrameId = stepFrameId(run.summary.steps.at(1));
+		expect(firstFrameId).toBeDefined();
+		expect(lastFrameId).toBeDefined();
+		expect(firstFrameId).not.toBe(lastFrameId);
+		expect(run.summary.frame_id).toBe(lastFrameId);
+		expect(run.summary.note).toContain('final screenshot');
+	});
+
+	it('aborts between steps when onProgress triggers the controller', async () => {
+		const controller = new AbortController();
+		const executor = fakeBatchExecutor(() => jsonOk());
+		const onProgress: BatchOnProgress = () => {
+			controller.abort(new Error('client cancelled'));
+		};
+
+		const run = await runComputerBatch({
+			actions: [{action: 'wait'}, {action: 'wait'}, {action: 'wait'}],
+			signal: controller.signal,
+			executor,
+			onProgress,
+		});
+
+		expect(run.summary.status).toBe('aborted');
+		expect(run.summary.ok).toBe(false);
+		expect(run.summary.total).toBe(3);
+		expect(run.summary.completed).toBe(1);
+		expect(run.summary.failed).toBe(0);
+		expect(run.summary.steps).toHaveLength(1);
+		expect(run.summary.steps.at(0)?.ok).toBe(true);
+		expect(run.summary.stopped_at_step).toBe(1);
+		expect(run.summary.remaining).toBe(2);
+		expect(run.summary.error).toBe('client cancelled');
+		expect(run.summary.note).toContain('Held keys and mouse buttons were released');
+		expect(run.image).toBeUndefined();
+
+		// steps 1 and 2 were never dispatched, and the cleanup ran once
+		expect(executor.calls).toHaveLength(1);
+		expect(executor.released).toBe(1);
+	});
+
+	it('stops before the first step when the deadline is already gone (deadline 0)', async () => {
+		const executor = fakeBatchExecutor(() => jsonOk());
+		const run = await runComputerBatch({
+			actions: [{action: 'wait'}, {action: 'wait'}],
+			deadlineMs: 0,
+			clock: () => 1_234,
+			executor,
+		});
+
+		expect(run.summary.status).toBe('deadline_exceeded');
+		expect(run.summary.ok).toBe(false);
+		expect(run.summary.steps).toEqual([]);
+		expect(run.summary.completed).toBe(0);
+		expect(run.summary.stopped_at_step).toBe(0);
+		expect(run.summary.remaining).toBe(2);
+		expect(run.summary.error).toMatch(/deadline/i);
+		expect(run.summary.note).toContain('Deadline exceeded before step 0');
+		expect(executor.calls).toHaveLength(0);
+		expect(executor.released).toBe(1);
+		expect(run.image).toBeUndefined();
+	});
+
+	it('stops mid-run when the injected clock passes the deadline', async () => {
+		let now = 1_000;
+		const executor = fakeBatchExecutor(() => {
+			now += 150; // each executed step burns 150 ms of fake time
+			return jsonOk();
+		});
+
+		const run = await runComputerBatch({
+			actions: [{action: 'wait'}, {action: 'wait'}, {action: 'wait'}],
+			deadlineMs: 100,
+			clock: () => now,
+			executor,
+		});
+
+		expect(run.summary.status).toBe('deadline_exceeded');
+		expect(run.summary.steps).toHaveLength(1);
+		expect(run.summary.completed).toBe(1);
+		expect(run.summary.stopped_at_step).toBe(1);
+		expect(run.summary.remaining).toBe(2);
+		expect(run.summary.error).toContain('100 ms were budgeted');
+		expect(run.summary.error).toContain('150 ms have elapsed');
+		expect(executor.calls).toHaveLength(1);
+		expect(executor.released).toBe(1);
+	});
+
+	it('releases a held mouse button when the run aborts mid-sequence', {timeout: 30_000}, async () => {
+		const backend = new FakeBgraBackend();
+		const executor = makeExecutor(backend);
+		const controller = new AbortController();
+
+		const run = await runComputerBatch({
+			actions: [{action: 'left_mouse_down'}, {action: 'left_mouse_up'}],
+			signal: controller.signal,
+			executor,
+			onProgress() {
+				controller.abort(new Error('client cancelled'));
+			},
+		});
+
+		expect(run.summary.status).toBe('aborted');
+		expect(run.summary.error).toBe('client cancelled');
+		expect(run.summary.stopped_at_step).toBe(1);
+		expect(run.summary.note).toContain('Held keys and mouse buttons were released');
+
+		// the press ran, then the early-stop cleanup released it
+		const calls = backend.getCalls();
+		expect(calls.map((call) => call.method)).toEqual(['down', 'up']);
+		expect(calls.at(1)?.args).toEqual(['left']);
+		expect(backend.getHeldButtons()).toEqual([]);
+
+		// the executor itself now holds nothing: another cleanup is a no-op
+		await executor.releaseHeldInput();
+		expect(backend.getCalls().filter((call) => call.method === 'up')).toHaveLength(1);
+	});
+
+	it('stops at the first failed step by default (stop_on_error)', async () => {
+		const executor = fakeBatchExecutor((args) => {
+			if (args.text === 'fail') {
+				throw new Error('step exploded');
+			}
+
+			return jsonOk();
+		});
+
+		const run = await runComputerBatch({
+			actions: [
+				{action: 'type', text: 'a'},
+				{action: 'type', text: 'fail'},
+				{action: 'type', text: 'c'},
+			],
+			executor,
+		});
+
+		expect(run.summary.status).toBe('stopped_on_error');
+		expect(run.summary.ok).toBe(false);
+		expect(run.summary.completed).toBe(1);
+		expect(run.summary.failed).toBe(1);
+		expect(run.summary.steps).toHaveLength(2);
+		expect(run.summary.steps.at(1)?.ok).toBe(false);
+		if (run.summary.steps.at(1)?.ok === false) {
+			expect(run.summary.steps.at(1)?.error).toBe('step exploded');
+		}
+
+		expect(run.summary.stopped_at_step).toBe(1);
+		expect(run.summary.remaining).toBe(1);
+		expect(run.summary.note).toContain('stop_on_error:false');
+		expect(executor.calls).toHaveLength(2);
+		expect(executor.released).toBe(1);
+	});
+
+	it('collects every error when stop_on_error is false', async () => {
+		const executor = fakeBatchExecutor((args) => {
+			if (args.text === 'fail') {
+				throw new Error('step exploded');
+			}
+
+			return jsonOk();
+		});
+
+		const run = await runComputerBatch({
+			actions: [
+				{action: 'type', text: 'a'},
+				{action: 'type', text: 'fail'},
+				{action: 'type', text: 'c'},
+			],
+			stopOnError: false,
+			executor,
+		});
+
+		expect(run.summary.status).toBe('completed');
+		expect(run.summary.ok).toBe(false);
+		expect(run.summary.completed).toBe(2);
+		expect(run.summary.failed).toBe(1);
+		expect(run.summary.steps).toHaveLength(3);
+		expect(run.summary.note).toBeUndefined();
+		expect(executor.calls).toHaveLength(3);
+		expect(executor.released).toBe(0); // no early stop: no cleanup pass
+	});
+
+	it('classifies a queued lock acquisition cancelled by the signal as an abort', {timeout: 30_000}, async () => {
+		const backend = new FakeBgraBackend();
+		const gate = deferred();
+		backend.typeGate = gate.promise;
+		const lock = new InputLock();
+		const executor = makeExecutor(backend, {lock});
+		const controller = new AbortController();
+
+		// a first action holds the lock, blocked inside the backend
+		const holding = executor.execute({action: 'type', text: 'hold'});
+		await flush();
+
+		// the batch step queues behind it with the forwarded signal
+		const runPromise = runComputerBatch({
+			actions: [{action: 'type', text: 'queued'}],
+			signal: controller.signal,
+			executor,
+		});
+		await flush();
+		expect(lock.pendingCount).toBe(1);
+
+		controller.abort(new Error('client cancelled'));
+		gate.resolve();
+		const run = await runPromise;
+		await holding;
+
+		// the cancelled acquisition is an abort — never a phantom failed step
+		expect(run.summary.status).toBe('aborted');
+		expect(run.summary.steps).toEqual([]);
+		expect(run.summary.completed).toBe(0);
+		expect(run.summary.failed).toBe(0);
+		expect(run.summary.stopped_at_step).toBe(0);
+		expect(run.summary.remaining).toBe(1);
+		expect(run.summary.error).toBe('client cancelled');
+		expect(run.summary.note).toContain('Held keys and mouse buttons were released');
+
+		// the queued task never entered: only the holding call reached the backend
+		expect(backend.getCalls().map((call) => call.method)).toEqual(['typeText']);
+		expect(backend.getCalls().at(0)?.args).toEqual(['hold']);
+	});
+
+	it('never fails the run when the progress sink throws', async () => {
+		const executor = fakeBatchExecutor(() => jsonOk());
+		const run = await runComputerBatch({
+			actions: [{action: 'wait'}, {action: 'wait'}],
+			executor,
+			onProgress() {
+				throw new Error('sink exploded');
+			},
+		});
+
+		expect(run.summary.status).toBe('completed');
+		expect(run.summary.ok).toBe(true);
+		expect(run.summary.completed).toBe(2);
+		expect(executor.calls).toHaveLength(2);
+	});
+});
+
+describe('batchProgressForwarder', () => {
+	it('forwards per-step progress as a validated notification', async () => {
+		const sent: ProgressNotification[] = [];
+		const forwarder = batchProgressForwarder('token-1', async (notification) => {
+			sent.push(notification);
+		});
+
+		await forwarder({
+			index: 0,
+			action: 'left_click',
+			ok: true,
+			completed: 1,
+			total: 3,
+		});
+
+		expect(sent).toHaveLength(1);
+		expect(sent.at(0)?.method).toBe('notifications/progress');
+		expect(sent.at(0)?.params).toEqual({
+			progressToken: 'token-1',
+			progress: 1,
+			total: 3,
+			message: 'step 1/3: left_click',
+		});
+	});
+
+	it('never fails when the transport rejects the send', async () => {
+		const forwarder = batchProgressForwarder(7, async () => {
+			throw new Error('transport gone');
+		});
+
+		expect(forwarder({
+			index: 0,
+			action: 'wait',
+			ok: false,
+			completed: 1,
+			total: 2,
+		})).toBeUndefined();
+	});
+
+	it('drops progress the schema gate rejects instead of throwing or sending', async () => {
+		let sent = 0;
+		const forwarder = batchProgressForwarder({} as unknown as string, async () => {
+			sent += 1;
+		});
+
+		expect(forwarder({
+			index: 0,
+			action: 'wait',
+			ok: true,
+			completed: 1,
+			total: 1,
+		})).toBeUndefined();
+		expect(sent).toBe(0);
 	});
 });

@@ -4,6 +4,10 @@
  * without loading native modules.
  */
 import {PS_JSON_BEGIN, PS_JSON_END} from '../platform/win/ps.js';
+import type {
+	CaptureRegion, DisplayInfo, PlatformBackend, PlatformPoint,
+} from '../platform/backend.js';
+import {frameFingerprint} from '../core/screenspace.js';
 
 /** API image limits: long edge and total pixel budget. */
 export const API_MAX_LONG_EDGE = 1568;
@@ -324,3 +328,209 @@ Write-Output '${PS_JSON_BEGIN}'
 Write-Output (ConvertTo-Json -InputObject @{ ok = $true } -Depth 3 -Compress)
 Write-Output '${PS_JSON_END}'
 `;
+
+// ─── M3.5: key combos, raw-pixel crops, overlays, frame metadata ──────────────
+
+/** Windows logical-DPI baseline: the dpi a 100%-scale frame carries. */
+export const DPI_LOGICAL_BASELINE = 96;
+
+/**
+ * Split a key-combo string ("ctrl+shift+t", "Return") into its xdotool-style
+ * parts, lowercased and trimmed ("+"). Structure-only validation — whether a
+ * part names a real key is the backend's business (nut maps via toKeys and
+ * throws InvalidKeyError); keeping that out is what lets this helper stay
+ * native-module-free. Throws a descriptive error on empty input or an empty
+ * part between "+" separators ("ctrl++s" is a typo, not the plus key — the
+ * literal plus key is spelled "plus").
+ */
+export function parseKeyCombo(text: string): string[] {
+	const trimmed = text.trim();
+	if (trimmed === '') {
+		throw new Error('A key combo is required. Provide xdotool-style key names, e.g. "Return", "ctrl+s", "alt+tab".');
+	}
+
+	const parts = trimmed.split('+').map((part) => part.trim().toLowerCase());
+	if (parts.some((part) => part === '')) {
+		throw new Error(`Invalid key combo "${text}": empty key name between "+" separators. `
+			+ 'Spell the literal plus key as "plus" and combine keys with single "+" characters, e.g. "ctrl+shift+t".');
+	}
+
+	return parts;
+}
+
+/** A region of a raw capture buffer, in capture pixels. */
+export type RawCropRegion = CaptureRegion;
+
+/** Result of {@link cropRawBgra}: a self-contained raw BGRA buffer. */
+export type RawCropResult = {
+	data: Buffer;
+	width: number;
+	height: number;
+};
+
+/**
+ * Crop a raw interleaved-BGRA buffer (4 bytes per pixel) to a region.
+ *
+ * Row-wise `Buffer.copy` slices — no per-pixel JavaScript loop, matching the
+ * image pipeline's contract that byte munging stays out of JS where possible.
+ * Strict validation with descriptive errors (buffer length mismatch, region
+ * out of bounds, degenerate sizes): a silent wrong crop would produce a
+ * corrupt zoom PNG, so degenerate input throws instead.
+ */
+export function cropRawBgra(raw: Buffer, meta: {width: number; height: number}, region: RawCropRegion): RawCropResult {
+	if (!Buffer.isBuffer(raw)) {
+		throw new Error(`cropRawBgra expects a raw pixel Buffer, got ${typeof raw}.`);
+	}
+
+	if (!Number.isInteger(meta.width) || !Number.isInteger(meta.height) || meta.width <= 0 || meta.height <= 0) {
+		throw new Error(`cropRawBgra: source dimensions must be positive integers, got ${String(meta.width)}x${String(meta.height)}.`);
+	}
+
+	const expectedBytes = meta.width * meta.height * 4;
+	if (raw.length !== expectedBytes) {
+		throw new Error(`cropRawBgra: buffer length mismatch — ${meta.width}x${meta.height} BGRA needs exactly ${expectedBytes} bytes, got ${raw.length}.`);
+	}
+
+	const {x, y, width, height} = region;
+	if (!Number.isInteger(x) || !Number.isInteger(y) || !Number.isInteger(width) || !Number.isInteger(height)) {
+		throw new Error(`cropRawBgra: region must have integer coordinates, got ${JSON.stringify(region)}.`);
+	}
+
+	if (x < 0 || y < 0 || width <= 0 || height <= 0 || x + width > meta.width || y + height > meta.height) {
+		throw new Error(`cropRawBgra: region ${JSON.stringify(region)} is outside the ${meta.width}x${meta.height} capture bounds. Clamp it first (clampRegion).`);
+	}
+
+	const rowBytes = width * 4;
+	const out = Buffer.allocUnsafe(height * rowBytes);
+	for (let row = 0; row < height; row++) {
+		const sourceStart = (((y + row) * meta.width) + x) * 4;
+		raw.copy(out, row * rowBytes, sourceStart, sourceStart + rowBytes);
+	}
+
+	return {data: out, width, height};
+}
+
+/** Crosshair arm length in output-image pixels (v1 crosshairSize = 20). */
+export const CROSSHAIR_ARM_PX = 20;
+
+/** Crosshair stroke width in output-image pixels (v1 drew a 3px band). */
+export const CROSSHAIR_STROKE_PX = 3;
+
+/** Crosshair colour (v1 red). */
+export const CROSSHAIR_COLOR = '#ff0000';
+
+/**
+ * Build the SVG crosshair overlay for one capture, authored in OUTPUT-image
+ * pixels: one horizontal and one vertical red line crossing at the cursor
+ * point. The SVG carries explicit width/height attributes so the image
+ * pipeline can measure it before compositing, and the point is clamped into
+ * the image so a cursor outside the frame still draws an edge-bleeding
+ * crosshair instead of a rejected overlay. Pure string building — sharp
+ * never runs here.
+ */
+export function buildCrosshairOverlaySvg(x: number, y: number, width: number, height: number): string {
+	if (!Number.isFinite(x) || !Number.isFinite(y)) {
+		throw new Error(`buildCrosshairOverlaySvg: the crosshair point must be finite numbers, got (${String(x)}, ${String(y)}).`);
+	}
+
+	if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+		throw new Error(`buildCrosshairOverlaySvg: image dimensions must be positive integers, got ${String(width)}x${String(height)}.`);
+	}
+
+	const clampedX = Math.min(Math.max(x, 0), width - 1);
+	const clampedY = Math.min(Math.max(y, 0), height - 1);
+	const arm = CROSSHAIR_ARM_PX;
+	return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`
+		+ `<line x1="${clampedX - arm}" y1="${clampedY}" x2="${clampedX + arm}" y2="${clampedY}" stroke="${CROSSHAIR_COLOR}" stroke-width="${CROSSHAIR_STROKE_PX}"/>`
+		+ `<line x1="${clampedX}" y1="${clampedY - arm}" x2="${clampedX}" y2="${clampedY + arm}" stroke="${CROSSHAIR_COLOR}" stroke-width="${CROSSHAIR_STROKE_PX}"/>`
+		+ '</svg>';
+}
+
+/**
+ * The DPI a frame of a display carries: `96 × displayScale` (the Windows
+ * convention — a 125% monitor reports 120 dpi). Throws on a non-finite or
+ * non-positive scale instead of minting a frame whose conversions would
+ * silently produce NaN; callers with untrusted input sanitize first
+ * (`resolveDpiScale(undefined, scale)` falls back to 1).
+ */
+export function dpiFromScale(displayScale: number): number {
+	if (!Number.isFinite(displayScale) || displayScale <= 0) {
+		throw new Error(`dpiFromScale: displayScale must be a finite number greater than zero, got ${String(displayScale)}.`);
+	}
+
+	return DPI_LOGICAL_BASELINE * displayScale;
+}
+
+/**
+ * The layout fingerprint for a frame minted over the backend/physical grid
+ * (M3.5 frame convention): `frameFingerprint` over every display's LOGICAL
+ * extent plus its OS DPI scale, so plugging/unplugging a display, moving an
+ * origin or changing a resolution or scale factor all invalidate existing
+ * frames. Pure; degenerate entries throw via frameFingerprint.
+ */
+export function fingerprintDisplayLayout(displays: readonly DisplayInfo[]): string {
+	return frameFingerprint(displays.map((display) => ({
+		displayId: String(display.id),
+		origin: {x: display.x, y: display.y},
+		// Logical extents: physical / dpiScale (2400/1.25 = 1920).
+		size: {width: display.width / display.scale, height: display.height / display.scale},
+		// The OS DPI scale a frame of this display carries.
+		scale: display.scale,
+	})));
+}
+
+// ─── M3.5: optional backend capabilities ─────────────────────────────────────
+
+/**
+ * The production backend augmentation (M3.5): the capabilities the bare
+ * `PlatformBackend` contract leaves out that the computer tool needs —
+ * cursor position, active-window title and held keys. All optional with
+ * duck-type guards below, so any compliant backend still works and the
+ * executor degrades honestly (no crosshair overlay, no hold_key) when a
+ * capability is missing.
+ */
+export type AugmentedPlatformBackend = PlatformBackend & {
+	/** Cursor position in the backend's input (logical) grid. */
+	getCursorPosition?(): Promise<PlatformPoint>;
+	/** Title of the foreground window; used by the per-app allowlist gate. */
+	getActiveWindowTitle?(): Promise<string>;
+	/** Press and hold a combo (tracked so a failure can release it later). */
+	keyDown?(keys: string[]): Promise<void>;
+	/** Release a combo previously held with keyDown. */
+	keyUp?(keys: string[]): Promise<void>;
+};
+
+/** Structural shape the cursor-position guard narrows to. */
+export type CursorPositionCapability = {getCursorPosition(): Promise<PlatformPoint>};
+
+/** Structural shape the active-window-title guard narrows to. */
+export type ActiveWindowTitleCapability = {getActiveWindowTitle(): Promise<string>};
+
+/** Structural shape the key-hold guard narrows to. */
+export type KeyHoldCapability = {keyDown(keys: string[]): Promise<void>; keyUp(keys: string[]): Promise<void>};
+
+/**
+ * Duck-type guard: can this backend report the cursor position? Present with
+ * a non-function value fails closed, mirroring `isPlatformBackend`.
+ */
+export function hasCursorPosition(backend: unknown): backend is CursorPositionCapability {
+	return typeof backend === 'object'
+		&& backend !== null
+		&& typeof (backend as {getCursorPosition?: unknown}).getCursorPosition === 'function';
+}
+
+/** Duck-type guard: can this backend report the active window title? */
+export function hasActiveWindowTitle(backend: unknown): backend is ActiveWindowTitleCapability {
+	return typeof backend === 'object'
+		&& backend !== null
+		&& typeof (backend as {getActiveWindowTitle?: unknown}).getActiveWindowTitle === 'function';
+}
+
+/** Duck-type guard: can this backend hold and release key combos? */
+export function hasKeyHold(backend: unknown): backend is KeyHoldCapability {
+	return typeof backend === 'object'
+		&& backend !== null
+		&& typeof (backend as {keyDown?: unknown}).keyDown === 'function'
+		&& typeof (backend as {keyUp?: unknown}).keyUp === 'function';
+}
+
