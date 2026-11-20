@@ -5,6 +5,8 @@
  * (src/platform/win/ps.ts), which only uses node:child_process.
  */
 import type {PhysicalRect} from './uia.helpers.js';
+import {desktopToImage, type Frame} from '../core/screenspace.js';
+import {desktopSizeToImage} from './screenspace.helpers.js';
 import {PS_JSON_BEGIN, PS_JSON_END} from '../platform/win/ps.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -129,28 +131,26 @@ Write-Output '${PS_JSON_END}'
 // ─── Coordinate transform ─────────────────────────────────────────────────────
 
 /**
- * Fiziksel piksel BoundingRectangle'ı API-image piksel ApiRect'e dönüştür.
+ * Fiziksel piksel BoundingRectangle'ı API-image piksel ApiRect'e dönüştürür.
  *
- * Pipeline:
- *   physical rect → ÷ dpiScale → logical rect → × apiScale → API rect
- *
- * physicalCenterToApiCoordinate ile aynı mantık, ancak tüm dörtgeni dönüştürür.
+ * M3.6: dönüşüm core/screenspace frame'i üzerinden — frame.scale
+ * (görüntü pikseli / fiziksel masaüstü pikseli = apiScale / dpiScale), tek
+ * doğrusal eşleme. v1'in elle `÷ dpiScale → × apiScale` zinciriyle özdeş
+ * değerler; negatif kökenli ikincil monitörler frame.origin'den gelir,
+ * özel durum yok.
  */
 export function physicalRectToApiRect(
 	rect: PhysicalRect,
-	dpiScale: number,
-	apiScale: number,
+	frame: Frame,
 ): ApiRect {
-	const logX = rect.X / dpiScale;
-	const logY = rect.Y / dpiScale;
-	const logW = rect.Width / dpiScale;
-	const logH = rect.Height / dpiScale;
+	const topLeft = desktopToImage({x: rect.X, y: rect.Y}, frame);
+	const size = desktopSizeToImage({width: rect.Width, height: rect.Height}, frame);
 
 	return {
-		x: Math.round(logX * apiScale),
-		y: Math.round(logY * apiScale),
-		width: Math.max(1, Math.round(logW * apiScale)),
-		height: Math.max(1, Math.round(logH * apiScale)),
+		x: Math.round(topLeft.x),
+		y: Math.round(topLeft.y),
+		width: Math.max(1, Math.round(size.width)),
+		height: Math.max(1, Math.round(size.height)),
 	};
 }
 

@@ -17,15 +17,26 @@ import {
 	isAppAllowed,
 } from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
-import {getSizeToApiScale} from './computer.helpers.js';
+import type {Frame} from '../core/screenspace.js';
+import {logicalScreenshotFrame} from './screenspace.helpers.js';
+import {
+	imagePointToDesktopPoint,
+	imageSizeToDesktopSize,
+	windowRegionToImageRect,
+} from './window.helpers.js';
 
 /**
- * Scale factor from logical screen pixels to screenshot (API image) pixels.
- * All coordinates exposed to or accepted from the model are in screenshot
- * space, matching the computer tool, so weak models can reuse them directly.
+ * The screenshot-space frame for the primary display (M3.6): ties the
+ * LOGICAL nut-js grid (window regions, move/resize targets) to the same API
+ * image grid the computer tool's screenshots live in, so every coordinate
+ * exposed to or accepted from the model is in screenshot space and weak
+ * models can reuse them directly. Scale comes from the screenshot size
+ * (getSizeToApiScale inside the frame builder); the ×/÷ arithmetic itself
+ * lives in core/screenspace, not in this file.
  */
-async function getApiScale(): Promise<number> {
-	return getSizeToApiScale(await screen.width(), await screen.height());
+async function getScreenshotFrame(): Promise<Frame> {
+	const [width, height] = await Promise.all([screen.width(), screen.height()]);
+	return logicalScreenshotFrame({logicalWidth: width, logicalHeight: height, capturedAt: Date.now()});
 }
 
 type WindowInfo = {
@@ -44,11 +55,13 @@ type TitledWindow = {
 
 /**
  * Resolve title+region for a single window, returning null on any error.
+ * Region conversion flows through the screenshot-space frame (M3.6) — the
+ * values are identical to the v1 `region × apiScale` rounding.
  */
 async function resolveWindowInfo(
 	win: Awaited<ReturnType<typeof getWindows>>[0],
 	activeTitle: string | null,
-	apiScale: number,
+	frame: Frame,
 ): Promise<WindowInfo | null> {
 	try {
 		const title = await win.getTitle();
@@ -57,12 +70,18 @@ async function resolveWindowInfo(
 		}
 
 		const region = await win.getRegion();
+		const rect = windowRegionToImageRect({
+			left: region.left,
+			top: region.top,
+			width: region.width,
+			height: region.height,
+		}, frame);
 		return {
 			title,
-			x: Math.round(region.left * apiScale),
-			y: Math.round(region.top * apiScale),
-			width: Math.round(region.width * apiScale),
-			height: Math.round(region.height * apiScale),
+			x: rect.x,
+			y: rect.y,
+			width: rect.width,
+			height: rect.height,
 			is_active: activeTitle !== null && title === activeTitle,
 		};
 	} catch {
@@ -131,8 +150,8 @@ export function registerWindowTools(server: McpServer): void {
 				// Ignore — active window detection is best-effort
 			}
 
-			const apiScale = await getApiScale();
-			const resolved = await Promise.all(windows.map(async (win) => resolveWindowInfo(win, activeTitle, apiScale)));
+			const frame = await getScreenshotFrame();
+			const resolved = await Promise.all(windows.map(async (win) => resolveWindowInfo(win, activeTitle, frame)));
 
 			const result = resolved.filter((w): w is WindowInfo => w !== null);
 
@@ -247,9 +266,11 @@ export function registerWindowTools(server: McpServer): void {
 						throw new Error('coordinate [x, y] is required for the move action.');
 					}
 
-					// Ekran görüntüsü pikselinden mantıksal ekran pikseline çevir
-					const apiScale = await getApiScale();
-					await win.move(new Point(Math.round(coordinate[0] / apiScale), Math.round(coordinate[1] / apiScale)));
+					// Ekran görüntüsü pikseli → masaüstü (nut-js) noktası: frame üzerinden
+					// (M3.6) — v1'in apiScale'e bölme aritmetiği core/screenspace'te.
+					const frame = await getScreenshotFrame();
+					const point = imagePointToDesktopPoint(coordinate, frame);
+					await win.move(new Point(point.x, point.y));
 					break;
 				}
 
@@ -258,9 +279,10 @@ export function registerWindowTools(server: McpServer): void {
 						throw new Error('size [width, height] is required for the resize action.');
 					}
 
-					// Ekran görüntüsü pikselinden mantıksal ekran pikseline çevir
-					const apiScale = await getApiScale();
-					await win.resize(new Size(Math.round(size[0] / apiScale), Math.round(size[1] / apiScale)));
+					// Ekran görüntüsü piksel boyutu → masaüstü (nut-js) boyutu: frame üzerinden
+					const frame = await getScreenshotFrame();
+					const desktopSize = imageSizeToDesktopSize(size, frame);
+					await win.resize(new Size(desktopSize.width, desktopSize.height));
 					break;
 				}
 

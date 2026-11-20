@@ -15,6 +15,15 @@ import {
 	type FieldResult,
 } from './forms.helpers.js';
 
+/**
+ * M3.6 koordinat notu: fill_form ve multi_select koordinatları ekran görüntüsü
+ * uzayında ALIR ve görüntü → masaüstü dönüşümünü tek yetkili olan
+ * executeComputerAction'a DEVRİDER. Bu dosyada ikinci bir ölçek kopyası
+ * bilinçli olarak YOKTUR: v1'in diğer tüketicileri (window, uia, annotate,
+ * macros) tam olarak bu tür birbirinden sapan kopyalar yüzünden HiDPI'da
+ * kayıyordu. Dönüşümün tek kaynağı core/screenspace frame'idir; burada
+ * koordinatlar olduktan sonra aynen executor'a iletilir.
+ */
 export function registerFormTools(server: McpServer): void {
 	// ─── fill_form ────────────────────────────────────────────────────────────
 	server.registerTool(

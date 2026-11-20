@@ -11,14 +11,18 @@ import {
 	type LegendEntry,
 } from './annotate.helpers.js';
 import type {PhysicalRect} from './uia.helpers.js';
+import {physicalScreenshotFrame} from './screenspace.helpers.js';
 
 // ─── annotate.ts PNG encode contract (M1 F2) ──────────────────────────────────
 
 describe('annotate.ts PNG encode options (M1 F2)', () => {
 	const source = readFileSync(new URL('./annotate.ts', import.meta.url), 'utf8');
 
-	it('imports the shared PNG_ENCODE_OPTIONS from computer.helpers.js', () => {
-		expect(source).toContain('PNG_ENCODE_OPTIONS} from \'./computer.helpers.js\'');
+	it('imports the shared PNG_ENCODE_OPTIONS from core/imagePipeline.js', () => {
+		// M3.6: PNG encode sözleşmesi artık çekirdek pipeline'dan —
+		// computer.helpers kopyasıyla bilinçli katman çiftellikti.
+		expect(source).toContain('PNG_ENCODE_OPTIONS} from \'../core/imagePipeline.js\'');
+		expect(source).not.toContain('PNG_ENCODE_OPTIONS} from \'./computer.helpers.js\'');
 	});
 
 	it('encodes BOTH sharp output sites with PNG_ENCODE_OPTIONS and nothing else', () => {
@@ -96,22 +100,28 @@ describe('clampAnnotateMaxElements', () => {
 // ─── physicalRectToApiRect ────────────────────────────────────────────────────
 
 describe('physicalRectToApiRect', () => {
-	it('passes through with scale 1:1', () => {
+	it('passes through with a 1:1 frame (100% DPI, no API downscale)', () => {
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080, dpiScale: 1, apiScale: 1, capturedAt: 0,
+		});
 		const rect: PhysicalRect = {
 			X: 100, Y: 200, Width: 80, Height: 30,
 		};
-		const result = physicalRectToApiRect(rect, 1, 1);
+		const result = physicalRectToApiRect(rect, frame);
 		expect(result).toEqual({
 			x: 100, y: 200, width: 80, height: 30,
 		});
 	});
 
 	it('applies DPI scale', () => {
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080, dpiScale: 1.5, apiScale: 1, capturedAt: 0,
+		});
 		const rect: PhysicalRect = {
 			X: 300, Y: 150, Width: 100, Height: 50,
 		};
 		// dpiScale=1.5: logical X=200, Y=100, W=66.7, H=33.3
-		const result = physicalRectToApiRect(rect, 1.5, 1);
+		const result = physicalRectToApiRect(rect, frame);
 		expect(result.x).toBe(200);
 		expect(result.y).toBe(100);
 		expect(result.width).toBe(Math.round(100 / 1.5));
@@ -119,11 +129,14 @@ describe('physicalRectToApiRect', () => {
 	});
 
 	it('applies API scale', () => {
+		const apiScale = 1568 / 1920;
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080, dpiScale: 1, apiScale, capturedAt: 0,
+		});
 		const rect: PhysicalRect = {
 			X: 0, Y: 0, Width: 1920, Height: 1080,
 		};
-		const apiScale = 1568 / 1920;
-		const result = physicalRectToApiRect(rect, 1, apiScale);
+		const result = physicalRectToApiRect(rect, frame);
 		expect(result.x).toBe(0);
 		expect(result.y).toBe(0);
 		expect(result.width).toBe(Math.round(1920 * apiScale));
@@ -131,12 +144,15 @@ describe('physicalRectToApiRect', () => {
 	});
 
 	it('applies both DPI and API scale', () => {
+		const dpiScale = 1.25;
+		const apiScale = 0.8;
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080, dpiScale, apiScale, capturedAt: 0,
+		});
 		const rect: PhysicalRect = {
 			X: 600, Y: 400, Width: 200, Height: 100,
 		};
-		const dpiScale = 1.25;
-		const apiScale = 0.8;
-		const result = physicalRectToApiRect(rect, dpiScale, apiScale);
+		const result = physicalRectToApiRect(rect, frame);
 		expect(result.x).toBe(Math.round((600 / dpiScale) * apiScale));
 		expect(result.y).toBe(Math.round((400 / dpiScale) * apiScale));
 		expect(result.width).toBe(Math.max(1, Math.round((200 / dpiScale) * apiScale)));
@@ -144,23 +160,80 @@ describe('physicalRectToApiRect', () => {
 	});
 
 	it('ensures minimum width and height of 1', () => {
+		// frame scale = 0.1 / 10 = 0.01 → 1x1 fiziksel dörtgen bir görüntü
+		// pikselinin altına iner
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080, dpiScale: 10, apiScale: 0.1, capturedAt: 0,
+		});
 		const rect: PhysicalRect = {
 			X: 0, Y: 0, Width: 1, Height: 1,
 		};
-		const result = physicalRectToApiRect(rect, 10, 0.1);
+		const result = physicalRectToApiRect(rect, frame);
 		expect(result.width).toBeGreaterThanOrEqual(1);
 		expect(result.height).toBeGreaterThanOrEqual(1);
 	});
 
 	it('returns integer values', () => {
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080, dpiScale: 1.3, apiScale: 0.75, capturedAt: 0,
+		});
 		const rect: PhysicalRect = {
 			X: 7, Y: 13, Width: 33, Height: 17,
 		};
-		const result = physicalRectToApiRect(rect, 1.3, 0.75);
+		const result = physicalRectToApiRect(rect, frame);
 		expect(Number.isInteger(result.x)).toBe(true);
 		expect(Number.isInteger(result.y)).toBe(true);
 		expect(Number.isInteger(result.width)).toBe(true);
 		expect(Number.isInteger(result.height)).toBe(true);
+	});
+
+	it('maps a negative-origin secondary display via frame.origin', () => {
+		// Birincilin sol-üstünde 125% ikincil monitör: mantıksal yerleşim
+		// (-1920, -1080) → fiziksel köken (-2400, -1350). UIA dörtgenleri
+		// fiziksel piksel; köken frame'den gelir, özel durum yok.
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080,
+			originX: -2400, originY: -1350,
+			dpiScale: 1.25, apiScale: 1, capturedAt: 0,
+		});
+		// Monitörün tamamı (2400x1350 fiziksel) → görüntüde (0,0) 1920x1080
+		const wholeDisplay: PhysicalRect = {
+			X: -2400, Y: -1350, Width: 2400, Height: 1350,
+		};
+		expect(physicalRectToApiRect(wholeDisplay, frame)).toEqual({
+			x: 0, y: 0, width: 1920, height: 1080,
+		});
+		// Monitör içinde bir eleman: kökenden +250/+125 fiziksel → 0.8 ile
+		// (200, 100), boyut 125x125 → (100, 100)
+		const element: PhysicalRect = {
+			X: -2150, Y: -1225, Width: 125, Height: 125,
+		};
+		expect(physicalRectToApiRect(element, frame)).toEqual({
+			x: 200, y: 100, width: 100, height: 100,
+		});
+	});
+
+	it('matches the v1 divide-then-scale formula at 125/150/200% DPI', () => {
+		const apiScale = 1568 / 1920;
+		for (const dpiScale of [1.25, 1.5, 2]) {
+			const frame = physicalScreenshotFrame({
+				logicalWidth: 1920, logicalHeight: 1080, dpiScale, apiScale, capturedAt: 0,
+			});
+			for (const rect of [
+				{
+					X: 61, Y: 23, Width: 377, Height: 241,
+				},
+				{
+					X: 1901, Y: 1023, Width: 13, Height: 29,
+				},
+			]) {
+				const result = physicalRectToApiRect(rect, frame);
+				expect(result.x).toBe(Math.round((rect.X / dpiScale) * apiScale));
+				expect(result.y).toBe(Math.round((rect.Y / dpiScale) * apiScale));
+				expect(result.width).toBe(Math.max(1, Math.round((rect.Width / dpiScale) * apiScale)));
+				expect(result.height).toBe(Math.max(1, Math.round((rect.Height / dpiScale) * apiScale)));
+			}
+		}
 	});
 });
 

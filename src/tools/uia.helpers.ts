@@ -25,6 +25,7 @@
  *     break out of a string literal.
  */
 import {PS_JSON_BEGIN, PS_JSON_END} from '../platform/win/ps.js';
+import {desktopToImage, type Frame} from '../core/screenspace.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -373,39 +374,53 @@ export function buildUiaScriptArgs(input: UiaScriptArgsInput): unknown[] {
  * Convert a UIAutomation BoundingRectangle (physical screen pixels) to a
  * coordinate pair in API-image space (the same space the `computer` tool uses).
  *
- * Pipeline:
- *   physical center → ÷ dpiScale → logical pixel center
- *   logical pixel center → × apiScale → API-image pixel
+ * Two forms (M3.6):
  *
- * Assumptions / limitations:
- *   - dpiScale is derived from (primaryScreenPhysicalWidth / logicalWidth).
- *     This is correct for the primary monitor at 100 % or a uniform DPI setting.
- *     On multi-monitor setups where monitors have different DPI the element may
- *     live on a secondary monitor whose DPI differs; coordinates will be off.
+ * - FRAME FORM (canonical): `physicalCenterToApiCoordinate(rect, frame)` with
+ *   a core/screenspace Frame over the physical desktop grid
+ *   (tools/screenspace.helpers.ts → physicalScreenshotFrame). The linear map
+ *   `origin + center / frame.scale` with frame.scale = apiScale / dpiScale is
+ *   EXACTLY the v1 `center / dpiScale × apiScale` pipeline — one authoritative
+ *   conversion, no per-file arithmetic. Every production consumer (uia.ts,
+ *   annotate.ts, macros.ts, state.ts) passes a frame. Negative-origin
+ *   displays (a secondary left of / above the primary) need no special case:
+ *   the frame origin handles them.
+ * - SCALE FORM (legacy v1-parity reference): `physicalCenterToApiCoordinate(rect,
+ *   dpiScale, apiScale)`. No production caller since the state.ts migration;
+ *   kept because its tests pin the exact v1 formula the frame form must keep
+ *   reproducing.
+ *
+ * Assumptions / limitations (unchanged from v1):
+ *   - dpiScale is derived from (primaryScreenPhysicalWidth / logicalWidth) —
+ *     see deriveDpiScale in tools/screenspace.helpers.ts. Correct for the
+ *     primary monitor at 100 % or a uniform DPI setting; on mixed-DPI
+ *     multi-monitor setups an element on a differently-scaled secondary is
+ *     approximated.
  *   - The model is advised to verify with a screenshot + crosshair on first use.
- *
- * @param rect         - BoundingRectangle in physical pixels
- * @param dpiScale     - physicalWidth / logicalWidth (e.g. 1.5 at 150 % scaling)
- * @param apiScale     - getSizeToApiScale(logicalW, logicalH) ≤ 1
  */
+export function physicalCenterToApiCoordinate(rect: PhysicalRect, frame: Frame): [number, number];
+export function physicalCenterToApiCoordinate(rect: PhysicalRect, dpiScale: number, apiScale: number): [number, number];
 export function physicalCenterToApiCoordinate(
 	rect: PhysicalRect,
-	dpiScale: number,
-	apiScale: number,
+	frameOrDpiScale: Frame | number,
+	legacyApiScale?: number,
 ): [number, number] {
 	// Fiziksel merkez piksel hesabı
 	const physCenterX = rect.X + (rect.Width / 2);
 	const physCenterY = rect.Y + (rect.Height / 2);
 
-	// Mantıksal piksele çevir (DPI ölçeklemesini geri al)
-	const logX = physCenterX / dpiScale;
-	const logY = physCenterY / dpiScale;
+	if (typeof frameOrDpiScale === 'number') {
+		// Legacy ölçek formu (state.ts yolu): v1 formülü birebir.
+		const apiScale = legacyApiScale ?? 1;
+		return [
+			Math.round((physCenterX / frameOrDpiScale) * apiScale),
+			Math.round((physCenterY / frameOrDpiScale) * apiScale),
+		];
+	}
 
-	// API-image alanına ölçekle (ekran görüntüsü alanı)
-	const apiX = Math.round(logX * apiScale);
-	const apiY = Math.round(logY * apiScale);
-
-	return [apiX, apiY];
+	// Frame formu: tek doğrusal eşleme — core/screenspace.
+	const image = desktopToImage({x: physCenterX, y: physCenterY}, frameOrDpiScale);
+	return [Math.round(image.x), Math.round(image.y)];
 }
 
 // ─── JSON parsing / coercion ──────────────────────────────────────────────────
@@ -603,17 +618,11 @@ export function filterElements(elements: RawUiaElement[], options: FilterOptions
 // ─── Element transformation ────────────────────────────────────────────────────
 
 /**
- * Convert a filtered RawUiaElement into the final ProcessedElement shape,
- * applying coordinate conversion.
+ * Shared processing tail: name/control_type/enabled/automation_id.
+ * Pure data shaping — no coordinate math (M3.6 extracted so the frame form
+ * and the legacy scale form stay in lockstep).
  */
-export function toProcessedElement(
-	el: RawUiaElement,
-	dpiScale: number,
-	apiScale: number,
-): ProcessedElement {
-	const rect = el.BoundingRectangle!;
-	const coordinate = physicalCenterToApiCoordinate(rect, dpiScale, apiScale);
-
+function processElementCore(el: RawUiaElement, coordinate: [number, number]): ProcessedElement {
 	// ControlType'ı temiz bir etiket haline getir (ör. "ControlType.Button" → "Button")
 	const rawType = el.ControlType ?? el.LocalizedControlType ?? 'Unknown';
 	const control_type = rawType.replace(/^ControlType\./i, '');
@@ -633,4 +642,28 @@ export function toProcessedElement(
 	}
 
 	return processed;
+}
+
+/**
+ * Convert a filtered RawUiaElement into the final ProcessedElement shape,
+ * applying coordinate conversion.
+ *
+ * Two forms (M3.6): the FRAME form (canonical — uia.ts and state.ts pass a
+ * physicalScreenshotFrame) and the legacy SCALE form, a v1-parity reference
+ * with no production caller since the state.ts migration; its tests pin the
+ * exact v1 formula the frame form must keep reproducing. Both produce
+ * identical values; see {@link physicalCenterToApiCoordinate}.
+ */
+export function toProcessedElement(el: RawUiaElement, frame: Frame): ProcessedElement;
+export function toProcessedElement(el: RawUiaElement, dpiScale: number, apiScale: number): ProcessedElement;
+export function toProcessedElement(
+	el: RawUiaElement,
+	frameOrDpiScale: Frame | number,
+	legacyApiScale?: number,
+): ProcessedElement {
+	const rect = el.BoundingRectangle!;
+	const coordinate = typeof frameOrDpiScale === 'number'
+		? physicalCenterToApiCoordinate(rect, frameOrDpiScale, legacyApiScale ?? 1)
+		: physicalCenterToApiCoordinate(rect, frameOrDpiScale);
+	return processElementCore(el, coordinate);
 }

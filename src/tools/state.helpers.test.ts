@@ -1,3 +1,4 @@
+import {readFileSync} from 'node:fs';
 import {describe, it, expect} from 'vitest';
 import {clampMaxElements, INTERACTIVE_CONTROL_TYPES} from './state.helpers.js';
 import {INTERACTIVE_CONTROL_TYPES as CANONICAL_INTERACTIVE, DEFAULT_CONTROL_TYPES} from './uia.helpers.js';
@@ -58,5 +59,31 @@ describe('INTERACTIVE_CONTROL_TYPES', () => {
 		}
 
 		expect(DEFAULT_CONTROL_TYPES.length).toBeGreaterThan(INTERACTIVE_CONTROL_TYPES.length);
+	});
+});
+
+// ─── state.ts wiring (M3.6 source contract) ─────────────────────────────────────
+
+describe('state.ts frame wiring (M3.6)', () => {
+	const source = readFileSync(new URL('./state.ts', import.meta.url), 'utf8');
+
+	it('mints both screenshot frames via the single-authority builders', () => {
+		expect(source).toContain('logicalScreenshotFrame(');
+		expect(source).toContain('physicalScreenshotFrame(');
+		expect(source).toContain('deriveDpiScale(');
+	});
+
+	it('does every window-region conversion through window.helpers', () => {
+		expect(source).toContain('windowRegionToImageRect(');
+	});
+
+	it('feeds the frame (not a dpiScale) into toProcessedElement', () => {
+		expect(source).toContain('toProcessedElement(el, frame)');
+		expect(source).not.toContain('toProcessedElement(el, dpiScale');
+	});
+
+	it('has no leftover hand-rolled scale math or local getSizeToApiScale import', () => {
+		expect(source).not.toContain('region.left * apiScale');
+		expect(source).not.toMatch(/import[^;]*getSizeToApiScale/s);
 	});
 });

@@ -17,6 +17,7 @@ import {
 	type Macro,
 	type RawEvent,
 } from './macros.helpers.js';
+import {physicalScreenshotFrame} from './screenspace.helpers.js';
 
 // Testlerde kullanılan geçerli aksiyon setleri
 const VALID_ACTIONS = new Set([
@@ -245,28 +246,79 @@ describe('macroSummary', () => {
 // ─── physicalToApiCoordinate ──────────────────────────────────────────────────
 
 describe('physicalToApiCoordinate', () => {
-	it('identity at dpiScale=1, apiScale=1', () => {
-		expect(physicalToApiCoordinate({x: 100, y: 200}, 1, 1)).toEqual({x: 100, y: 200});
+	it('identity on a 1:1 frame (100% DPI, no API downscale)', () => {
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080, dpiScale: 1, apiScale: 1, capturedAt: 0,
+		});
+		expect(physicalToApiCoordinate({x: 100, y: 200}, frame)).toEqual({x: 100, y: 200});
 	});
 
 	it('halves coordinates at dpiScale=2, apiScale=1', () => {
-		expect(physicalToApiCoordinate({x: 200, y: 400}, 2, 1)).toEqual({x: 100, y: 200});
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080, dpiScale: 2, apiScale: 1, capturedAt: 0,
+		});
+		expect(physicalToApiCoordinate({x: 200, y: 400}, frame)).toEqual({x: 100, y: 200});
 	});
 
-	it('applies apiScale after dpiScale', () => {
+	it('applies apiScale after dpiScale (frame scale = apiScale / dpiScale)', () => {
 		// 200 fiziksel / 2 dpi = 100 mantıksal; 100 * 0.5 api = 50
-		expect(physicalToApiCoordinate({x: 200, y: 400}, 2, 0.5)).toEqual({x: 50, y: 100});
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080, dpiScale: 2, apiScale: 0.5, capturedAt: 0,
+		});
+		expect(physicalToApiCoordinate({x: 200, y: 400}, frame)).toEqual({x: 50, y: 100});
 	});
 
 	it('rounds to nearest integer', () => {
 		// 100 / 3 ≈ 33.33; round → 33
-		const result = physicalToApiCoordinate({x: 100, y: 99}, 3, 1);
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080, dpiScale: 3, apiScale: 1, capturedAt: 0,
+		});
+		const result = physicalToApiCoordinate({x: 100, y: 99}, frame);
 		expect(result.x).toBe(33);
 		expect(result.y).toBe(33);
 	});
 
 	it('handles zero coordinates', () => {
-		expect(physicalToApiCoordinate({x: 0, y: 0}, 1.5, 0.8)).toEqual({x: 0, y: 0});
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080, dpiScale: 1.5, apiScale: 0.8, capturedAt: 0,
+		});
+		expect(physicalToApiCoordinate({x: 0, y: 0}, frame)).toEqual({x: 0, y: 0});
+	});
+
+	it('maps a negative-origin secondary display via frame.origin', () => {
+		// Birincilin sol-üstünde 150% ikincil monitör: mantıksal yerleşim
+		// (-1920, -1080) → fiziksel köken (-2880, -1620). GetCursorPos fiziksel
+		// piksel yazar; köken frame'den gelir, özel durum yok.
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080,
+			originX: -2880, originY: -1620,
+			dpiScale: 1.5, apiScale: 1, capturedAt: 0,
+		});
+		// Monitörün sol üst köşesi → görüntüde (0, 0)
+		expect(physicalToApiCoordinate({x: -2880, y: -1620}, frame)).toEqual({x: 0, y: 0});
+		// Monitör içinde 60x30 fiziksel piksel → 60/1.5=40, 30/1.5=20
+		expect(physicalToApiCoordinate({x: -2820, y: -1590}, frame)).toEqual({x: 40, y: 20});
+	});
+
+	it('matches the v1 divide-then-scale formula at 125/150/200% DPI', () => {
+		const apiScale = 1568 / 2400;
+		for (const dpiScale of [1.25, 1.5, 2]) {
+			const frame = physicalScreenshotFrame({
+				logicalWidth: 2400, logicalHeight: 1600, dpiScale, apiScale, capturedAt: 0,
+			});
+			for (const p of [
+				{x: 37, y: 11},
+				{x: 2400, y: 1600},
+				{x: 1234, y: 777},
+				{x: 999, y: 501},
+			]) {
+				const expected = {
+					x: Math.round((p.x / dpiScale) * apiScale),
+					y: Math.round((p.y / dpiScale) * apiScale),
+				};
+				expect(physicalToApiCoordinate(p, frame)).toEqual(expected);
+			}
+		}
 	});
 });
 
@@ -607,5 +659,26 @@ describe('record notifications carry attribution (M1 F6)', () => {
 		for (const call of calls) {
 			expect(call[1]).toMatch(/^attributedTitle\(/);
 		}
+	});
+});
+
+// ─── macros.ts record_stop wiring (M3.6 source contract) ───────────────────────
+
+describe('macros.ts record_stop frame wiring (M3.6)', () => {
+	const source = readFileSync(new URL('./macros.ts', import.meta.url), 'utf8');
+
+	it('resolves the DPI scale from the env override and the OS primary display', () => {
+		expect(source).toContain('resolveDpiScale(');
+		expect(source).toContain('await readPrimaryDisplayScale()');
+	});
+
+	it('mints the conversion frame and converts via physicalToApiCoordinate', () => {
+		expect(source).toContain('physicalScreenshotFrame({');
+		expect(source).toContain('physicalToApiCoordinate(p, frame)');
+	});
+
+	it('has no leftover hand-rolled env DPI parse or local getSizeToApiScale import', () => {
+		expect(source).not.toContain('parseFloat(envDpi)');
+		expect(source).not.toMatch(/import[^;]*getSizeToApiScale/s);
 	});
 });

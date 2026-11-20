@@ -15,6 +15,7 @@ import {
 	type RawUiaElement,
 	type UiaScriptOutput,
 } from './uia.helpers.js';
+import {physicalScreenshotFrame} from './screenspace.helpers.js';
 import {runPowerShellJson} from '../platform/win/ps.js';
 
 // ─── physicalCenterToApiCoordinate ───────────────────────────────────────────
@@ -96,6 +97,61 @@ describe('physicalCenterToApiCoordinate', () => {
 		const [x, y] = physicalCenterToApiCoordinate(rect, 1.3, 0.7);
 		expect(Number.isInteger(x)).toBe(true);
 		expect(Number.isInteger(y)).toBe(true);
+	});
+});
+
+// ─── physicalCenterToApiCoordinate — frame form (M3.6 canonical) ──────────────
+
+describe('physicalCenterToApiCoordinate — frame form (M3.6 canonical)', () => {
+	it('matches the legacy scale form on a 1:1 frame', () => {
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080, dpiScale: 1, apiScale: 1, capturedAt: 0,
+		});
+		const rect: PhysicalRect = {
+			X: 100, Y: 200, Width: 50, Height: 30,
+		};
+		expect(physicalCenterToApiCoordinate(rect, frame))
+			.toEqual(physicalCenterToApiCoordinate(rect, 1, 1));
+	});
+
+	it('folds divide-then-scale into the single linear frame map at 125/150/200% DPI', () => {
+		const apiScale = 1568 / 1920;
+		for (const dpiScale of [1.25, 1.5, 2]) {
+			const frame = physicalScreenshotFrame({
+				logicalWidth: 1920, logicalHeight: 1080, dpiScale, apiScale, capturedAt: 0,
+			});
+			for (const rect of [
+				{
+					X: 0, Y: 0, Width: 1920, Height: 1080,
+				},
+				{
+					X: 61, Y: 23, Width: 377, Height: 241,
+				},
+				{
+					X: 1901, Y: 1023, Width: 13, Height: 29,
+				},
+			]) {
+				const frameResult = physicalCenterToApiCoordinate(rect, frame);
+				const legacyResult = physicalCenterToApiCoordinate(rect, dpiScale, apiScale);
+				expect(frameResult).toEqual(legacyResult);
+			}
+		}
+	});
+
+	it('maps a negative-origin secondary display via frame.origin', () => {
+		// Birincilin sol-üstünde 150% ikincil monitör: mantıksal yerleşim
+		// (-1920, -1080) → fiziksel köken (-2880, -1620). UIA BoundingRectangle
+		// fiziksel pikseldir; merkez hesabı kökene göre kayar, özel durum yok.
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080,
+			originX: -2880, originY: -1620,
+			dpiScale: 1.5, apiScale: 1, capturedAt: 0,
+		});
+		// Monitörün sol üstündeki 60x30 düğme: merkez (-2850, -1605) → (20, 10)
+		const rect: PhysicalRect = {
+			X: -2880, Y: -1620, Width: 60, Height: 30,
+		};
+		expect(physicalCenterToApiCoordinate(rect, frame)).toEqual([20, 10]);
 	});
 });
 
@@ -771,6 +827,57 @@ describe('toProcessedElement', () => {
 		const [x, y] = toProcessedElement(el, 1.3, 0.7).coordinate;
 		expect(Number.isInteger(x)).toBe(true);
 		expect(Number.isInteger(y)).toBe(true);
+	});
+});
+
+// ─── toProcessedElement — frame form (M3.6 canonical) ──────────────────────────
+
+describe('toProcessedElement — frame form (M3.6 canonical)', () => {
+	it('matches the legacy scale form on a 1:1 frame', () => {
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080, dpiScale: 1, apiScale: 1, capturedAt: 0,
+		});
+		const el = makeEl({
+			BoundingRectangle: {
+				X: 100, Y: 200, Width: 80, Height: 30,
+			},
+		});
+		expect(toProcessedElement(el, frame)).toEqual(toProcessedElement(el, 1, 1));
+	});
+
+	it('produces identical values to the legacy scale form at 125/150/200% DPI', () => {
+		const apiScale = 1568 / 1920;
+		for (const dpiScale of [1.25, 1.5, 2]) {
+			const frame = physicalScreenshotFrame({
+				logicalWidth: 1920, logicalHeight: 1080, dpiScale, apiScale, capturedAt: 0,
+			});
+			const el = makeEl({
+				BoundingRectangle: {
+					X: 61, Y: 23, Width: 377, Height: 241,
+				},
+			});
+			expect(toProcessedElement(el, frame)).toEqual(toProcessedElement(el, dpiScale, apiScale));
+		}
+	});
+
+	it('keeps the data shaping (name/type/enabled/automation_id) intact on the frame path', () => {
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080, dpiScale: 1, apiScale: 1, capturedAt: 0,
+		});
+		const el = makeEl({
+			Name: 'OK',
+			ControlType: 'ControlType.Button',
+			AutomationId: 'btnOk',
+			BoundingRectangle: {
+				X: 100, Y: 200, Width: 80, Height: 30,
+			},
+		});
+		const result = toProcessedElement(el, frame);
+		expect(result.name).toBe('OK');
+		expect(result.control_type).toBe('Button');
+		expect(result.enabled).toBe(true);
+		expect(result.automation_id).toBe('btnOk');
+		expect(result.coordinate).toEqual([140, 215]);
 	});
 });
 

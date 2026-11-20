@@ -3,6 +3,8 @@
  * NO @nut-tree-fork/nut-js imports — fully unit-testable without native modules.
  */
 
+import {desktopToImage, type Frame} from '../core/screenspace.js';
+
 // ─── Macro file schema ────────────────────────────────────────────────────────
 
 export type MacroAction = {
@@ -216,21 +218,24 @@ export type CoordinateConverter = (physical: Point) => Point;
 
 /**
  * Fiziksel ekran piksellerini (GetCursorPos) API görüntü koordinatlarına çevirir.
- * dpiScale: fiziksel piksel / mantıksal piksel oranı (örn. 150% DPI = 1.5)
- * apiScale: getSizeToApiScale(...) tarafından döndüren küçültme faktörü
+ *
+ * M3.6: dönüşüm core/screenspace frame'i üzerinden — frame.scale, görüntü
+ * pikselinin fiziksel masaüstü birimine oranıdır (physicalScreenshotFrame:
+ * apiScale / dpiScale). v1'in elle "dpi'ya böl × api ölçekle" zinciri bu tek
+ * doğrusal eşlemeye indirgendi; değerler v1 ile özdeş. Negatif kökenli
+ * monitörler frame.origin'den gelir.
+ *
+ * Frame, çağıranın ölçtüğü geometriden physicalScreenshotFrame ile kurulur
+ * (bkz. macros.ts record_stop).
  */
 export function physicalToApiCoordinate(
 	physical: Point,
-	dpiScale: number,
-	apiScale: number,
+	frame: Frame,
 ): Point {
-	// Fiziksel → mantıksal: DPI ile böl
-	const logicalX = physical.x / dpiScale;
-	const logicalY = physical.y / dpiScale;
-	// Mantıksal → API görüntü alanı: api ölçeği ile çarp
+	const image = desktopToImage(physical, frame);
 	return {
-		x: Math.round(logicalX * apiScale),
-		y: Math.round(logicalY * apiScale),
+		x: Math.round(image.x),
+		y: Math.round(image.y),
 	};
 }
 

@@ -6,6 +6,7 @@ import {
 	assertActionAllowed, auditLog, getAllowedApps, getPolicyErrors, getPolicyWarnings, isAppAllowed, isReadOnlyEnabled,
 } from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
+import {logicalScreenshotFrame} from './screenspace.helpers.js';
 
 export function registerSystem(server: McpServer): void {
 	server.registerTool(
@@ -19,12 +20,21 @@ export function registerSystem(server: McpServer): void {
 		async () => {
 			assertActionAllowed('system_info');
 
-			// Screen dimensions
+			// Screen dimensions (M3.6): the geometry now flows through the one
+			// coordinate model — the logical screenshot-space frame every other
+			// consumer (window, uia, annotate, macros) maps through. The REPORTED
+			// values are unchanged (nut-js logical dims, 0 on failure); the frame
+			// build hardens the read: degenerate 0/NaN dims now fail closed into
+			// the existing {0, 0} report instead of flowing on as "geometry".
+			// A later milestone attaches frame metadata here without touching
+			// the output shape.
 			let screenWidth = 0;
 			let screenHeight = 0;
 			try {
-				screenWidth = await screen.width();
-				screenHeight = await screen.height();
+				const [width, height] = await Promise.all([screen.width(), screen.height()]);
+				logicalScreenshotFrame({logicalWidth: width, logicalHeight: height, capturedAt: Date.now()});
+				screenWidth = width;
+				screenHeight = height;
 			} catch {
 				// Screen detection is best-effort
 			}

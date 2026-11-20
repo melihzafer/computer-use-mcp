@@ -3,8 +3,10 @@ import {z} from 'zod';
 import {getWindows, getActiveWindow, screen} from '@nut-tree-fork/nut-js';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
-import {getSizeToApiScale} from './computer.helpers.js';
 import {runPowerShellJson} from '../platform/win/ps.js';
+import type {Frame} from '../core/screenspace.js';
+import {deriveDpiScale, logicalScreenshotFrame, physicalScreenshotFrame} from './screenspace.helpers.js';
+import {windowRegionToImageRect} from './window.helpers.js';
 import {
 	UIA_PS_SCRIPT,
 	buildUiaScriptArgs,
@@ -39,9 +41,15 @@ export function registerDesktopState(server: McpServer): void {
 
 			assertActionAllowed('desktop_state');
 
-			// Nut-js ekran ölçeği (koordinat dönüşümü için)
+			// Nut-js ekran ölçeği — M3.6: pencere bölgeleri mantıksal gridde
+			// yaşar; görüntü uzayına eşleme tek yetkili modelle yapılır
+			// (logicalScreenshotFrame, apiScale varsayılanı v1 ile aynı).
 			const [logicalW, logicalH] = await Promise.all([screen.width(), screen.height()]);
-			const apiScale = getSizeToApiScale(logicalW, logicalH);
+			const windowFrame: Frame = logicalScreenshotFrame({
+				logicalWidth: logicalW,
+				logicalHeight: logicalH,
+				capturedAt: Date.now(),
+			});
 
 			// Aktif pencere başlığı
 			let activeTitle: string | null = null;
@@ -64,12 +72,20 @@ export function registerDesktopState(server: McpServer): void {
 						}
 
 						const region = await win.getRegion();
+						// M3.6: masaüstü bölge → görüntü pikseli, frame üzerinden —
+						// değerler v1'in Math.round(region × apiScale) ile birebir.
+						const rect = windowRegionToImageRect({
+							left: region.left,
+							top: region.top,
+							width: region.width,
+							height: region.height,
+						}, windowFrame);
 						return {
 							title,
-							x: Math.round(region.left * apiScale),
-							y: Math.round(region.top * apiScale),
-							width: Math.round(region.width * apiScale),
-							height: Math.round(region.height * apiScale),
+							x: rect.x,
+							y: rect.y,
+							width: rect.width,
+							height: rect.height,
 							is_active: activeTitle !== null && title === activeTitle,
 						};
 					} catch {
@@ -125,9 +141,17 @@ export function registerDesktopState(server: McpServer): void {
 			}
 
 			const parsed = coerceUiaOutput(payload);
-			const dpiScale = parsed.ScreenPhysicalWidth > 0
-				? parsed.ScreenPhysicalWidth / logicalW
-				: 1;
+
+			// UIA dörtgenleri FİZİKSEL piksel (M3.6): görüntü uzayına çevrim
+			// physicalScreenshotFrame ile — frame.scale = apiScale / dpiScale,
+			// v1'in böl-çarp zinciriyle özdeş değerler; 100%'da birebir aynı.
+			// dpi türetimi tek kopya: deriveDpiScale.
+			const frame: Frame = physicalScreenshotFrame({
+				logicalWidth: logicalW,
+				logicalHeight: logicalH,
+				dpiScale: deriveDpiScale(parsed.ScreenPhysicalWidth, logicalW),
+				capturedAt: Date.now(),
+			});
 
 			const filtered = filterElements(parsed.Elements, {
 				controlTypes: INTERACTIVE_CONTROL_TYPES,
@@ -138,7 +162,7 @@ export function registerDesktopState(server: McpServer): void {
 			const truncated = totalBeforeFilter >= rawMax || filtered.length >= maxEl;
 
 			const elements = filtered.map((el) => {
-				const processed = toProcessedElement(el, dpiScale, apiScale);
+				const processed = toProcessedElement(el, frame);
 				// Sadece temel alanları döndür (desktop_state için minimal çıktı)
 				return {
 					name: processed.name,

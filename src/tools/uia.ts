@@ -3,7 +3,7 @@ import {z} from 'zod';
 import {screen} from '@nut-tree-fork/nut-js';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
-import {getSizeToApiScale} from './computer.helpers.js';
+import {deriveDpiScale, physicalScreenshotFrame} from './screenspace.helpers.js';
 import {PowerShellError, runPowerShellJson} from '../platform/win/ps.js';
 import {
 	UIA_PS_SCRIPT,
@@ -92,12 +92,18 @@ export function registerUia(server: McpServer): void {
 			// Hata mesajı varsa modele ilet
 			const errorMsg = parsed.Error;
 
-			// Nut-js'ten mantıksal ekran boyutunu al (koordinat dönüşümü için)
+			// Koordinat dönüşümü (M3.6): UIA dörtgenleri FİZİKSEL masaüstü pikselidir;
+			// görüntü uzayına çevrim tek modelle yapılır — physicalScreenshotFrame
+			// (ölçek = apiScale / dpiScale, v1'in böl-çarp zinciriyle özdeş) ve
+			// core/screenspace'in desktopToImage'i. dpiScale türetimi tek kopya:
+			// deriveDpiScale(ScreenPhysicalWidth / logicalW).
 			const [logicalW, logicalH] = await Promise.all([screen.width(), screen.height()]);
-			const apiScale = getSizeToApiScale(logicalW, logicalH);
-			const dpiScale = parsed.ScreenPhysicalWidth > 0
-				? parsed.ScreenPhysicalWidth / logicalW
-				: 1;
+			const frame = physicalScreenshotFrame({
+				logicalWidth: logicalW,
+				logicalHeight: logicalH,
+				dpiScale: deriveDpiScale(parsed.ScreenPhysicalWidth, logicalW),
+				capturedAt: Date.now(),
+			});
 
 			// Elemanları filtrele ve dönüştür
 			const filtered = filterElements(parsed.Elements, {
@@ -105,7 +111,7 @@ export function registerUia(server: McpServer): void {
 				maxElements: maxEl,
 			});
 
-			const elements = filtered.map((el) => toProcessedElement(el, dpiScale, apiScale));
+			const elements = filtered.map((el) => toProcessedElement(el, frame));
 
 			auditLog({tool: 'list_ui_elements', outcome: 'allowed'});
 

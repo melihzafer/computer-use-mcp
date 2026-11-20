@@ -7,7 +7,11 @@ import {screen, imageToJimp} from '@nut-tree-fork/nut-js';
 import sharp from 'sharp';
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
-import {getSizeToApiScale, PNG_ENCODE_OPTIONS} from './computer.helpers.js';
+import {getSizeToApiScale} from './computer.helpers.js';
+// M3.6: PNG encode sözleşmesi artık çekirdek pipeline'dan — computer.helpers
+// kopyası ile bilinçli katman çiftellikti; tüketici burada çekirdeğe geçer.
+import {PNG_ENCODE_OPTIONS} from '../core/imagePipeline.js';
+import {deriveDpiScale, physicalScreenshotFrame} from './screenspace.helpers.js';
 import {runPowerShellJson} from '../platform/win/ps.js';
 import {
 	UIA_PS_SCRIPT,
@@ -86,7 +90,7 @@ export function registerAnnotatedScreenshot(server: McpServer): void {
 				writeFileSync(rawPngPath, pngBuffer);
 
 				// 3. UIA element taraması — paylaşılan statik betik + CU_ARGS
-				const [logicalW] = await Promise.all([screen.width()]);
+				const [logicalW, logicalH] = await Promise.all([screen.width(), screen.height()]);
 				const uiaMaxRaw = Math.min(maxEl * 4, 800);
 
 				let payload: unknown;
@@ -123,23 +127,33 @@ export function registerAnnotatedScreenshot(server: McpServer): void {
 				}
 
 				const parsed = coerceUiaOutput(payload);
-				const dpiScale = parsed.ScreenPhysicalWidth > 0
-					? parsed.ScreenPhysicalWidth / logicalW
-					: 1;
+
+				// 4. Elemanları API rect'e dönüştür (M3.6): fiziksel dörtgen →
+				// görüntü uzayı frame ile. apiScale bu yakalamanın GERÇEK boyutundan
+				// (rawW/rawH, yukarıda), görüntü boyutu da resize sonrası apiW/apiH;
+				// dpi türetimi tek kopya: deriveDpiScale.
+				const frame = physicalScreenshotFrame({
+					logicalWidth: logicalW,
+					logicalHeight: logicalH,
+					dpiScale: deriveDpiScale(parsed.ScreenPhysicalWidth, logicalW),
+					apiScale,
+					imageWidth: apiW,
+					imageHeight: apiH,
+					capturedAt: Date.now(),
+				});
 
 				const filtered = filterElements(parsed.Elements, {
 					controlTypes: INTERACTIVE_CONTROL_TYPES,
 					maxElements: maxEl,
 				});
 
-				// 4. Elemanları API rect'e dönüştür
 				const legendEntries: LegendEntry[] = [];
 				const rectData: {x: number; y: number; w: number; h: number; i: number}[] = [];
 
 				for (let i = 0; i < filtered.length; i++) {
 					const el = filtered[i]!;
 					const rect = el.BoundingRectangle!;
-					const apiRect = physicalRectToApiRect(rect, dpiScale, apiScale);
+					const apiRect = physicalRectToApiRect(rect, frame);
 					const center = apiRectCenter(apiRect);
 
 					const rawType = el.ControlType ?? el.LocalizedControlType ?? 'Unknown';

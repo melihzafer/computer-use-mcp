@@ -18,7 +18,9 @@ import {z} from 'zod';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
 import {encodePowerShellCommand, PS_ARGS_ENV_VAR, runPowerShellJson} from '../platform/win/ps.js';
 import {jsonResult} from '../utils/response.js';
-import {getSizeToApiScale} from './computer.helpers.js';
+import {resolveDpiScale} from './computer.helpers.js';
+import {physicalScreenshotFrame, readPrimaryDisplayScale} from './screenspace.helpers.js';
+import type {Frame} from '../core/screenspace.js';
 import {ActionEnum, executeComputerAction} from './computer.execute.js';
 import {showNotification, attributedTitle} from './notify.js';
 import {
@@ -62,6 +64,15 @@ function getControlFilePath(): string {
 // ─── Geçerli aksiyon isimleri (ActionEnum'dan) ────────────────────────────────
 
 const VALID_ACTION_NAMES: ReadonlySet<string> = new Set(ActionEnum.options);
+
+/**
+ * Placeholder extents for the 1:1 fallback frame in record_stop. The
+ * conversion only reads frame.scale and frame.origin; these exist solely
+ * so createFrame's geometric validation passes when the real nut-js dims
+ * could not be read.
+ */
+const FALLBACK_LOGICAL_WIDTH = 1920;
+const FALLBACK_LOGICAL_HEIGHT = 1080;
 
 // ─── Aksiyon şeması (batch.ts ile aynı) ──────────────────────────────────────
 
@@ -652,26 +663,43 @@ export function registerMacros(server: McpServer): void {
 
 			const rawEvents = parseRecorderLines(lines);
 
-			// Koordinat dönüşüm ölçeğini hesapla (fiziksel → API görüntü alanı)
-			let dpiScale = 1;
-			let apiScale = 1;
+			// Koordinat dönüşüm frame'i (M3.6): GetCursorPos FİZİKSEL masaüstü
+			// pikseli yazar; görüntü uzayına çevrim tek doğrusal eşlemeyle
+			// yapılır — physicalScreenshotFrame (frame.scale = apiScale/dpiScale,
+			// v1'in "dpi'ya böl × api ölçekle" zinciriyle özdeş değerler).
+			// apiScale varsayılanı frame kurucusunun içinde bütçe ölçeğinden
+			// gelir; bu dosyada ikinci bir ölçek kopyası yoktur.
+			let frame: Frame;
 			try {
 				// Win32'de nut-js mantıksal piksel döndürür
 				const logicalWidth = await screen.width();
 				const logicalHeight = await screen.height();
-				apiScale = getSizeToApiScale(logicalWidth, logicalHeight);
-				// Fiziksel piksel / mantıksal piksel = DPI ölçeği
-				// GetCursorPos fiziksel piksel döndürür; nut-js.screen mantıksal piksel
-				// Windows'ta standart DPI 96 (scale=1.0), 150% = 1.5, vb.
-				// process.env.COMPUTER_USE_DPI_SCALE geçersiz kılma için kullanılabilir
-				const envDpi = process.env.COMPUTER_USE_DPI_SCALE;
-				dpiScale = envDpi !== undefined ? parseFloat(envDpi) || 1 : 1;
+				// resolveDpiScale: COMPUTER_USE_DPI_SCALE override'u önce,
+				// sonra OS'in birincil monitör ölçeği (listWindowsDisplays),
+				// sonra 1.
+				const dpiScale = resolveDpiScale(
+					process.env.COMPUTER_USE_DPI_SCALE,
+					await readPrimaryDisplayScale(),
+				);
+				frame = physicalScreenshotFrame({
+					logicalWidth,
+					logicalHeight,
+					dpiScale,
+					capturedAt: Date.now(),
+				});
 			} catch {
-				// Ölçek alınamazsa varsayılan 1 kullan
+				// Ölçek alınamazsa varsayılan 1:1 kullan — v1 davranışı
+				frame = physicalScreenshotFrame({
+					logicalWidth: FALLBACK_LOGICAL_WIDTH,
+					logicalHeight: FALLBACK_LOGICAL_HEIGHT,
+					apiScale: 1,
+					dpiScale: 1,
+					capturedAt: Date.now(),
+				});
 			}
 
 			const convert = (p: {x: number; y: number}) =>
-				physicalToApiCoordinate(p, dpiScale, apiScale);
+				physicalToApiCoordinate(p, frame);
 
 			const actions = eventsToActions(rawEvents, convert);
 
