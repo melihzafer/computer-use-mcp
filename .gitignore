@@ -124,3 +124,7 @@ computer-use-mcp.dxt
 *.mcpb
 test-mcpb-client/
 .github/tmp/
+
+# Native sidecar build artifacts
+native/win-sidecar/*.exe
+native/win-sidecar/*.pdb
