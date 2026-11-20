@@ -51,7 +51,10 @@ unabridged parent paths. One benign warning (CS1701, the winmds' System.Runtime
 reference unifying with the facade) is expected on every build.
 
 The script fails with the compiler exit code on any error and produces
-`sidecar.exe` next to the sources. Requires the inbox .NET Framework 4.x
+`sidecar.exe` next to the sources, then installs a copy at
+`<repo>/dist/native/win-sidecar/sidecar.exe` — the path the compiled
+client resolves first and the only one a published package ships (a
+failed install fails the build). Requires the inbox .NET Framework 4.x
 compiler (present on every supported Windows install). `WindowsBase` carries
 `System.Windows.Rect` (UIA `BoundingRectangle`); the winmds are the OS copies
 under `%WINDIR%\System32\WinMetadata`, and `System.Runtime.WindowsRuntime.dll`

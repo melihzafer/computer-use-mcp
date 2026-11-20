@@ -7,10 +7,16 @@
 # projection and the System.Runtime facade from the .NET Framework targeting
 # pack). Everything resolves from inbox locations by wildcard.
 #
+# On success the binary is left here AND installed into
+# <repo>/dist/native/win-sidecar/sidecar.exe — the path the compiled client
+# (dist/platform/win/sidecarClient.js) resolves first and the only location
+# a published package (`files: ["dist"]`) ships.
+#
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File native/win-sidecar/build.ps1
 #
-# Exits 0 on success, or with the csc.exe exit code on failure.
+# Exits 0 on success, with the csc.exe exit code on a compile failure, or 1
+# when the dist install fails.
 
 $ErrorActionPreference = 'Stop'
 
@@ -87,5 +93,27 @@ if ($exit -ne 0) {
     exit $exit
 }
 
-Write-Host "Built $(Join-Path $root 'sidecar.exe')"
+# Install the binary where the compiled client resolves it first. The
+# published package ships only dist/, so without this copy a packaged
+# install would have no sidecar to spawn. The build output here stays too.
+$packageRoot = Split-Path -Parent (Split-Path -Parent $root)
+$distDir = Join-Path $packageRoot 'dist\native\win-sidecar'
+$builtExe = Join-Path $root 'sidecar.exe'
+$installedExe = Join-Path $distDir 'sidecar.exe'
+
+try {
+    New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+    Copy-Item -LiteralPath $builtExe -Destination $distDir -Force
+} catch {
+    Write-Host "ERROR: failed to install sidecar.exe into '$distDir': $($_.Exception.Message)" -ForegroundColor Red
+    exit 1
+}
+
+if (-not (Test-Path -LiteralPath $installedExe)) {
+    Write-Host "ERROR: installed sidecar.exe is missing at '$installedExe'" -ForegroundColor Red
+    exit 1
+}
+
+Write-Host "Built $builtExe"
+Write-Host "Installed $installedExe"
 exit 0

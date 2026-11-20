@@ -2,6 +2,7 @@
  * Windows native sidecar client (M4.2 / WS4.2).
  *
  * Speaks the control protocol of the native Windows sidecar (WS4.1,
+ * `dist/native/win-sidecar/sidecar.exe`, installed there by build.ps1 from
  * `native/win-sidecar/sidecar.exe`) over one long-lived child process:
  * newline-delimited JSON on stdin/stdout, diagnostics on stderr.
  *
@@ -43,6 +44,7 @@
 import {spawn as spawnChildProcess} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {EventEmitter} from 'node:events';
+import {existsSync} from 'node:fs';
 import {readFile as readFileFromDisk} from 'node:fs/promises';
 import {dirname, join} from 'node:path';
 import type {Readable, Writable} from 'node:stream';
@@ -55,8 +57,19 @@ export const SIDECAR_PATH_ENV_VAR = 'COMPUTER_USE_SIDECAR_PATH';
 /** Environment variable pinning the sidecar binary by SHA-256 (64 hex chars, optional `sha256:` prefix). */
 export const SIDECAR_SHA256_ENV_VAR = 'COMPUTER_USE_SIDECAR_SHA256';
 
-/** Default sidecar executable, relative to the package root. */
+/** Default sidecar executable in the source tree, relative to the package root. */
 export const DEFAULT_SIDECAR_PATH = 'native/win-sidecar/sidecar.exe';
+
+/**
+ * Packaged sidecar executable, relative to the package root.
+ * `native/win-sidecar/build.ps1` copies its build output here so the
+ * published package (`files: ["dist"]`) ships the binary the compiled
+ * client resolves first.
+ */
+export const PACKAGED_SIDECAR_PATH = 'dist/native/win-sidecar/sidecar.exe';
+
+/** Default sidecar candidates under the package root, in resolution order. */
+export const DEFAULT_SIDECAR_PATHS: readonly string[] = [PACKAGED_SIDECAR_PATH, DEFAULT_SIDECAR_PATH];
 
 /** Per-request deadline for regular methods. */
 export const DEFAULT_REQUEST_TIMEOUT_MS = 2_000;
@@ -475,7 +488,22 @@ function snippetOf(line: string): string {
 
 /** Package root: src/platform/win → repo root, dist/platform/win → package root. */
 function resolvePackageRoot(): string {
-	return dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+	return dirname(dirname(dirname(dirname(fileURLToPath(import.meta.url)))));
+}
+
+/**
+ * Resolve the default executable under `packageRoot`: the first existing
+ * candidate — the packaged dist install first, then the source-tree build
+ * — or the packaged path when neither exists, so a missing binary always
+ * surfaces the path a published package would ship. Shared with the
+ * `auto` probe (platform/select.ts) so the probe never checks a path the
+ * client would not spawn.
+ */
+export function resolveDefaultSidecarPath(packageRoot: string): string {
+	const existing = DEFAULT_SIDECAR_PATHS
+		.map((relative) => join(packageRoot, relative))
+		.find((candidate) => existsSync(candidate));
+	return existing ?? join(packageRoot, PACKAGED_SIDECAR_PATH);
 }
 
 /**
@@ -515,8 +543,6 @@ export class SidecarClient extends EventEmitter {
 	private readonly spawn: SidecarSpawn;
 	private readonly clock: SidecarClock;
 	private readonly readFile: SidecarFileReader;
-	private readonly defaultExePath: string;
-
 	private child: AttachedSidecar | null = null;
 	private spawnPromise: Promise<AttachedSidecar> | null = null;
 	private readonly pending = new Map<number, PendingRequest>();
@@ -534,7 +560,6 @@ export class SidecarClient extends EventEmitter {
 		this.spawn = options.spawn ?? defaultSpawn;
 		this.clock = options.clock ?? defaultClock;
 		this.readFile = options.readFile ?? defaultReadFile;
-		this.defaultExePath = join(resolvePackageRoot(), DEFAULT_SIDECAR_PATH);
 	}
 
 	/** True while a sidecar process is attached (not necessarily healthy). */
@@ -920,7 +945,11 @@ export class SidecarClient extends EventEmitter {
 		return attached;
 	}
 
-	/** Configured executable: the env override verbatim, else the packaged default. */
+	/**
+	 * Configured executable: the {@link SIDECAR_PATH_ENV_VAR} override
+	 * verbatim, else the first default candidate that exists (resolved per
+	 * spawn, so building the sidecar after startup is picked up too).
+	 */
 	private resolveExePath(): string {
 		const raw = this.env[SIDECAR_PATH_ENV_VAR];
 		const configured = typeof raw === 'string' ? raw.trim() : '';
@@ -928,7 +957,7 @@ export class SidecarClient extends EventEmitter {
 			return configured;
 		}
 
-		return this.defaultExePath;
+		return resolveDefaultSidecarPath(resolvePackageRoot());
 	}
 
 	/** Refuse to spawn unless the binary matches the configured SHA-256 pin (when one is set). */

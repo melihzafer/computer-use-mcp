@@ -18,12 +18,12 @@
  * `createBackend`.
  */
 import {existsSync} from 'node:fs';
-import {dirname, join} from 'node:path';
+import {dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import type {PlatformBackend} from './backend.js';
 import type {FakeBackendOptions} from './fake/backend.js';
 import type {SidecarBackend, SidecarClientLike} from './win/winBackend.js';
-import {DEFAULT_SIDECAR_PATH, SIDECAR_PATH_ENV_VAR, type SidecarClientOptions} from './win/sidecarClient.js';
+import {resolveDefaultSidecarPath, SIDECAR_PATH_ENV_VAR, type SidecarClientOptions} from './win/sidecarClient.js';
 
 /** Environment variable that chooses the backend. */
 export const BACKEND_ENV_VAR = 'COMPUTER_USE_BACKEND';
@@ -81,9 +81,9 @@ export function resolveBackendName(
 
 /**
  * The sidecar executable the `auto` probe checks: the
- * {@link SIDECAR_PATH_ENV_VAR} override verbatim, else the packaged
- * default. Mirrors the client's own resolution, so the probe never
- * spawns a path it did not check.
+ * {@link SIDECAR_PATH_ENV_VAR} override verbatim, else the same default
+ * the client resolves. Mirrors the client's own resolution, so the probe
+ * never spawns a path it did not check.
  */
 export function sidecarBinaryPath(env: NodeJS.ProcessEnv = process.env): string {
 	const raw = env[SIDECAR_PATH_ENV_VAR];
@@ -92,12 +92,12 @@ export function sidecarBinaryPath(env: NodeJS.ProcessEnv = process.env): string 
 		return configured;
 	}
 
-	return join(resolvePackageRoot(), DEFAULT_SIDECAR_PATH);
+	return resolveDefaultSidecarPath(resolvePackageRoot());
 }
 
 /** Package root: src/platform → repo root, dist/platform → package root. */
 function resolvePackageRoot(): string {
-	return dirname(dirname(fileURLToPath(import.meta.url)));
+	return dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 }
 
 export type CreateBackendOptions = {
