@@ -223,6 +223,12 @@ describe.each([
 				'snapshot',
 				'act',
 				'wait',
+				// M7.2: the five consolidated v2 tools, after every v1 tool.
+				'window',
+				'app',
+				'clipboard',
+				'system',
+				'batch',
 			]);
 			expect(result.tools[0]).toMatchObject({
 				name: 'computer',

@@ -3,9 +3,10 @@ import type {ToolName} from './types.js';
 import {DEFAULT_TOOLSET, TOOL_NAMES} from './types.js';
 
 /**
- * The 37 names in registerAll order. Duplicated here on purpose: this file
+ * The 42 names in registerAll order. Duplicated here on purpose: this file
  * drifts loudly (order, count, spelling) if src/core/types.ts changes
- * without the catalog following.
+ * without the catalog following. The five M7.2 consolidated v2 tools
+ * (window / app / clipboard / system / batch) append after `wait`.
  */
 const EXPECTED_NAMES: readonly ToolName[] = [
 	'computer',
@@ -45,10 +46,15 @@ const EXPECTED_NAMES: readonly ToolName[] = [
 	'snapshot',
 	'act',
 	'wait',
+	'window',
+	'app',
+	'clipboard',
+	'system',
+	'batch',
 ];
 
 describe('TOOL_NAMES (frozen)', () => {
-	it('lists the 37 registered tools in registration order', () => {
+	it('lists the 42 registered tools in registration order', () => {
 		expect([...TOOL_NAMES]).toEqual(EXPECTED_NAMES);
 	});
 
@@ -58,7 +64,7 @@ describe('TOOL_NAMES (frozen)', () => {
 
 	it('is a readonly tuple of ToolName', () => {
 		const names: readonly ToolName[] = TOOL_NAMES;
-		expect(names).toHaveLength(37);
+		expect(names).toHaveLength(42);
 	});
 });
 

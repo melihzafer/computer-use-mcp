@@ -19,9 +19,11 @@
 // ─── Tool identity ─────────────────────────────────────────────────────────────
 
 /**
- * The 37 tool names registered by `registerAll` in `src/tools/index.ts`, in
- * registration order. The catalog (WS2.1) and the v1 alias layer (WS7.3)
- * cover exactly these names — no more, no fewer.
+ * The 42 tool names registered by `registerAll` in `src/tools/index.ts`, in
+ * registration order: the 37 v1 names plus the five M7.2 consolidated v2
+ * tools (window / app / clipboard / system / batch) appended after `wait`.
+ * The catalog (WS2.1) and the v1 alias layer (WS7.3) cover exactly these
+ * names — no more, no fewer.
  */
 export type ToolName =
 	| 'computer'
@@ -60,16 +62,22 @@ export type ToolName =
 	| 'browser_eval'
 	| 'snapshot'
 	| 'act'
-	| 'wait';
+	| 'wait'
+	| 'window'
+	| 'app'
+	| 'clipboard'
+	| 'system'
+	| 'batch';
 
 /**
  * Toolset selector for `COMPUTER_USE_TOOLSETS` / `PolicyConfig.toolsets`.
  *
- * - `core` — the default 14-tool surface (plus its v1 aliases).
+ * - `core` — the default 19-tool surface (14 v1 names plus their 5 M7.2
+ *   consolidated v2 names, and the v1 aliases that stay registered).
  * - Capability groups, one per opt-in toolset: `perception`, `browser`,
  *   `workflow`, `process`, `shell`, `fs`, `web`, `registry`, `notify`,
  *   `vdesktop`.
- * - `all` — every toolset, i.e. today's full 37-tool surface.
+ * - `all` — every toolset, i.e. today's full 42-tool surface.
  */
 export type Toolset =
 	| 'core'
@@ -173,7 +181,7 @@ export type McpToolAnnotations = {
  * tables, registration-time filtering and `scripts/gen-catalog.mjs`.
  */
 export type ToolCatalogEntry = {
-	/** Registered MCP tool id; one of the 37 known names. */
+	/** Registered MCP tool id; one of the 42 known names. */
 	name: ToolName;
 	/** Short human title shown in tools/list (the MCP `title` field). */
 	title: string;
@@ -409,10 +417,12 @@ export type JsonObject = Record<string, JsonValue>;
 export type AssertNever<T extends never> = T;
 
 /**
- * The 37 registered tool names, in `registerAll` order — the committed
- * order of tools/list. `satisfies` rejects any entry that is not a
- * `ToolName`; `MissingToolNames` fails compilation if a `ToolName` is
- * missing here. Keep in sync with `ToolName`.
+ * The 42 registered tool names, in `registerAll` order — the committed
+ * order of tools/list. The five M7.2 consolidated v2 tools register after
+ * every v1 tool (registerAll calls `registerConsolidatedV2` last), so the
+ * list order matches this array exactly. `satisfies` rejects any entry
+ * that is not a `ToolName`; `MissingToolNames` fails compilation if a
+ * `ToolName` is missing here. Keep in sync with `ToolName`.
  */
 export const TOOL_NAMES = [
 	'computer',
@@ -452,6 +462,11 @@ export const TOOL_NAMES = [
 	'snapshot',
 	'act',
 	'wait',
+	'window',
+	'app',
+	'clipboard',
+	'system',
+	'batch',
 ] as const satisfies readonly ToolName[];
 
 /**
@@ -463,7 +478,7 @@ export type MissingToolNames = AssertNever<Exclude<ToolName, (typeof TOOL_NAMES)
 
 /**
  * The toolset enabled when the policy selects none
- * (`COMPUTER_USE_TOOLSETS` unset): the 14-tool `core` surface. Frozen —
+ * (`COMPUTER_USE_TOOLSETS` unset): the 19-tool `core` surface. Frozen —
  * changing it is a breaking change, not a refactor.
  */
 export const DEFAULT_TOOLSET: Toolset = 'core';

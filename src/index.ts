@@ -1,6 +1,7 @@
 // Library exports for programmatic usage
 import {createRequire} from 'node:module';
 import {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
+import {TOOL_CATALOG} from './core/catalog.js';
 import type {JsonObject} from './core/types.js';
 import type {PolicyConfig} from './core/types.js';
 import {SERVER_INSTRUCTIONS} from './instructions.js';
@@ -23,7 +24,7 @@ export type CreateServerOptions = {
 	/**
 	 * Explicit effective policy. Supplied: the policy-aware proxy filters
 	 * the registered tools (platform, toolsets, enable flags). Absent:
-	 * registration keeps the legacy surface (all 37 catalogued tools,
+	 * registration keeps the legacy surface (all 42 catalogued tools,
 	 * platform permitting) instead of the loader's core-only standard
 	 * default — the e2e tools/list expectation pins that surface — while
 	 * the loaded policy is still resolved and exposed through the
@@ -37,6 +38,9 @@ const POLICY_URI = 'policy://effective';
 
 /** Server-status resource URI served on every server. */
 const STATUS_URI = 'status://current';
+
+/** Tool-catalog resource URI served on every server (M7.4). */
+const CATALOG_URI = 'catalog://tools';
 
 /**
  * Transport auth mode derived from the environment, for the status
@@ -81,7 +85,7 @@ function registerStatusResources(server: McpServer, loaded: PolicyLoadResult, re
 	server.registerResource('policy', POLICY_URI, {
 		title: 'Effective policy',
 		description: 'The effective policy resolved from the policy file, the legacy COMPUTER_USE_* environment variables and the built-in defaults, plus the fatal loader errors that explain any fallback. '
-			+ 'Registration filtering applies only when an explicit policy is passed to createServer; the default keeps the legacy 37-tool surface.',
+			+ 'Registration filtering applies only when an explicit policy is passed to createServer; the default keeps the legacy 42-tool surface.',
 		mimeType: 'application/json',
 	}, async () => ({
 		contents: [{
@@ -105,17 +109,77 @@ function registerStatusResources(server: McpServer, loaded: PolicyLoadResult, re
 }
 
 /**
+ * Register the tool-catalog resource (M7.4): `catalog://tools` serves the
+ * full 42-entry catalog — one {name, toolset, readOnly} row per tool in
+ * registration order. This is the WHOLE catalog, not the visible
+ * surface: platform/policy filtering decides which of these appear in
+ * tools/list, and the difference between the two lists is exactly what
+ * a client can diagnose here.
+ */
+function registerCatalogResource(server: McpServer): void {
+	server.registerResource('catalog', CATALOG_URI, {
+		title: 'Tool catalog',
+		description: 'Every catalogued tool (name, toolset, readOnly) in registration order — the full surface before platform/policy filtering. Compare with tools/list to see what the effective policy disabled.',
+		mimeType: 'application/json',
+	}, async () => ({
+		contents: [{
+			uri: CATALOG_URI,
+			mimeType: 'application/json',
+			text: JSON.stringify({
+				count: TOOL_CATALOG.length,
+				tools: TOOL_CATALOG.map((entry) => ({
+					name: entry.name,
+					toolset: entry.toolset,
+					readOnly: entry.annotations.readOnlyHint,
+				})),
+			}, null, 2),
+		}],
+	}));
+}
+
+/**
+ * The `computer-use` prompt (M7.4): the session bootstrap a client can
+ * pull explicitly (`prompts/get`) instead of relying on the initialize
+ * instructions. User-role, task-agnostic, and routed to the v2 names —
+ * the same rules SERVER_INSTRUCTIONS pins, framed as a first task.
+ */
+const COMPUTER_USE_PROMPT = 'Drive this desktop with computer-use-mcp. '
+	+ 'Call system (v1 alias system_info) first to learn the OS, displays, active window and policy, '
+	+ 'then computer get_screenshot to see the screen. '
+	+ 'On Windows prefer the refs-first loop: snapshot the foreground window, act on refs (act {ref: "e12", action: "click"}), wait for UI changes; fall back to list_ui_elements or annotated_screenshot coordinates only when refs fail. '
+	+ 'Windows: window with action "list", then the exact title. '
+	+ 'Apps: app (name, path, or http(s):// URL). '
+	+ 'Text: clipboard write, then paste. '
+	+ 'Sequences: batch runs up to 50 computer actions in one call. '
+	+ 'Gated tools may be denied by the effective policy — read policy://effective before changing configuration.';
+
+/** Register the `computer-use` prompt (M7.4). */
+function registerPrompts(server: McpServer): void {
+	server.registerPrompt('computer-use', {
+		title: 'Computer use',
+		description: 'Bootstrap a computer-use session: the routing guide for observing and driving the desktop, as a user message.',
+	}, async () => ({
+		messages: [{
+			role: 'user',
+			content: {type: 'text', text: COMPUTER_USE_PROMPT},
+		}],
+	}));
+}
+
+/**
  * Build the computer-use MCP server.
  *
  * - an explicit `options.policy` governs registration through the
  *   policy-aware proxy (tools denied by platform/toolset/flags are absent
  *   from tools/list);
- * - without one, registration keeps the legacy surface (all 37
+ * - without one, registration keeps the legacy surface (all 42
  *   catalogued tools) via `registerAll`'s legacy default, and the loader's
  *   effective policy is still resolved for the resources below;
  * - `instructions` routes the model (src/instructions.ts);
- * - the `policy://effective` and `status` resources expose the effective
- *   policy, its warnings/errors, the platform and the auth mode.
+ * - the `policy://effective`, `status` and `catalog://tools` resources
+ *   expose the effective policy, its warnings/errors, the platform, the
+ *   auth mode and the full tool catalog;
+ * - the `computer-use` prompt (M7.4) serves the session bootstrap.
  */
 export function createServer(options?: CreateServerOptions): McpServer {
 	const explicit = options?.policy;
@@ -134,6 +198,8 @@ export function createServer(options?: CreateServerOptions): McpServer {
 
 	registerAll(server, explicit === undefined ? undefined : {policy: explicit});
 	registerStatusResources(server, loaded, explicit === undefined ? 'legacy-default' : 'policy');
+	registerCatalogResource(server);
+	registerPrompts(server);
 
 	return server;
 }

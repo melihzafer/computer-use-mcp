@@ -26,6 +26,7 @@ import {registerBrowser} from './browser.js';
 import {registerSnapshot} from './snapshot.js';
 import {registerAct} from './act.js';
 import {registerWait} from './wait.js';
+import {registerConsolidatedV2, recordHandlers, visibleV1Aliases} from './v2/consolidated.js';
 
 /**
  * Registration options for {@link registerAll}.
@@ -33,9 +34,12 @@ import {registerWait} from './wait.js';
  * - `policy` supplied: the policy-aware proxy filters the surface —
  *   toolset membership, the run_powershell / file_system / browser_eval
  *   enable flags and the platform all apply (`registerCataloguedTool`).
+ *   The five M7.2 consolidated v2 tools filter by the same rule; the
+ *   v1 aliases of an enabled v2 tool stay registered (nothing is
+ *   deleted).
  * - `policy` absent: the LEGACY default applies — the unrestricted
  *   {@link LEGACY_DEFAULT_POLICY} keeps the behaviour-parity surface
- *   (all 37 catalogued tools, platform permitting), NOT the loader's
+ *   (all 42 catalogued tools, platform permitting), NOT the loader's
  *   core-only standard default. The explicit-policy test in
  *   `tools/index.test.ts` documents the filtered surface.
  */
@@ -46,16 +50,24 @@ export type RegisterAllOptions = {
 };
 
 export function registerAll(server: McpServer, options?: RegisterAllOptions): void {
-	const registrar: ToolRegistrar = createPolicyAwareServer(server, {
-		policy: options?.policy ?? LEGACY_DEFAULT_POLICY,
-		platform: options?.platform ?? (process.platform as Platform),
-	});
+	const policy: PolicyConfig = options?.policy ?? LEGACY_DEFAULT_POLICY;
+	const platform: Platform = options?.platform ?? (process.platform as Platform);
+
+	const registrar: ToolRegistrar = createPolicyAwareServer(server, {policy, platform});
+
+	// M7.2 handler capture: the v1 modules register through a recording
+	// proxy that forwards every call to the policy-aware proxy untouched
+	// (platform/toolset/flag visibility, catalog metadata and the M6
+	// guards all stay downstream) while storing the handler by name —
+	// before any filtering, so the v2 adapters can always reach them.
+	const recording = recordHandlers(registrar);
 
 	// Registration bridge: the tool modules are typed against the SDK's
-	// McpServer, and the proxy implements exactly the registerTool surface
-	// they use — the widening is safe by construction and happens only
-	// here, at the single seam between M2's call sites and the interceptor.
-	const target = registrar as unknown as McpServer;
+	// McpServer, and the recording proxy implements exactly the
+	// registerTool surface they use — the widening is safe by
+	// construction and happens only here, at the single seam between
+	// M2's call sites and the interceptor.
+	const target = recording as unknown as McpServer;
 
 	registerComputer(target);
 	registerWindowTools(target);
@@ -85,4 +97,16 @@ export function registerAll(server: McpServer, options?: RegisterAllOptions): vo
 	registerSnapshot(target);
 	registerAct(target);
 	registerWait(target);
+
+	// M7.2: the five consolidated v2 tools, after every v1 tool exactly
+	// as TOOL_NAMES commits. They route onto the captured v1 handlers
+	// through the same policy-aware registrar, so catalog metadata, the
+	// M6 confirm broker and the optional rate limiter apply unchanged.
+	registerConsolidatedV2(registrar, recording.handlers);
+
+	// M7.3: the v1 alias count at startup — the operator-visible sign
+	// that the compatibility surface is on. The count mirrors what the
+	// proxy actually registered for the alias set under this policy on
+	// this platform (stderr, not stdout: stdio transport owns stdout).
+	console.error(`computer-use-mcp: registered ${visibleV1Aliases(policy, platform).length} v1 aliases`);
 }

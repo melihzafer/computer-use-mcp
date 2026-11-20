@@ -279,7 +279,10 @@ describe('registerCataloguedTool', () => {
 		const registration = soleRegistration(registrations);
 		expect(registration.name).toBe('clipboard_read');
 		expect(registration.config.title).toBe('Clipboard Read');
-		expect(registration.config.description).toBe('Read the current text content of the clipboard.');
+		// M7.3 alias marking: the v1 core tools keep registering, but
+		// their catalog descriptions carry the [deprecated → v2] prefix
+		// that steers the model to the consolidated spelling.
+		expect(registration.config.description).toBe('[deprecated → clipboard] Read the current text content of the clipboard. Prefer the v2 clipboard tool with action "read".');
 		expect(registration.config.annotations).toEqual({
 			readOnlyHint: true,
 			destructiveHint: false,

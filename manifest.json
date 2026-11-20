@@ -84,31 +84,31 @@
     },
     {
       "name": "list_windows",
-      "description": "List all open windows with their titles and positions (screenshot pixel space); use before manage_window."
+      "description": "[deprecated → window] List all open windows with their titles and positions (screenshot pixel space); use before manage_window. Prefer the v2 window tool with action \"list\"."
     },
     {
       "name": "manage_window",
-      "description": "Focus, minimize, maximize, restore, move, resize or close a window by its unique title."
+      "description": "[deprecated → window] Focus, minimize, maximize, restore, move, resize or close a window by its unique title. Prefer the v2 window tool."
     },
     {
       "name": "open_application",
-      "description": "Open an application, file or http(s):// URL by name or path; UNC paths and non-web URI schemes are blocked."
+      "description": "[deprecated → app] Open an application, file or http(s):// URL by name or path; UNC paths and non-web URI schemes are blocked. Prefer the v2 app tool."
     },
     {
       "name": "clipboard_read",
-      "description": "Read the current text content of the clipboard."
+      "description": "[deprecated → clipboard] Read the current text content of the clipboard. Prefer the v2 clipboard tool with action \"read\"."
     },
     {
       "name": "clipboard_write",
-      "description": "Write text to the clipboard; strongly preferred over typing long or special-character text."
+      "description": "[deprecated → clipboard] Write text to the clipboard; strongly preferred over typing long or special-character text. Prefer the v2 clipboard tool with action \"write\"."
     },
     {
       "name": "system_info",
-      "description": "Get OS, screen resolution, active window and policy/environment info; call once at session start."
+      "description": "[deprecated → system] Get OS, screen resolution, active window and policy/environment info; call once at session start. Prefer the v2 system tool."
     },
     {
       "name": "computer_batch",
-      "description": "Run up to 50 computer actions in one sequential call, stopping at the first error by default."
+      "description": "[deprecated → batch] Run up to 50 computer actions in one sequential call, stopping at the first error by default. Prefer the v2 batch tool."
     },
     {
       "name": "list_ui_elements",
@@ -225,6 +225,26 @@
     {
       "name": "wait",
       "description": "Wait until a UI condition holds — cheaper and more reliable than sleeping between actions. Conditions: exists (a snapshot ref re-matches a live element; resolves against the LATEST snapshot), name (an element name containing value appears; waited server-side), value (an element value containing value appears; polled). Returns {found, snapshot_id? when found via a ref, hint? when not found}. A stale or unknown ref is not an error here, just found:false — take a fresh snapshot. Backend failures are reported as BACKEND_UNAVAILABLE errors, distinct from a condition not being met."
+    },
+    {
+      "name": "window",
+      "description": "v2 consolidated window control. Actions: list (all open windows with titles and positions, in screenshot pixel space) or focus, minimize, maximize, restore, close, move, resize on one window — every action except list requires title, a unique case-insensitive match. close sends the platform close shortcut (Alt+F4 / Cmd+W) and can discard unsaved work. Replaces list_windows and manage_window."
+    },
+    {
+      "name": "app",
+      "description": "v2 consolidated app launcher: open an application, file or http(s):// URL by name or path (e.g. \"notepad\", \"Google Chrome\", a full path, a URL); UNC paths and non-web URI schemes are blocked. Replaces open_application."
+    },
+    {
+      "name": "clipboard",
+      "description": "v2 consolidated clipboard access. Actions: read (current clipboard text) or write (text to place on the clipboard — strongly preferred over typing long or special-character text; paste with ctrl+v / cmd+v). Replaces clipboard_read and clipboard_write."
+    },
+    {
+      "name": "system",
+      "description": "v2 consolidated system probe: OS, screen resolution, active window and policy/environment info. Call once at the start of a session to understand the machine. Replaces system_info."
+    },
+    {
+      "name": "batch",
+      "description": "v2 consolidated sequence runner: run up to 50 computer actions in ONE call (e.g. click → type → key), stopping at the first error by default. Reduces round-trips; returns a per-step summary and the final screenshot if any action took one. Replaces computer_batch."
     }
   ],
   "compatibility": {

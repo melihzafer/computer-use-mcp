@@ -43,7 +43,12 @@ import {
 
 const coordinateSchema = z.array(z.number()).length(2);
 
-const actionSchema = z.object({
+/**
+ * One batch step's schema. Exported since M7.2: the consolidated v2 `batch`
+ * tool (src/tools/v2/consolidated.ts) reuses this exact shape for its own
+ * strict schema instead of duplicating the step contract.
+ */
+export const batchStepSchema = z.object({
 	action: ActionEnum,
 	coordinate: coordinateSchema.optional(),
 	text: z.string().optional(),
@@ -54,7 +59,7 @@ const actionSchema = z.object({
 }).strict();
 
 /** One validated batch step, exactly as the SDK hands it to the handler. */
-type ValidatedAction = z.infer<typeof actionSchema>;
+type ValidatedAction = z.infer<typeof batchStepSchema>;
 
 // ─── Run types ──────────────────────────────────────────────────────────────
 
@@ -565,7 +570,7 @@ export function registerBatch(server: McpServer): void {
 				+ 'Reduces round-trips. Stops at the first error by default. '
 				+ 'Returns a per-step summary and the final screenshot if any action took one.',
 			inputSchema: z.object({
-				actions: z.array(actionSchema).min(1).max(50)
+				actions: z.array(batchStepSchema).min(1).max(50)
 					.describe('Ordered list of computer actions to execute (1–50). Same fields as the computer tool.'),
 				stop_on_error: z.boolean().optional()
 					.describe('Stop execution on the first failed step (default true). Set false to collect all errors and continue.'),

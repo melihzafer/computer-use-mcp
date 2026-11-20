@@ -1,5 +1,6 @@
 /**
- * Static catalog of the 37 tools `registerAll` registers (M2.1 / WS2.1).
+ * Static catalog of the 42 tools `registerAll` registers (M2.1 / WS2.1,
+ * extended by M7.2).
  *
  * One `ToolCatalogEntry` per `ToolName`, in `registerAll` order: the single
  * source of truth for tools/list metadata, README tables, registration-time
@@ -9,10 +10,12 @@
  *
  * Field rules (frozen definitions in `src/core/types.ts`):
  *
- * - `toolset` — the group that enables the tool. `core` (14 tools) is the
+ * - `toolset` — the group that enables the tool. `core` (19 tools) is the
  *   default surface; the other ten toolsets are opt-in. The M5b refs-first
  *   trio (snapshot/act/wait) is core: it is the preferred Windows
- *   interaction loop, not an opt-in capability.
+ *   interaction loop, not an opt-in capability. The five M7.2 consolidated
+ *   v2 tools (window/app/clipboard/system/batch) are core too — they are
+ *   the v2 spellings of core v1 tools, not new capabilities.
  * - `platforms` — where the tool works; WS2.2 skips tools not declared for
  *   the current platform. UIA / Windows-OCR / registry / virtual-desktop /
  *   PowerShell / recording tools are `win32`-only; the rest have real
@@ -30,8 +33,15 @@
  *   'read'.
  * - `untrustedOutput` — the tool can return untrusted text (screen text,
  *   clipboard, scraped pages, browser DOM, file contents) that the M6
- *   pipeline fences. Exactly seven tools; see the note at the bottom of
+ *   pipeline fences. Exactly eight tools; see the note at the bottom of
  *   this file for deliberate exclusions.
+ *
+ * M7.3 alias marking: the seven v1 tools the M7.2 consolidation replaces
+ * keep their full v1 schemas and handlers (nothing is deleted), but their
+ * descriptions carry a `[deprecated → <v2 name>]` prefix so tools/list,
+ * the manifest and the README all steer the model to the v2 spelling.
+ * `V1_ALIASES` in `src/tools/v2/consolidated.ts` is the machine-readable
+ * twin of this marking.
  */
 
 import type {Platform, ToolCatalogEntry} from './types.js';
@@ -80,7 +90,7 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
 	{
 		name: 'list_windows',
 		title: 'List Windows',
-		description: 'List all open windows with their titles and positions (screenshot pixel space); use before manage_window.',
+		description: '[deprecated → window] List all open windows with their titles and positions (screenshot pixel space); use before manage_window. Prefer the v2 window tool with action "list".',
 		toolset: 'core',
 		platforms: ALL_PLATFORMS,
 		annotations: {
@@ -92,7 +102,7 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
 	{
 		name: 'manage_window',
 		title: 'Manage Window',
-		description: 'Focus, minimize, maximize, restore, move, resize or close a window by its unique title.',
+		description: '[deprecated → window] Focus, minimize, maximize, restore, move, resize or close a window by its unique title. Prefer the v2 window tool.',
 		toolset: 'core',
 		platforms: ALL_PLATFORMS,
 		// 'close' sends Alt+F4/Cmd+W and can discard unsaved work — the one
@@ -115,7 +125,7 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
 	{
 		name: 'open_application',
 		title: 'Open Application',
-		description: 'Open an application, file or http(s):// URL by name or path; UNC paths and non-web URI schemes are blocked.',
+		description: '[deprecated → app] Open an application, file or http(s):// URL by name or path; UNC paths and non-web URI schemes are blocked. Prefer the v2 app tool.',
 		toolset: 'core',
 		platforms: ALL_PLATFORMS,
 		// Accepts http(s):// URLs, but launching is a local desktop action
@@ -130,7 +140,7 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
 	{
 		name: 'clipboard_read',
 		title: 'Clipboard Read',
-		description: 'Read the current text content of the clipboard.',
+		description: '[deprecated → clipboard] Read the current text content of the clipboard. Prefer the v2 clipboard tool with action "read".',
 		toolset: 'core',
 		platforms: ALL_PLATFORMS,
 		// Clipboard content can come from anywhere (web pages, other apps) —
@@ -144,7 +154,7 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
 	{
 		name: 'clipboard_write',
 		title: 'Clipboard Write',
-		description: 'Write text to the clipboard; strongly preferred over typing long or special-character text.',
+		description: '[deprecated → clipboard] Write text to the clipboard; strongly preferred over typing long or special-character text. Prefer the v2 clipboard tool with action "write".',
 		toolset: 'core',
 		platforms: ALL_PLATFORMS,
 		// A pure set-value operation: rewriting the same text leaves the
@@ -158,7 +168,7 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
 	{
 		name: 'system_info',
 		title: 'System Info',
-		description: 'Get OS, screen resolution, active window and policy/environment info; call once at session start.',
+		description: '[deprecated → system] Get OS, screen resolution, active window and policy/environment info; call once at session start. Prefer the v2 system tool.',
 		toolset: 'core',
 		platforms: ALL_PLATFORMS,
 		annotations: {
@@ -170,7 +180,7 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
 	{
 		name: 'computer_batch',
 		title: 'Computer Batch',
-		description: 'Run up to 50 computer actions in one sequential call, stopping at the first error by default.',
+		description: '[deprecated → batch] Run up to 50 computer actions in one sequential call, stopping at the first error by default. Prefer the v2 batch tool.',
 		toolset: 'core',
 		platforms: ALL_PLATFORMS,
 		// No top-level action parameter; the whole call is tiered 'write' —
@@ -634,15 +644,108 @@ export const TOOL_CATALOG: readonly ToolCatalogEntry[] = [
 		actionTiers: {'*': 'read'},
 		untrustedOutput: false,
 	},
+	// ─── The five M7.2 consolidated v2 tools ───────────────────────────────────
+	// Adapters over the v1 handlers (src/tools/v2/consolidated.ts), registered
+	// after every v1 tool exactly as TOOL_NAMES commits. All five are core —
+	// they are the v2 spellings of core v1 tools, not new capabilities — and
+	// cross-platform because every v1 tool they adapt is cross-platform.
+	{
+		name: 'window',
+		title: 'Window',
+		description: 'v2 consolidated window control. Actions: list (all open windows with titles and positions, in screenshot pixel space) or focus, minimize, maximize, restore, close, move, resize on one window — every action except list requires title, a unique case-insensitive match. close sends the platform close shortcut (Alt+F4 / Cmd+W) and can discard unsaved work. Replaces list_windows and manage_window.',
+		toolset: 'core',
+		platforms: ALL_PLATFORMS,
+		// Same split the two v1 tools carried: 'list' observes, the other
+		// actions mutate recoverably, and 'close' can discard unsaved work —
+		// the one 'destructive' core action, so the tool-level
+		// destructiveHint follows it exactly like manage_window.
+		annotations: {
+			readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false,
+		},
+		actionTiers: {
+			list: 'read',
+			focus: 'write',
+			minimize: 'write',
+			maximize: 'write',
+			restore: 'write',
+			close: 'destructive',
+			move: 'write',
+			resize: 'write',
+		},
+		untrustedOutput: false,
+	},
+	{
+		name: 'app',
+		title: 'App',
+		description: 'v2 consolidated app launcher: open an application, file or http(s):// URL by name or path (e.g. "notepad", "Google Chrome", a full path, a URL); UNC paths and non-web URI schemes are blocked. Replaces open_application.',
+		toolset: 'core',
+		platforms: ALL_PLATFORMS,
+		// Same judgment as open_application: launching is a local desktop
+		// action delegated to the OS handler — openWorldHint stays false.
+		annotations: {
+			readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false,
+		},
+		actionTiers: {'*': 'write'},
+		untrustedOutput: false,
+	},
+	{
+		name: 'clipboard',
+		title: 'Clipboard',
+		description: 'v2 consolidated clipboard access. Actions: read (current clipboard text) or write (text to place on the clipboard — strongly preferred over typing long or special-character text; paste with ctrl+v / cmd+v). Replaces clipboard_read and clipboard_write.',
+		toolset: 'core',
+		platforms: ALL_PLATFORMS,
+		// The read action returns clipboard content that can come from
+		// anywhere — fenced as untrusted text exactly like clipboard_read,
+		// hence untrustedOutput. The write is a set-value: rewriting the
+		// same text leaves the clipboard unchanged, so idempotentHint is
+		// true (the shared hint of both v1 tools).
+		annotations: {
+			readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false,
+		},
+		actionTiers: {
+			read: 'read',
+			write: 'write',
+		},
+		untrustedOutput: true,
+	},
+	{
+		name: 'system',
+		title: 'System',
+		description: 'v2 consolidated system probe: OS, screen resolution, active window and policy/environment info. Call once at the start of a session to understand the machine. Replaces system_info.',
+		toolset: 'core',
+		platforms: ALL_PLATFORMS,
+		annotations: {
+			readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false,
+		},
+		actionTiers: {'*': 'read'},
+		untrustedOutput: false,
+	},
+	{
+		name: 'batch',
+		title: 'Batch',
+		description: 'v2 consolidated sequence runner: run up to 50 computer actions in ONE call (e.g. click → type → key), stopping at the first error by default. Reduces round-trips; returns a per-step summary and the final screenshot if any action took one. Replaces computer_batch.',
+		toolset: 'core',
+		platforms: ALL_PLATFORMS,
+		// Same judgment as computer_batch: no top-level action parameter,
+		// so the whole call sits on the strictest rung short of a named
+		// destructive action — 'write'.
+		annotations: {
+			readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false,
+		},
+		actionTiers: {'*': 'write'},
+		untrustedOutput: false,
+	},
 ];
 
 // Untrusted-output judgment, for the record: the fenced set is the six tools
 // named in the M2.1 spec — clipboard_read, list_ui_elements, ocr,
 // file_system, web_scrape, browser_snapshot — plus the M5b `snapshot`, whose
 // element names/values are the same class of screen text list_ui_elements
-// returns. Deliberately NOT fenced: run_powershell/browser_eval stdout (both
-// are hard-gated capabilities whose output is the user's own machine/page),
-// list_windows/desktop_state window titles and browser_tabs titles/URLs
-// (short structured metadata, not free-form text), the annotated_screenshot
-// legend (travels inside an image), and macro_list (macros this server
-// itself wrote). Extending the set later is a spec change, not a bug fix.
+// returns, and the M7.2 `clipboard`, whose read action returns exactly the
+// text clipboard_read does. Deliberately NOT fenced: run_powershell/
+// browser_eval stdout (both are hard-gated capabilities whose output is the
+// user's own machine/page), list_windows/desktop_state/window-list window
+// titles and browser_tabs titles/URLs (short structured metadata, not
+// free-form text), the annotated_screenshot legend (travels inside an
+// image), and macro_list (macros this server itself wrote). Extending the
+// set later is a spec change, not a bug fix.

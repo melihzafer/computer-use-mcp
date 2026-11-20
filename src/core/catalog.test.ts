@@ -48,7 +48,7 @@ const VALID_TIERS = new Set<string>([
 	'recording',
 ]);
 
-/** The M2.1 + M5b toolset mapping, duplicated from the spec (37 tools). */
+/** The M2.1 + M5b + M7.2 toolset mapping, duplicated from the spec (42 tools). */
 const EXPECTED_TOOLSETS: Readonly<Record<ToolName, CatalogToolset>> = {
 	computer: 'core',
 	list_windows: 'core',
@@ -64,6 +64,11 @@ const EXPECTED_TOOLSETS: Readonly<Record<ToolName, CatalogToolset>> = {
 	snapshot: 'core',
 	act: 'core',
 	wait: 'core',
+	window: 'core',
+	app: 'core',
+	clipboard: 'core',
+	system: 'core',
+	batch: 'core',
 	list_ui_elements: 'perception',
 	ocr: 'perception',
 	desktop_state: 'perception',
@@ -117,7 +122,9 @@ const ALL_PLATFORMS: readonly string[] = ['win32', 'darwin', 'linux'];
  * The action keys each tool's input schema actually accepts ('*' for tools
  * without an action parameter; wait_for's keys are its `condition` values,
  * which the tool logs as `action`). Duplicated from the tool modules so a
- * schema change without a catalog update fails here.
+ * schema change without a catalog update fails here. The M7.2 consolidated
+ * tools mirror their v1 schema actions exactly (window = manage_window's
+ * split plus 'list'; clipboard has read/write; app/system/batch are flat).
  */
 const EXPECTED_ACTION_KEYS: Readonly<Record<ToolName, readonly string[]>> = {
 	computer: [
@@ -146,6 +153,11 @@ const EXPECTED_ACTION_KEYS: Readonly<Record<ToolName, readonly string[]>> = {
 	clipboard_write: ['*'],
 	system_info: ['*'],
 	computer_batch: ['*'],
+	window: ['list', 'focus', 'minimize', 'maximize', 'restore', 'close', 'move', 'resize'],
+	app: ['*'],
+	clipboard: ['read', 'write'],
+	system: ['*'],
+	batch: ['*'],
 	list_ui_elements: ['*'],
 	ocr: ['*'],
 	list_displays: ['*'],
@@ -177,7 +189,11 @@ const EXPECTED_ACTION_KEYS: Readonly<Record<ToolName, readonly string[]>> = {
 	wait: ['*'],
 };
 
-/** The exact fenced set from the M2.1 spec plus the M5b snapshot (catalog order). */
+/**
+ * The exact fenced set from the M2.1 spec plus the M5b snapshot and the
+ * M7.2 clipboard (catalog order). `clipboard`'s read action returns
+ * exactly the text clipboard_read does.
+ */
 const EXPECTED_UNTRUSTED_TOOLS: readonly ToolName[] = [
 	'clipboard_read',
 	'list_ui_elements',
@@ -186,11 +202,29 @@ const EXPECTED_UNTRUSTED_TOOLS: readonly ToolName[] = [
 	'web_scrape',
 	'browser_snapshot',
 	'snapshot',
+	'clipboard',
 ];
 
-describe('TOOL_CATALOG (M2.1)', () => {
-	it('lists 37 entries in registerAll order', () => {
-		expect(TOOL_CATALOG).toHaveLength(37);
+/**
+ * The M7.3 alias marking, duplicated from V1_ALIASES in
+ * src/tools/v2/consolidated.ts: every replaced v1 tool keeps its full
+ * schema and handler, and its description carries the
+ * `[deprecated → <v2 name>]` prefix that steers the model to the v2
+ * spelling in tools/list, the manifest and the README.
+ */
+const EXPECTED_ALIAS_PREFIXES: Readonly<Record<string, ToolName>> = {
+	list_windows: 'window',
+	manage_window: 'window',
+	open_application: 'app',
+	clipboard_read: 'clipboard',
+	clipboard_write: 'clipboard',
+	system_info: 'system',
+	computer_batch: 'batch',
+};
+
+describe('TOOL_CATALOG (M2.1 + M7)', () => {
+	it('lists 42 entries in registerAll order', () => {
+		expect(TOOL_CATALOG).toHaveLength(42);
 		expect(TOOL_CATALOG.map((entry) => entry.name)).toEqual([...TOOL_NAMES]);
 	});
 
@@ -214,21 +248,21 @@ describe('TOOL_CATALOG (M2.1)', () => {
 		}
 	});
 
-	it('the core toolset is exactly the 14 default tools', () => {
+	it('the core toolset is exactly the 19 default tools', () => {
 		const coreNames = TOOL_CATALOG.filter((entry) => entry.toolset === 'core').map((entry) => entry.name);
 		const expectedCore = TOOL_NAMES.filter((name) => EXPECTED_TOOLSETS[name] === 'core');
-		expect(coreNames).toHaveLength(14);
+		expect(coreNames).toHaveLength(19);
 		expect(coreNames).toEqual(expectedCore);
 	});
 
-	it('toolset counts cover all 37 tools', () => {
+	it('toolset counts cover all 42 tools', () => {
 		const counts = new Map<string, number>();
 		for (const entry of TOOL_CATALOG) {
 			counts.set(entry.toolset, (counts.get(entry.toolset) ?? 0) + 1);
 		}
 
 		expect(Object.fromEntries(counts)).toEqual({
-			core: 14,
+			core: 19,
 			perception: 5,
 			workflow: 5,
 			browser: 6,
@@ -264,9 +298,34 @@ describe('TOOL_CATALOG (M2.1)', () => {
 		}
 	});
 
-	it('untrustedOutput marks exactly the seven fenced tools', () => {
+	it('untrustedOutput marks exactly the eight fenced tools', () => {
 		const untrusted = TOOL_CATALOG.filter((entry) => entry.untrustedOutput).map((entry) => entry.name);
 		expect(untrusted).toEqual(EXPECTED_UNTRUSTED_TOOLS);
+	});
+
+	it('the M7.2 v2 descriptions do NOT carry the deprecated prefix', () => {
+		// The v2 names are the replacements, not aliases: only the v1
+		// spellings carry the [deprecated → x] steering.
+		for (const v2Name of ['window', 'app', 'clipboard', 'system', 'batch'] as const) {
+			const entry = TOOL_CATALOG.find((candidate) => candidate.name === v2Name);
+			expect(entry, v2Name).toBeDefined();
+			expect(entry!.description.startsWith('[deprecated'), v2Name).toBe(false);
+		}
+	});
+
+	it('every replaced v1 alias carries its [deprecated → <v2 name>] prefix', () => {
+		for (const [alias, v2Name] of Object.entries(EXPECTED_ALIAS_PREFIXES)) {
+			const entry = TOOL_CATALOG.find((candidate) => candidate.name === alias);
+			expect(entry, alias).toBeDefined();
+			expect(entry!.description.startsWith(`[deprecated → ${v2Name}]`), alias).toBe(true);
+		}
+
+		// Exactly the seven replaced aliases carry a prefix — no other
+		// catalog description is mis-marked as deprecated.
+		const marked = TOOL_CATALOG
+			.filter((entry) => entry.description.startsWith('[deprecated →'))
+			.map((entry) => entry.name);
+		expect(marked).toEqual(Object.keys(EXPECTED_ALIAS_PREFIXES));
 	});
 
 	it('every entry has a non-empty title and description', () => {

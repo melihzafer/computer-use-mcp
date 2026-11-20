@@ -147,13 +147,13 @@ The server exposes multiple tools:
 | Tool | Toolset | Platforms | Access | Description |
 | ---- | ------- | --------- | ------ | ----------- |
 | `computer` | core | All | read, write | Synthetic mouse and keyboard control plus screenshots: clicks, keys, typing, drag, scroll, zoom, waits and cursor position. |
-| `list_windows` | core | All | read | List all open windows with their titles and positions (screenshot pixel space); use before manage_window. |
-| `manage_window` | core | All | write, destructive | Focus, minimize, maximize, restore, move, resize or close a window by its unique title. |
-| `open_application` | core | All | write | Open an application, file or http(s):// URL by name or path; UNC paths and non-web URI schemes are blocked. |
-| `clipboard_read` | core | All | read | Read the current text content of the clipboard. |
-| `clipboard_write` | core | All | write | Write text to the clipboard; strongly preferred over typing long or special-character text. |
-| `system_info` | core | All | read | Get OS, screen resolution, active window and policy/environment info; call once at session start. |
-| `computer_batch` | core | All | write | Run up to 50 computer actions in one sequential call, stopping at the first error by default. |
+| `list_windows` | core | All | read | [deprecated → window] List all open windows with their titles and positions (screenshot pixel space); use before manage_window. Prefer the v2 window tool with action "list". |
+| `manage_window` | core | All | write, destructive | [deprecated → window] Focus, minimize, maximize, restore, move, resize or close a window by its unique title. Prefer the v2 window tool. |
+| `open_application` | core | All | write | [deprecated → app] Open an application, file or http(s):// URL by name or path; UNC paths and non-web URI schemes are blocked. Prefer the v2 app tool. |
+| `clipboard_read` | core | All | read | [deprecated → clipboard] Read the current text content of the clipboard. Prefer the v2 clipboard tool with action "read". |
+| `clipboard_write` | core | All | write | [deprecated → clipboard] Write text to the clipboard; strongly preferred over typing long or special-character text. Prefer the v2 clipboard tool with action "write". |
+| `system_info` | core | All | read | [deprecated → system] Get OS, screen resolution, active window and policy/environment info; call once at session start. Prefer the v2 system tool. |
+| `computer_batch` | core | All | write | [deprecated → batch] Run up to 50 computer actions in one sequential call, stopping at the first error by default. Prefer the v2 batch tool. |
 | `list_ui_elements` | perception | Windows | read | List a window's clickable UI elements with names and screenshot-space coordinates (Windows UIAutomation). |
 | `ocr` | perception | Windows | read | Read text from the screen (or a region) with the built-in Windows OCR engine, returning each line with coordinates. |
 | `list_displays` | core | All | read | List connected displays with 0-based ids, resolutions, positions and DPI scale. |
@@ -183,6 +183,11 @@ The server exposes multiple tools:
 | `snapshot` | core | Windows | read | Take a compact, ref-addressable snapshot of the foreground window: one line per element (e.g. "- button 'Save' [e12] disabled"), a stable snapshot_id, secret fields redacted to [secret], untrusted text sanitised, an optional since diff against an earlier snapshot_id, and a truncation footer when lines are dropped. Refs cover the FULL enumeration even when listing is capped. Then drive elements by ref with the act tool. Windows sidecar only: no screenshot or PowerShell fallback. |
 | `act` | core | Windows | write | Drive one UI element by its ref from a snapshot (act {ref: "e12", action: "click"}). The ref is re-verified against the live window before anything runs — a stale ref returns STALE_REF, so take a fresh snapshot and re-select. Actions: click (coordinate click at the element bounds center), invoke/select/toggle (UIA pattern first, coordinate/keyboard fallback preserved in the result), set_value (Value pattern with a verified readback — fails if the element coerces or refuses), focus (verified), type (focus + keyboard, with a click-and-verify fallback). Sidecar-only; no screenshot fallback. |
 | `wait` | core | Windows | read | Wait until a UI condition holds — cheaper and more reliable than sleeping between actions. Conditions: exists (a snapshot ref re-matches a live element; resolves against the LATEST snapshot), name (an element name containing value appears; waited server-side), value (an element value containing value appears; polled). Returns {found, snapshot_id? when found via a ref, hint? when not found}. A stale or unknown ref is not an error here, just found:false — take a fresh snapshot. Backend failures are reported as BACKEND_UNAVAILABLE errors, distinct from a condition not being met. |
+| `window` | core | All | read, write, destructive | v2 consolidated window control. Actions: list (all open windows with titles and positions, in screenshot pixel space) or focus, minimize, maximize, restore, close, move, resize on one window — every action except list requires title, a unique case-insensitive match. close sends the platform close shortcut (Alt+F4 / Cmd+W) and can discard unsaved work. Replaces list_windows and manage_window. |
+| `app` | core | All | write | v2 consolidated app launcher: open an application, file or http(s):// URL by name or path (e.g. "notepad", "Google Chrome", a full path, a URL); UNC paths and non-web URI schemes are blocked. Replaces open_application. |
+| `clipboard` | core | All | read, write | v2 consolidated clipboard access. Actions: read (current clipboard text) or write (text to place on the clipboard — strongly preferred over typing long or special-character text; paste with ctrl+v / cmd+v). Replaces clipboard_read and clipboard_write. |
+| `system` | core | All | read | v2 consolidated system probe: OS, screen resolution, active window and policy/environment info. Call once at the start of a session to understand the machine. Replaces system_info. |
+| `batch` | core | All | write | v2 consolidated sequence runner: run up to 50 computer actions in ONE call (e.g. click → type → key), stopping at the first error by default. Reduces round-trips; returns a per-step summary and the final screenshot if any action took one. Replaces computer_batch. |
 <!-- END TOOLS -->
 
 ## OCR engines

@@ -6,26 +6,33 @@ import type {
 	JSONRPCMessage,
 	JSONRPCRequest,
 	JSONRPCResponse,
+	ListPromptsResult,
 	ListResourcesResult,
 	ListToolsResult,
 	ReadResourceResult,
 } from '@modelcontextprotocol/sdk/types.js';
 import {TOOL_CATALOG} from './core/catalog.js';
-import {type Platform, type PolicyConfig, type Toolset} from './core/types.js';
+import {
+	TOOL_NAMES,
+	type Platform,
+	type PolicyConfig,
+	type Toolset,
+} from './core/types.js';
 import {SERVER_INSTRUCTIONS} from './instructions.js';
 import {createServer} from './index.js';
 
 /**
  * M2.5 / WS2.5 assembly expectations for `createServer`:
  *
- * - builds without a policy and serves the legacy M2 surface (every
- *   catalogued tool for the current platform — all 37 on win32, which is
+ * - builds without a policy and serves the legacy M2+M7 surface (every
+ *   catalogued tool for the current platform — all 42 on win32, which is
  *   what the e2e tools/list test commits to);
  * - an EXPLICIT policy filters the surface (the documented policy-gated
  *   path — the default deliberately does not shrink to the loader's
  *   core-only standard surface);
  * - sends the routing instructions in InitializeResult;
- * - registers the policy://effective and status resources as JSON.
+ * - registers the policy://effective, status and catalog://tools
+ *   resources as JSON, and serves the computer-use prompt.
  *
  * Runs against a real McpServer over an in-memory transport pair — the
  * same wiring the stdio/HTTP transports use.
@@ -121,7 +128,7 @@ describe('createServer without a policy (legacy default)', () => {
 			const expected = TOOL_CATALOG
 				.filter((entry) => entry.platforms.includes(process.platform as Platform))
 				.map((entry) => entry.name);
-			// On win32 this is exactly the committed 37-tool surface in
+			// On win32 this is exactly the committed 42-tool surface in
 			// TOOL_NAMES order that the e2e tools/list test pins.
 			expect(result.tools.map((tool) => tool.name)).toEqual(expected);
 			expect(result.tools[0]?.name).toBe('computer');
@@ -161,10 +168,12 @@ describe('createServer with an explicit policy', () => {
 			const result = await client.sendRequest<ListToolsResult>(TOOLS_LIST);
 
 			// The explicit-policy surface: the loader's standard default
-			// shrinks tools/list to the core toolset — the 11
-			// everywhere-platform core tools plus, on win32, the M5b
-			// sidecar trio (snapshot/act/wait, declared win32-only). The
-			// no-policy default deliberately does NOT do this (M2 parity).
+			// shrinks tools/list to the core toolset — the 14 everywhere-
+			// platform v1 core tools (the 11 originals plus, on win32,
+			// the M5b sidecar trio snapshot/act/wait, declared win32-only),
+			// followed by the five M7.2 consolidated v2 tools, which are
+			// cross-platform core (19 on win32). The no-policy default
+			// deliberately does NOT do this (M2 parity).
 			expect(result.tools.map((tool) => tool.name)).toEqual([
 				'computer',
 				'list_windows',
@@ -178,6 +187,11 @@ describe('createServer with an explicit policy', () => {
 				'fill_form',
 				'multi_select',
 				...(process.platform === 'win32' ? (['snapshot', 'act', 'wait'] as const) : []),
+				'window',
+				'app',
+				'clipboard',
+				'system',
+				'batch',
 			]);
 		} finally {
 			await client.close();
@@ -188,7 +202,7 @@ describe('createServer with an explicit policy', () => {
 // ─── Resources ──────────────────────────────────────────────────────────────────
 
 describe('createServer resources', () => {
-	it('lists policy://effective and the status resource', async () => {
+	it('lists policy://effective, the status resource and the tool catalog', async () => {
 		const client = await connect();
 		try {
 			const result = await client.sendRequest<ListResourcesResult>(RESOURCES_LIST);
@@ -196,6 +210,7 @@ describe('createServer resources', () => {
 
 			expect(uris).toContain('policy://effective');
 			expect(uris).toContain('status://current');
+			expect(uris).toContain('catalog://tools');
 		} finally {
 			await client.close();
 		}
@@ -268,6 +283,86 @@ describe('createServer resources', () => {
 
 			const payload = JSON.parse(firstText(result) ?? '') as {registrationSurface: string};
 			expect(payload.registrationSurface).toBe('policy');
+		} finally {
+			await client.close();
+		}
+	});
+
+	it('serves catalog://tools with every catalogued name (42) in registration order', async () => {
+		const client = await connect();
+		try {
+			const result = await client.sendRequest<ReadResourceResult>({
+				jsonrpc: '2.0',
+				id: '7',
+				method: 'resources/read',
+				params: {uri: 'catalog://tools'},
+			});
+
+			// M7.4: the FULL catalog — the whole 42-entry surface before
+			// platform/policy filtering, in registration order. The
+			// difference between this list and tools/list is exactly what
+			// the effective policy disabled.
+			const payload = JSON.parse(firstText(result) ?? '') as {
+				count: number;
+				tools: {name: string; toolset: string; readOnly: boolean}[];
+			};
+			expect(payload.count).toBe(42);
+			expect(payload.tools.map((tool) => tool.name)).toEqual([...TOOL_NAMES]);
+			// Every row is a well-formed catalog summary.
+			for (const tool of payload.tools) {
+				expect(tool.toolset).toEqual(expect.any(String));
+				expect(typeof tool.readOnly).toBe('boolean');
+			}
+		} finally {
+			await client.close();
+		}
+	});
+});
+
+// ─── Prompts ──────────────────────────────────────────────────────────────────────
+
+describe('createServer prompts', () => {
+	it('lists the computer-use prompt', async () => {
+		const client = await connect();
+		try {
+			const result = await client.sendRequest<ListPromptsResult>({
+				jsonrpc: '2.0',
+				id: '8',
+				method: 'prompts/list',
+				params: {},
+			});
+
+			expect(result.prompts).toHaveLength(1);
+			expect(result.prompts[0]).toMatchObject({
+				name: 'computer-use',
+				title: 'Computer use',
+				description: expect.any(String),
+			});
+		} finally {
+			await client.close();
+		}
+	});
+
+	it('serves computer-use as a user-role bootstrap message', async () => {
+		const client = await connect();
+		try {
+			const result = await client.sendRequest<{messages: {role: string; content: {type: string; text: string}}[]}>({
+				jsonrpc: '2.0',
+				id: '9',
+				method: 'prompts/get',
+				params: {name: 'computer-use'},
+			});
+
+			// M7.4: the session bootstrap — a user message a client can
+			// paste as the first task, routed to the v2 names (system,
+			// window, app, clipboard, batch) like SERVER_INSTRUCTIONS.
+			expect(result.messages).toHaveLength(1);
+			const message = result.messages[0]!;
+			expect(message.role).toBe('user');
+			expect(message.content.type).toBe('text');
+			expect(message.content.text).toContain('Call system (v1 alias system_info) first');
+			expect(message.content.text).toContain('window with action "list"');
+			expect(message.content.text).toContain('policy://effective');
 		} finally {
 			await client.close();
 		}
