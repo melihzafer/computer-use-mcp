@@ -18,6 +18,7 @@ import {
 	SIDECAR_SHA256_ENV_VAR,
 	SidecarClient,
 	SidecarError,
+	UIA_WAIT_FOR_SLACK_MS,
 	type SidecarEventLine,
 	type SidecarFailureKind,
 	type SidecarSpawn,
@@ -878,5 +879,298 @@ describe('windowAtPoint', () => {
 			'BACKEND_UNAVAILABLE',
 		);
 		expect(badExe.message).toContain('exe');
+	});
+});
+
+// ─── perception method wrappers (M5a) ──────────────────────────────────────────
+
+const ELEMENT = {
+	runtimeId: 42,
+	name: 'Save',
+	controlType: 'ControlType.Button',
+	localizedControlType: 'button',
+	automationId: 'btnSave',
+	bounds: {
+		x: 100, y: 200, width: 80, height: 30,
+	},
+	enabled: true,
+	hwnd: 4242,
+};
+
+const OCR_LINE = {
+	text: 'Hello world',
+	x: 1,
+	y: 2,
+	width: 300,
+	height: 20,
+	words: [{
+		text: 'Hello', x: 1, y: 2, width: 100, height: 20,
+	}, {
+		text: 'world', x: 105, y: 2, width: 196, height: 20,
+	}],
+};
+
+describe('uia.snapshot', () => {
+	it('maps the exact protocol line and decodes a validated result', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const result = await roundTrip(harness, 'uia.snapshot', {
+			hwnd: 4242,
+			maxElements: 50,
+			controlTypes: ['Button', 'Edit'],
+		}, {elements: [ELEMENT], hwnd: 4242, truncated: true}, async () => client.uiaSnapshot({
+			hwnd: 4242,
+			maxElements: 50,
+			controlTypes: ['Button', 'Edit'],
+		}));
+		expect(result).toEqual({elements: [ELEMENT], hwnd: 4242, truncated: true});
+	});
+
+	it('sends only the params that were given and defaults truncated to false', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const result = await roundTrip(harness, 'uia.snapshot', {maxElements: 10}, {elements: [], hwnd: 0}, async () => client.uiaSnapshot({maxElements: 10}));
+		expect(result).toEqual({elements: [], hwnd: 0, truncated: false});
+	});
+
+	it('tolerates UIA-null text fields by coercing them to empty strings', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const result = await roundTrip(harness, 'uia.snapshot', {}, {
+			elements: [{
+				...ELEMENT, name: null, localizedControlType: null, automationId: null,
+			}],
+			hwnd: 4242,
+		}, async () => client.uiaSnapshot());
+		const element = result.elements[0];
+		expect(element?.name).toBe('');
+		expect(element?.localizedControlType).toBe('');
+		expect(element?.automationId).toBe('');
+		expect(element?.controlType).toBe('ControlType.Button');
+	});
+
+	it('rejects malformed snapshot results as protocol errors', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const badElements = await expectSidecarError(
+			roundTrip(harness, 'uia.snapshot', {}, {elements: 'nope', hwnd: 1}, async () => client.uiaSnapshot()),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badElements.message).toContain('elements');
+
+		const badBounds = await expectSidecarError(
+			roundTrip(harness, 'uia.snapshot', {}, {elements: [{...ELEMENT, bounds: {x: 0, y: 0}}], hwnd: 1}, async () => client.uiaSnapshot()),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badBounds.message).toContain('bounds');
+
+		const badEnabled = await expectSidecarError(
+			roundTrip(harness, 'uia.snapshot', {}, {elements: [{...ELEMENT, enabled: 'yes'}], hwnd: 1}, async () => client.uiaSnapshot()),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badEnabled.message).toContain('enabled');
+
+		const badHwnd = await expectSidecarError(
+			roundTrip(harness, 'uia.snapshot', {}, {elements: [ELEMENT], hwnd: 'x'}, async () => client.uiaSnapshot()),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badHwnd.message).toContain('hwnd');
+
+		const badTruncated = await expectSidecarError(
+			roundTrip(harness, 'uia.snapshot', {}, {elements: [ELEMENT], hwnd: 1, truncated: 'yes'}, async () => client.uiaSnapshot()),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badTruncated.message).toContain('truncated');
+
+		await expectSidecarError(
+			roundTrip(harness, 'uia.snapshot', {}, {elements: [{...ELEMENT, name: 'x'.repeat(5_000)}], hwnd: 1}, async () => client.uiaSnapshot()),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+	});
+});
+
+describe('uia.waitFor', () => {
+	it('maps the query/timeoutMs params and a found result', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const result = await roundTrip(harness, 'uia.waitFor', {query: 'save', timeoutMs: 1_500}, {
+			found: true, matchName: 'Save', hwnd: 77,
+		}, async () => client.uiaWaitFor('save', 1_500));
+		expect(result).toEqual({found: true, matchName: 'Save', hwnd: 77});
+	});
+
+	it('normalizes an absent matchName/hwnd to null on a not-found result', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const result = await roundTrip(harness, 'uia.waitFor', {query: 'zzz', timeoutMs: 0}, {found: false}, async () => client.uiaWaitFor('zzz', 0));
+		expect(result).toEqual({found: false, matchName: null, hwnd: null});
+	});
+
+	it('rejects a malformed waitFor result as a protocol error', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const badFound = await expectSidecarError(
+			roundTrip(harness, 'uia.waitFor', {query: 'q', timeoutMs: 10}, {matchName: 'x'}, async () => client.uiaWaitFor('q', 10)),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badFound.message).toContain('found');
+
+		await expectSidecarError(
+			roundTrip(harness, 'uia.waitFor', {query: 'q', timeoutMs: 10}, {found: false, matchName: 7}, async () => client.uiaWaitFor('q', 10)),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+	});
+
+	it('deadlines the request at timeoutMs + slack so a punctual answer is never cut off', async () => {
+		const {client, harness, clock} = createClient();
+		const wait = client.uiaWaitFor('save', 1_000);
+		const first = await waitForProcess(harness, 0);
+		await until(() => first.requests.length === 1, 'the waitFor request line');
+
+		let settled = false;
+		void wait.then(() => {
+			settled = true;
+		}, () => {
+			settled = true;
+		});
+		clock.advance(1_000 + UIA_WAIT_FOR_SLACK_MS - 1);
+		expect(settled).toBe(false);
+		clock.advance(1);
+		const error = await expectSidecarError(wait, 'timeout', 'BACKEND_UNAVAILABLE');
+		expect(error.message).toContain('uia.waitFor');
+		expect(error.message).toContain(`${1_000 + UIA_WAIT_FOR_SLACK_MS} ms`);
+	});
+});
+
+describe('uia.focused', () => {
+	it('maps the focused element through the exact protocol line', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const result = await roundTrip(harness, 'uia.focused', {}, {element: ELEMENT}, async () => client.uiaFocused());
+		expect(result).toEqual({element: ELEMENT});
+	});
+
+	it('rejects a malformed focused result as a protocol error', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const badElement = await expectSidecarError(
+			roundTrip(harness, 'uia.focused', {}, {element: 42}, async () => client.uiaFocused()),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badElement.message).toContain('element');
+	});
+});
+
+describe('ocr.recognize', () => {
+	it('carries the PNG as pngBase64 and maps the validated result', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const pngBase64 = Buffer.from('PNGDATA').toString('base64');
+		const result = await roundTrip(harness, 'ocr.recognize', {pngBase64}, {
+			text: 'Hello world',
+			language_used: 'en-US',
+			available_languages: ['en-US', 'tr-TR'],
+			lines: [OCR_LINE],
+		}, async () => client.ocrRecognize(pngBase64));
+		expect(result.text).toBe('Hello world');
+		expect(result.language_used).toBe('en-US');
+		expect(result.available_languages).toEqual(['en-US', 'tr-TR']);
+		expect(result.lines).toEqual([OCR_LINE]);
+	});
+
+	it('passes a non-empty language through and omits an empty one', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const pngBase64 = Buffer.from('PNGDATA').toString('base64');
+		await roundTrip(harness, 'ocr.recognize', {pngBase64, language: 'tr-TR'}, {
+			text: 'selam',
+			language_used: 'tr-TR',
+			available_languages: [],
+			lines: [],
+		}, async () => client.ocrRecognize(pngBase64, 'tr-TR'));
+
+		await roundTrip(harness, 'ocr.recognize', {pngBase64}, {
+			text: 'hi',
+			language_used: 'en-US',
+			available_languages: [],
+			lines: [],
+		}, async () => client.ocrRecognize(pngBase64, ''));
+	});
+
+	it('rejects malformed OCR results as protocol errors', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const pngBase64 = Buffer.from('PNGDATA').toString('base64');
+		const badText = await expectSidecarError(
+			roundTrip(harness, 'ocr.recognize', {pngBase64}, {lines: []}, async () => client.ocrRecognize(pngBase64)),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badText.message).toContain('text');
+
+		const badLines = await expectSidecarError(
+			roundTrip(harness, 'ocr.recognize', {pngBase64}, {text: 'x', lines: 'no'}, async () => client.ocrRecognize(pngBase64)),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badLines.message).toContain('lines');
+
+		const badLineBox = await expectSidecarError(
+			roundTrip(harness, 'ocr.recognize', {pngBase64}, {
+				text: 'x', lines: [{
+					text: 'x', x: 0, y: 0, width: 0, height: 'h', words: [],
+				}],
+			}, async () => client.ocrRecognize(pngBase64)),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badLineBox.message).toContain('box');
+
+		const badWords = await expectSidecarError(
+			roundTrip(harness, 'ocr.recognize', {pngBase64}, {
+				text: 'x', lines: [{
+					text: 'x', x: 0, y: 0, width: 0, height: 0, words: 'no',
+				}],
+			}, async () => client.ocrRecognize(pngBase64)),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badWords.message).toContain('words');
+
+		const badWord = await expectSidecarError(
+			roundTrip(harness, 'ocr.recognize', {pngBase64}, {
+				text: 'x', lines: [{
+					text: 'x', x: 0, y: 0, width: 0, height: 0, words: [{
+						text: 'x', x: 'a', y: 0, width: 0, height: 0,
+					}],
+				}],
+			}, async () => client.ocrRecognize(pngBase64)),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badWord.message).toContain('word');
+
+		const badLanguages = await expectSidecarError(
+			roundTrip(harness, 'ocr.recognize', {pngBase64}, {text: 'x', lines: [], available_languages: 'en-US'}, async () => client.ocrRecognize(pngBase64)),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badLanguages.message).toContain('available_languages');
+
+		const badLanguageUsed = await expectSidecarError(
+			roundTrip(harness, 'ocr.recognize', {pngBase64}, {text: 'x', lines: [], language_used: 7}, async () => client.ocrRecognize(pngBase64)),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(badLanguageUsed.message).toContain('language_used');
 	});
 });

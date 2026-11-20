@@ -4,6 +4,7 @@ import {getWindows, getActiveWindow, screen} from '@nut-tree-fork/nut-js';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
 import {runPowerShellJson} from '../platform/win/ps.js';
+import {isSidecarTransportFailure, perception} from '../platform/win/perceptionClient.js';
 import type {Frame} from '../core/screenspace.js';
 import {deriveDpiScale, logicalScreenshotFrame, physicalScreenshotFrame} from './screenspace.helpers.js';
 import {windowRegionToImageRect} from './window.helpers.js';
@@ -13,6 +14,7 @@ import {
 	coerceUiaOutput,
 	filterElements,
 	toProcessedElement,
+	sidecarElementsToRaw,
 	INTERACTIVE_CONTROL_TYPES,
 } from './uia.helpers.js';
 import {clampMaxElements} from './state.helpers.js';
@@ -111,12 +113,80 @@ export function registerDesktopState(server: McpServer): void {
 				});
 			}
 
-			// Odaklanmış pencere için UIA taraması — paylaşılan statik betik + CU_ARGS
+			// Odaklanmış pencere için UIA taraması — M5a: önce yerel sidecar
+			// (uia.snapshot, ön plan penceresi); taşıma hatasında paylaşılan
+			// statik betik + CU_ARGS. Sidecar VERİ hatasında fallback YOK.
 			const maxEl = clampMaxElements(max_elements);
 			// Kontrol tipi filtresi betik içinde FindAll'a uygulanır; JS tarafındaki
 			// ad/dikdörtgen filtresi için biraz fazladan eleman getir, sonra kes.
 			const rawMax = Math.min(maxEl * 4, 800);
 
+			const attempt = await perception.tryWindowSnapshot({
+				maxElements: rawMax,
+				controlTypes: INTERACTIVE_CONTROL_TYPES,
+			});
+
+			if (attempt.ok && attempt.value.found) {
+				const {value} = attempt;
+				// UIA dörtgenleri FİZİKSEL piksel (M3.6) — sidecar dpiScale'i
+				// displays'ten taşır; görüntü uzayına çevrim yine tek yetkili
+				// physicalScreenshotFrame ile (v1 değerleriyle özdeş).
+				const frame: Frame = physicalScreenshotFrame({
+					logicalWidth: logicalW,
+					logicalHeight: logicalH,
+					dpiScale: value.dpiScale,
+					capturedAt: Date.now(),
+				});
+
+				const filtered = filterElements(sidecarElementsToRaw(value.elements), {
+					controlTypes: INTERACTIVE_CONTROL_TYPES,
+					maxElements: maxEl,
+				});
+
+				const truncated = value.truncated || filtered.length >= maxEl;
+
+				const elements = filtered.map((el) => {
+					const processed = toProcessedElement(el, frame);
+					// Sadece temel alanları döndür (desktop_state için minimal çıktı)
+					return {
+						name: processed.name,
+						control_type: processed.control_type,
+						coordinate: processed.coordinate,
+						enabled: processed.enabled,
+					};
+				});
+
+				auditLog({tool: 'desktop_state', outcome: 'allowed'});
+
+				return jsonResult({
+					active_window_title: activeTitle,
+					open_windows: openWindows,
+					focused_elements: elements,
+					element_count: elements.length,
+					...(truncated ? {elements_truncated: true} : {}),
+					...(value.windowTitle ? {focused_window_title: value.windowTitle} : {}),
+				});
+			}
+
+			if (attempt.ok || !isSidecarTransportFailure(attempt.error)) {
+				// Soft hata (found:false) veya sidecar VERİ hatası (protocol/remote):
+				// PS fallback YOK — element listesi olmadan açıklayıcı not ile dön.
+				// (found:true yukarıda döndü; ok:true kolunda yalnızca found:false
+				// kalır — TS daralması için found ternary içinde açıkça kontrol edilir.)
+				const failureNote = attempt.ok
+					? `UI element enumeration failed (${attempt.value.found ? 'window not found' : attempt.value.error}). Use list_ui_elements for diagnostics.`
+					: `UI element enumeration failed (native sidecar ${attempt.error.code}: ${attempt.error.message}). Use list_ui_elements for diagnostics.`;
+				auditLog({tool: 'desktop_state', outcome: 'allowed'});
+				return jsonResult({
+					active_window_title: activeTitle,
+					open_windows: openWindows,
+					focused_elements: [],
+					element_count: 0,
+					note: failureNote,
+				});
+			}
+
+			// Taşıma hatası — mevcut PowerShell yolu (değişmedi).
 			let payload: unknown;
 			try {
 				payload = await runPowerShellJson(

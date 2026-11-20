@@ -9,12 +9,15 @@ import {
 	clampUiaCap,
 	coerceUiaOutput,
 	coerceUiaFoundOutput,
+	sidecarElementToRaw,
+	sidecarElementsToRaw,
 	INTERACTIVE_CONTROL_TYPES,
 	DEFAULT_CONTROL_TYPES,
 	type PhysicalRect,
 	type RawUiaElement,
 	type UiaScriptOutput,
 } from './uia.helpers.js';
+import type {SidecarUiaElement} from '../platform/win/sidecarClient.js';
 import {physicalScreenshotFrame} from './screenspace.helpers.js';
 import {runPowerShellJson} from '../platform/win/ps.js';
 
@@ -878,6 +881,93 @@ describe('toProcessedElement — frame form (M3.6 canonical)', () => {
 		expect(result.enabled).toBe(true);
 		expect(result.automation_id).toBe('btnOk');
 		expect(result.coordinate).toEqual([140, 215]);
+	});
+});
+
+// ─── sidecarElementToRaw / sidecarElementsToRaw (M5a schema mapping) ─────────
+
+const SIDECAR_ELEMENT: SidecarUiaElement = {
+	runtimeId: 42,
+	name: 'OK',
+	controlType: 'ControlType.Button',
+	localizedControlType: 'button',
+	automationId: 'btnOk',
+	bounds: {
+		x: 100, y: 200, width: 80, height: 30,
+	},
+	enabled: false,
+	hwnd: 4242,
+};
+
+describe('sidecarElementToRaw', () => {
+	it('maps a validated sidecar element onto the exact M1 row shape', () => {
+		expect(sidecarElementToRaw(SIDECAR_ELEMENT)).toEqual({
+			Name: 'OK',
+			ControlType: 'ControlType.Button',
+			LocalizedControlType: 'button',
+			BoundingRectangle: {
+				X: 100, Y: 200, Width: 80, Height: 30,
+			},
+			IsEnabled: false,
+			AutomationId: 'btnOk',
+		});
+	});
+
+	it('maps empty strings (normalized sidecar nulls) without inventing values', () => {
+		const raw = sidecarElementToRaw({
+			...SIDECAR_ELEMENT, name: '', localizedControlType: '', automationId: '',
+		});
+		expect(raw.Name).toBe('');
+		expect(raw.LocalizedControlType).toBe('');
+		expect(raw.AutomationId).toBe('');
+	});
+
+	it('feeds the shared filter/convert tail identically to a hand-written M1 row', () => {
+		const handWritten: RawUiaElement = {
+			Name: 'OK',
+			ControlType: 'ControlType.Button',
+			LocalizedControlType: 'button',
+			BoundingRectangle: {
+				X: 100, Y: 200, Width: 80, Height: 30,
+			},
+			IsEnabled: false,
+			AutomationId: 'btnOk',
+		};
+		const frame = physicalScreenshotFrame({
+			logicalWidth: 1920, logicalHeight: 1080, dpiScale: 1.5, apiScale: 1, capturedAt: 0,
+		});
+		expect(sidecarElementToRaw(SIDECAR_ELEMENT)).toEqual(handWritten);
+		expect(toProcessedElement(sidecarElementToRaw(SIDECAR_ELEMENT), frame))
+			.toEqual(toProcessedElement(handWritten, frame));
+	});
+
+	it('keeps whatever controlType prefix form the sidecar sends (consumers strip it)', () => {
+		const bare = sidecarElementToRaw({...SIDECAR_ELEMENT, controlType: 'Button'});
+		expect(bare.ControlType).toBe('Button');
+		// matchesControlType normalize eder — iki form da aynı filtre sonucunu verir
+		expect(filterElements([sidecarElementToRaw(SIDECAR_ELEMENT)], {controlTypes: ['button']})).toHaveLength(1);
+		expect(filterElements([bare], {controlTypes: ['button']})).toHaveLength(1);
+	});
+});
+
+describe('sidecarElementsToRaw', () => {
+	it('maps every element preserving order and length', () => {
+		const second: SidecarUiaElement = {
+			...SIDECAR_ELEMENT,
+			runtimeId: 43,
+			name: 'Cancel',
+			bounds: {
+				x: 200, y: 200, width: 80, height: 30,
+			},
+		};
+		const raw = sidecarElementsToRaw([SIDECAR_ELEMENT, second]);
+		expect(raw).toHaveLength(2);
+		expect(raw[0]?.Name).toBe('OK');
+		expect(raw[1]?.Name).toBe('Cancel');
+	});
+
+	it('returns an empty array for an empty snapshot', () => {
+		expect(sidecarElementsToRaw([])).toEqual([]);
 	});
 });
 

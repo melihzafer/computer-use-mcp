@@ -4,6 +4,7 @@ import {getWindows, getActiveWindow} from '@nut-tree-fork/nut-js';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
 import {runPowerShellJson} from '../platform/win/ps.js';
+import {isSidecarTransportFailure, perception} from '../platform/win/perceptionClient.js';
 import {
 	UIA_PS_SCRIPT,
 	buildUiaScriptArgs,
@@ -15,6 +16,9 @@ import {
 	anyTitleMatches,
 	pollUntilDeadline,
 	mapUiaSearchPayload,
+	sidecarWaitToPollOutcome,
+	type ConditionCheck,
+	type PollOutcome,
 	type UiaSearchOutcome,
 	type WaitCondition,
 } from './waitfor.helpers.js';
@@ -74,11 +78,7 @@ async function runUiaSearch(
 	}
 }
 
-type CheckResult = {
-	matched: boolean;
-	detail?: string | undefined;
-	error?: string | undefined;
-};
+type CheckResult = ConditionCheck;
 
 /** Koşulu bir kez kontrol eder. Eşleşme varsa {matched: true, detail} döner. */
 async function checkCondition(
@@ -145,6 +145,50 @@ function roundToTenth(seconds: number): number {
 	return Math.round(seconds * 10) / 10;
 }
 
+/**
+ * M5a: element_exists/text_present koşulunu önce sidecar'ın sunucu taraflı
+ * uia.waitFor'ı ile bekler — tek gidiş-dönüşe bütün bütçe verilir, yoklama
+ * başına powershell spawn'ı yok.
+ *
+ * - found → poller'ın 'matched' şekli (detail = MatchName).
+ * - bulunamadı → error'suz 'deadline': "koşul sağlanmadı", hata değil.
+ * - Sidecar VERİ hatası (protocol/remote) → PS fallback YOK; error alanı
+ *   ile 'deadline' döner, "koşul sağlanmadı"dan ayrı tutulur (F4).
+ * - Taşıma hatası → kalan bütçeyle mevcut PS poller'ı; toplam deadline
+ *   korunur (sidecar denemesinin harcadığı süre düşülür).
+ */
+async function runElementWait(
+	condition: WaitCondition,
+	query: string,
+	budgetMs: number,
+	intervalMs: number,
+): Promise<PollOutcome<CheckResult>> {
+	const startedAt = Date.now();
+	const attempt = await perception.tryUiaWaitFor({query, timeoutMs: budgetMs});
+	if (attempt.ok) {
+		return sidecarWaitToPollOutcome(attempt.value, Date.now() - startedAt);
+	}
+
+	if (!isSidecarTransportFailure(attempt.error)) {
+		return {
+			status: 'deadline',
+			elapsedMs: Date.now() - startedAt,
+			attempts: 1,
+			lastValue: {
+				matched: false,
+				error: `Native sidecar UIA search failed (${attempt.error.code}): ${attempt.error.message}`,
+			},
+		};
+	}
+
+	const remainingMs = Math.max(0, budgetMs - (Date.now() - startedAt));
+	return pollUntilDeadline(
+		async () => checkCondition(condition, query),
+		(result) => result.matched,
+		{timeoutMs: remainingMs, intervalMs},
+	);
+}
+
 export function registerWaitFor(server: McpServer): void {
 	server.registerTool(
 		'wait_for',
@@ -180,13 +224,21 @@ export function registerWaitFor(server: McpServer): void {
 			assertActionAllowed('wait_for');
 
 			const {timeout_s: timeoutS, interval_ms: intervalMs} = clampWaitParams(timeout_s, interval_ms);
+			const budgetMs = timeoutS * 1000;
 
-			// Deadline her yoklamadan ÖNCE kontrol edilir (pollUntilDeadline sözleşmesi)
-			const outcome = await pollUntilDeadline(
-				async () => checkCondition(condition, query),
-				(result) => result.matched,
-				{timeoutMs: timeoutS * 1000, intervalMs},
-			);
+			// Deadline her yoklamadan ÖNCE kontrol edilir (pollUntilDeadline sözleşmesi).
+			// M5a: element koşulları önce sidecar'ın sunucu taraflı waitFor'ı;
+			// window_* koşulları ve sidecar taşıma hatasındaki fallback mevcut poller'da.
+			let outcome: PollOutcome<CheckResult>;
+			if ((condition === 'element_exists' || condition === 'text_present') && process.platform === 'win32') {
+				outcome = await runElementWait(condition, query, budgetMs, intervalMs);
+			} else {
+				outcome = await pollUntilDeadline(
+					async () => checkCondition(condition, query),
+					(result) => result.matched,
+					{timeoutMs: budgetMs, intervalMs},
+				);
+			}
 
 			auditLog({tool: 'wait_for', action: condition, outcome: 'allowed'});
 

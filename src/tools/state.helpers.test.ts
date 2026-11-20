@@ -87,3 +87,26 @@ describe('state.ts frame wiring (M3.6)', () => {
 		expect(source).not.toMatch(/import[^;]*getSizeToApiScale/s);
 	});
 });
+
+// ─── state.ts sidecar wiring (M5a source contract) ─────────────────────────────
+
+describe('state.ts sidecar wiring (M5a)', () => {
+	const source = readFileSync(new URL('./state.ts', import.meta.url), 'utf8');
+
+	it('tries the sidecar window snapshot before the PowerShell fallback', () => {
+		expect(source).toContain('perception.tryWindowSnapshot(');
+	});
+
+	it('maps sidecar elements through the shared RawUiaElement tail', () => {
+		expect(source).toContain('sidecarElementsToRaw(');
+	});
+
+	it('degrades to PowerShell only on sidecar transport failures', () => {
+		expect(source).toContain('isSidecarTransportFailure(');
+	});
+
+	it('keeps the M1 script invocation intact for the fallback path', () => {
+		expect(source).toContain('runPowerShellJson(');
+		expect(source).toContain('UIA_PS_SCRIPT');
+	});
+});

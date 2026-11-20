@@ -1,4 +1,4 @@
-# win-sidecar — native Windows sidecar (M4.1 / WS4.1)
+# win-sidecar — native Windows sidecar (M4.1 / WS4.1, M5a UIA+OCR)
 
 `sidecar.exe` is a small native Windows helper for the computer-use MCP
 server. The host spawns it lazily and talks NDJSON over stdin/stdout:
@@ -9,8 +9,9 @@ server. The host spawns it lazily and talks NDJSON over stdin/stdout:
 - the process exits with code 0 when stdin closes.
 
 It gives the host per-monitor-DPI-aware display enumeration, screen capture
-(PNG/base64), SendInput mouse+keyboard, window list/focus/close and global
-hotkeys with push events — the things that are slow or unreliable from the
+(PNG/base64), SendInput mouse+keyboard, window list/focus/close, global
+hotkeys with push events, UI Automation tree snapshots / waitFor / focused
+element, and Windows OCR — the things that are slow or unreliable from the
 Node layer. Deliberately dependency-free: built with the **in-box .NET
 Framework C# 5 compiler**, strict C# 5, x64 only, no SDK/MSBuild/NuGet.
 
@@ -26,6 +27,8 @@ Framework C# 5 compiler**, strict C# 5, x64 only, no SDK/MSBuild/NuGet.
 | `Input.cs`    | `SendInput` mouse/keyboard + shared virtual-key table                |
 | `Windows.cs`  | `EnumWindows`, focus, `PostMessage(WM_CLOSE)`                        |
 | `Hotkey.cs`   | `RegisterHotKey` on a message-loop thread + hotkey events           |
+| `Uia.cs`      | UIA snapshots / waitFor / focused on timed MTA workers               |
+| `Ocr.cs`      | `Windows.Media.Ocr` over a base64 PNG, engines cached per language  |
 | `build.ps1`   | the build script                                                      |
 
 ## Build
@@ -37,12 +40,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native/win-sidecar/build.ps1
 Which runs, from `native/win-sidecar`:
 
 ```
-%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /langversion:5 /platform:x64 /target:exe /out:sidecar.exe /r:System.Web.Extensions.dll /r:System.Drawing.dll /r:System.Core.dll *.cs
+%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /langversion:5 /platform:x64 /target:exe /out:sidecar.exe /r:System.Web.Extensions.dll /r:System.Drawing.dll /r:System.Core.dll /r:%WINDIR%\Microsoft.NET\assembly\GAC_MSIL\UIAutomationClient\v4.0_4.0.0.0__31bf3856ad364e35\UIAutomationClient.dll /r:...\GAC_MSIL\UIAutomationTypes\v4.0_4.0.0.0__31bf3856ad364e35\UIAutomationTypes.dll /r:...\GAC_MSIL\WindowsBase\v4.0_4.0.0.0__31bf3856ad364e35\WindowsBase.dll /r:...\GAC_MSIL\System.Runtime.WindowsRuntime\v4.0_4.0.0.0__b77a5c561934e089\System.Runtime.WindowsRuntime.dll /r:%WINDIR%\System32\WinMetadata\Windows.Foundation.winmd /r:...\WinMetadata\Windows.Globalization.winmd /r:...\WinMetadata\Windows.Graphics.winmd /r:...\WinMetadata\Windows.Media.winmd /r:...\WinMetadata\Windows.Storage.winmd /r:"...\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8\Facades\System.Runtime.dll" *.cs
 ```
+
+The script resolves the GAC assemblies and winmds by wildcard (`v4.0_*`
+covers any public-key token; the facade falls back to older targeting-pack
+versions) and prints the exact command it runs. The `...` above are just the
+unabridged parent paths. One benign warning (CS1701, the winmds' System.Runtime
+reference unifying with the facade) is expected on every build.
 
 The script fails with the compiler exit code on any error and produces
 `sidecar.exe` next to the sources. Requires the inbox .NET Framework 4.x
-compiler (present on every supported Windows install).
+compiler (present on every supported Windows install). `WindowsBase` carries
+`System.Windows.Rect` (UIA `BoundingRectangle`); the winmds are the OS copies
+under `%WINDIR%\System32\WinMetadata`, and `System.Runtime.WindowsRuntime.dll`
+supplies the WinRT projection. Note for M5a hosts: the AsTask-based
+`System.Runtime.WindowsRuntime` extensions do **not** bind against per-namespace
+winmd references (they unify with the aggregate `Windows` contract), so
+`Ocr.cs` blocks on WinRT async via the `Completed` event instead.
 
 ## Protocol
 
@@ -88,6 +103,10 @@ All output is pure ASCII: non-ASCII characters in titles etc. are JSON-escaped
 | `windowAtPoint`    | `x`,`y`                                  | `{found,hwnd,title,pid,exe}`                               |
 | `hotkey.register`  | `modifiers`, `key`                       | `{id}`                                                     |
 | `hotkey.unregister`| `id`                                     | `{id,unregistered:true}`                                   |
+| `uia.snapshot`     | `hwnd?`, `maxElements?`, `controlTypes?`, `query?`, `timeoutMs?` | `{root,elements,count,matched,truncated,elapsedMs}` |
+| `uia.waitFor`      | `query`, `timeoutMs?`, `hwnd?`          | `{found,matchName,hwnd}`                                   |
+| `uia.focused`      | `timeoutMs?`                             | `{found,element}`                                          |
+| `ocr.recognize`    | `pngBase64`, `language?`, `timeoutMs?`   | `{text,language_used,available_languages,lines}`           |
 
 Notes per method:
 
@@ -126,6 +145,40 @@ Notes per method:
   `HOTKEY_ALREADY_REGISTERED`. A hotkey with **no** modifiers hijacks that
   key globally — register modifier combos unless you really mean it.
   Everything is released automatically when the process exits.
+- **`uia.snapshot`** — one UIA walk of the **control view**: `hwnd` if given,
+  else the foreground window (the whole desktop, `root.hwnd:0`, when the
+  foreground window cannot be wrapped). All per-element data
+  (`runtimeId`, `name`, `controlType`, `localizedControlType`,
+  `automationId`, `bounds` (physical pixels, `null` when empty), `enabled`,
+  `hwnd`) comes from a single cached pass; `elements` includes the root
+  itself, and the sidecar's own process and its console window are excluded.
+  `controlTypes` (`["Button","Edit"]`, `"Button,Edit"` or numeric UIA ids)
+  filters **before** the `maxElements` cap (default 200; `matched` is the
+  pre-cap count, `truncated` says matches were dropped). `query` filters
+  further: `{name?, nameContains?, automationId?, className?, controlType?}`
+  — every given term must match, `nameContains` is a case-insensitive
+  substring, unknown fields are rejected. `timeoutMs` (default 15000,
+  clamped 1 s–120 s) is a hard budget → `UIA_TIMEOUT`.
+- **`uia.waitFor`** — polls every 250 ms until `query` matches, desktop-wide
+  (or inside `hwnd` when given). Exact terms become one UIA `FindFirst`;
+  `nameContains` scans `FindAll` results, which is heavier per poll.
+  `timeoutMs` (default 10000) is the deadline; expiry returns
+  `{found:false}` — **not** an error. The deadline is checked between polls,
+  so one in-flight poll can overshoot it; a worker stuck past
+  `timeoutMs` + 2 s returns `UIA_TIMEOUT`.
+- **`uia.focused`** — the focused element as one snapshot-shaped record under
+  `element` (same fields as snapshot elements).
+- **`ocr.recognize`** — `pngBase64` (raw base64, or a `data:` URL whose
+  payload is stripped); `language` is a BCP-47 tag (default: the user
+  profile's first language with an installed engine), engines are cached per
+  language tag. Pipeline: `InMemoryRandomAccessStream`/`DataWriter` →
+  `BitmapDecoder` → `SoftwareBitmap` (auto-converted to `Gray8`/`Bgra8`,
+  the only formats OcrEngine accepts) → `RecognizeAsync`. `lines` carry no
+  rect in the WinRT contract, so each line box is the union of its word
+  boxes (`null` for empty lines); word boxes come straight from the engine.
+  `available_languages` lists installed recognizers (requires Windows 10+);
+  an uninstalled language fails with `OCR_LANGUAGE_UNAVAILABLE` naming them.
+  `timeoutMs` default 30000, clamped 1 s–120 s → `OCR_TIMEOUT`.
 
 Key names (lowercase): `a`–`z`, `0`–`9`, `f1`–`f24`, `space` `enter`
 `return` `tab` `esc` `backspace` `delete` `del` `insert` `up` `down` `left`
@@ -160,6 +213,15 @@ Key names (lowercase): `a`–`z`, `0`–`9`, `f1`–`f24`, `space` `enter`
 | `HOTKEY_NOT_FOUND`            | id was never registered here                                   |
 | `HOTKEY_THREAD_UNAVAILABLE`   | the message-loop thread is not running                         |
 | `HOTKEY_TIMEOUT`              | the message-loop thread did not answer (10 s)                 |
+| `UIA_TIMEOUT`                 | the UIA worker exceeded `timeoutMs`; it keeps running in the background |
+| `UIA_ERROR`                   | unexpected UIA failure; message includes the CLR exception    |
+| `OCR_TIMEOUT`                 | the OCR worker exceeded `timeoutMs` (join or a single WinRT op) |
+| `OCR_ERROR`                    | unexpected WinRT failure; message includes the CLR exception  |
+| `OCR_DECODE_FAILED`           | PNG decode / SoftwareBitmap step failed                       |
+| `OCR_RECOGNIZE_FAILED`        | RecognizeAsync failed (bad or oversize image)                 |
+| `OCR_ENGINE_UNAVAILABLE`      | no engine for the user profile languages; message lists available |
+| `OCR_INVALID_LANGUAGE`        | `language` is not a well-formed BCP-47 tag                   |
+| `OCR_LANGUAGE_UNAVAILABLE`    | tag well-formed but not installed; message lists available   |
 | `INTERNAL_ERROR`              | unexpected exception; message includes the CLR type           |
 
 ## DPI and coordinates
@@ -188,6 +250,11 @@ Consequences:
   queue; `RegisterHotKey`/`UnregisterHotKey` execute there via a command
   queue, and `WM_HOTKEY` messages are written as event lines through the
   same stdout lock as responses.
+- UIA and OCR requests each run on a one-shot background MTA thread joined
+  with `timeoutMs`: a hung worker answers `UIA_TIMEOUT`/`OCR_TIMEOUT` and is
+  left to finish (and die) in the background — it can never block the stdin
+  loop, and background threads never block process exit. UIA clients must
+  run on MTA, which also keeps the WinRT async waits (OCR) pump-free.
 - stdin EOF exits the process (exit code 0); the OS releases all hotkeys
   with the dying thread.
 
@@ -199,7 +266,12 @@ Consequences:
   the usual Windows foreground-permission rules (it can fail; reported).
 - `windows.close` is graceful only — apps may cancel it.
 - `type` injects characters; it does not drive IME composition.
-- UIA/OCR are out of scope here (M5a adds `Uia.cs`/`Ocr.cs`).
+- `uia.*` reads the **control view** (not raw text runs) and is read-only.
+  UIA property values come from the target process, so a frozen app stalls
+  its snapshot until `timeoutMs`; elevated apps may return partial data.
+- `ocr.recognize` needs Windows 10+ and only recognizes the installed
+  languages (`available_languages` reports them). Word boxes are physical
+  pixels in the image's own coordinate space.
 
 ## Smoke test
 
@@ -208,4 +280,8 @@ Consequences:
 {"id":1,"ok":true,"result":{"pong":true,"pid":42136,"version":"0.1.0"}}
 > {"id":2,"method":"displays"}
 {"id":2,"ok":true,"result":[{"id":65537,"name":"\\.\DISPLAY1","x":0,"y":0,"width":1920,"height":1080,"scale":1,"primary":true}]}
+> {"id":3,"method":"uia.snapshot","params":{"maxElements":50}}
+{"id":3,"ok":true,"result":{"root":{"hwnd":2363836,"title":"…","name":"…","pid":36536},"elements":[{"runtimeId":[42,2363836],"name":"…","controlType":"Window","localizedControlType":"window","automationId":"","bounds":{"x":1920,"y":0,"width":1920,"height":1080},"enabled":true,"hwnd":2363836},…],"count":50,"matched":85,"truncated":true,"elapsedMs":184}}
+> {"id":4,"method":"ocr.recognize","params":{"pngBase64":"…"}}
+{"id":4,"ok":true,"result":{"text":"Hello 42","language_used":"en-US","available_languages":["bg","en-US"],"lines":[{"text":"Hello 42","x":25,"y":32,"width":244,"height":47,"words":[{"text":"Hello","x":25,"y":32,"width":153,"height":47},{"text":"42","x":201,"y":32,"width":68,"height":46}]}]}}
 ```

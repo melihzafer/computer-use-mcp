@@ -5,6 +5,7 @@
 
 import {setTimeout as sleep} from 'node:timers/promises';
 import {coerceUiaFoundOutput} from './uia.helpers.js';
+import type {SidecarUiaWaitForResult} from '../platform/win/sidecarClient.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -13,6 +14,16 @@ export type WaitCondition =
 	| 'window_focused'
 	| 'element_exists'
 	| 'text_present';
+
+/**
+ * Tek bir koşul yoklamasının saf sonucu: matched + isteğe bağlı detail
+ * (eşleşen başlık/eleman adı) ve error (yalnızca arka uç hatasında).
+ */
+export type ConditionCheck = {
+	matched: boolean;
+	detail?: string | undefined;
+	error?: string | undefined;
+};
 
 /**
  * Sonuç UIA aramasının üç durumunu birbirinden ayırır:
@@ -133,6 +144,30 @@ export function mapUiaSearchPayload(payload: unknown): UiaSearchOutcome {
 	}
 
 	return {found: false};
+}
+
+/**
+ * Doğrulanmış bir sidecar `uia.waitFor` sonucunu poller'ın PollOutcome
+ * şekline çevirir (M5a): found → matched (detail = MatchName); bulunamadı →
+ * error'suz deadline. Böylece paylaşılan renderer, PS poller'ın çıktısıyla
+ * birebir aynı {matched, waited_s, detail/hint} satırını üretir.
+ */
+export function sidecarWaitToPollOutcome(
+	result: SidecarUiaWaitForResult,
+	elapsedMs: number,
+): PollOutcome<ConditionCheck> {
+	if (result.found) {
+		return {
+			status: 'matched',
+			value: result.matchName !== null ? {matched: true, detail: result.matchName} : {matched: true},
+			elapsedMs,
+			attempts: 1,
+		};
+	}
+
+	return {
+		status: 'deadline', elapsedMs, attempts: 1, lastValue: {matched: false},
+	};
 }
 
 // ─── Deadline-aware polling ───────────────────────────────────────────────────

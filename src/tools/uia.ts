@@ -5,12 +5,14 @@ import {assertActionAllowed, auditLog} from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
 import {deriveDpiScale, physicalScreenshotFrame} from './screenspace.helpers.js';
 import {PowerShellError, runPowerShellJson} from '../platform/win/ps.js';
+import {isSidecarTransportFailure, perception} from '../platform/win/perceptionClient.js';
 import {
 	UIA_PS_SCRIPT,
 	buildUiaScriptArgs,
 	coerceUiaOutput,
 	filterElements,
 	toProcessedElement,
+	sidecarElementsToRaw,
 	DEFAULT_CONTROL_TYPES,
 } from './uia.helpers.js';
 
@@ -59,6 +61,73 @@ export function registerUia(server: McpServer): void {
 				? control_types
 				: [...DEFAULT_CONTROL_TYPES];
 
+			// Koordinat dönüşümü (M3.6): UIA dörtgenleri FİZİKSEL masaüstü pikselidir;
+			// her iki arka uç da logical grid boyutunu ister (frame ölçeği için).
+			const [logicalW, logicalH] = await Promise.all([screen.width(), screen.height()]);
+
+			// M5a: önce yerel sidecar (uia.snapshot) — powershell spawn'ı yok.
+			// Taşıma hatasında (spawn/timeout/exit) aşağıdaki mevcut PS yolu devreye
+			// girer; sidecar VERİ hatasında (protocol/remote) fallback YOK — hata
+			// olduğu gibi yüzeye çıkar, PowerShell maskesi arkasına gizlenmez.
+			const attempt = await perception.tryWindowSnapshot({
+				title,
+				maxElements: maxEl,
+				controlTypes: effectiveControlTypes,
+			});
+
+			if (attempt.ok && attempt.value.found) {
+				const {value} = attempt;
+				const frame = physicalScreenshotFrame({
+					logicalWidth: logicalW,
+					logicalHeight: logicalH,
+					dpiScale: value.dpiScale,
+					capturedAt: Date.now(),
+				});
+
+				const filtered = filterElements(sidecarElementsToRaw(value.elements), {
+					controlTypes: effectiveControlTypes,
+					maxElements: maxEl,
+				});
+
+				const elements = filtered.map((el) => toProcessedElement(el, frame));
+
+				auditLog({tool: 'list_ui_elements', outcome: 'allowed'});
+
+				if (elements.length === 0) {
+					return jsonResult({
+						window_title: value.windowTitle,
+						element_count: 0,
+						elements: [],
+						note: 'No matching UI elements found. Try: (1) use list_windows to verify the window title and pass it as the title parameter; (2) broaden control_types; (3) use get_screenshot from the computer tool to see the current screen.',
+					});
+				}
+
+				return jsonResult({
+					window_title: value.windowTitle,
+					element_count: elements.length,
+					elements,
+					note: 'Coordinates are in the same space as screenshots — pass them to the computer tool\'s left_click. Verify with a screenshot after the first click on DPI-scaled or multi-monitor displays.',
+				});
+			}
+
+			// Soft başlık hatası — M1 betiğinin Error yolunun karşılığı.
+			// (found:true yukarıda döndü; TS daralması için found açıkça kontrol edilir.)
+			if (attempt.ok && !attempt.value.found) {
+				auditLog({tool: 'list_ui_elements', outcome: 'allowed'});
+				return jsonResult({
+					window_title: null,
+					element_count: 0,
+					elements: [],
+					note: `${attempt.value.error} No matching UI elements found. Try: (1) use list_windows to verify the window title and pass it as the title parameter; (2) broaden control_types; (3) use get_screenshot from the computer tool to see the current screen.`,
+				});
+			}
+
+			// Sidecar VERİ hatası: PS fallback yok.
+			if (!attempt.ok && !isSidecarTransportFailure(attempt.error)) {
+				throw new Error(`The native Windows sidecar failed to enumerate UI elements (${attempt.error.code}): ${attempt.error.message}. Use get_screenshot from the computer tool to see the current screen.`);
+			}
+
+			// Taşıma hatası — mevcut PowerShell yolu (değişmedi).
 			// Statik UIA betiği — dinamik değerler CU_ARGS env kanalından gider
 			let payload: unknown;
 			try {
@@ -97,7 +166,6 @@ export function registerUia(server: McpServer): void {
 			// (ölçek = apiScale / dpiScale, v1'in böl-çarp zinciriyle özdeş) ve
 			// core/screenspace'in desktopToImage'i. dpiScale türetimi tek kopya:
 			// deriveDpiScale(ScreenPhysicalWidth / logicalW).
-			const [logicalW, logicalH] = await Promise.all([screen.width(), screen.height()]);
 			const frame = physicalScreenshotFrame({
 				logicalWidth: logicalW,
 				logicalHeight: logicalH,

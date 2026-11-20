@@ -3,12 +3,14 @@ import {
 	mapRegionApiToCapture,
 	mapBoxCaptureToApi,
 	boxCenter,
+	mapOcrLinesToApi,
 	parseOcrJson,
 	OCR_PS_SCRIPT,
 	buildOcrScriptArgs,
 	isValidBcp47,
 	coerceOcrResult,
 	type OcrBox,
+	type OcrLineRaw,
 } from './ocr.helpers.js';
 import {runPowerShellJson} from '../platform/win/ps.js';
 
@@ -113,6 +115,66 @@ describe('boxCenter', () => {
 		expect(boxCenter({
 			x: 100, y: 200, width: 50, height: 50,
 		})).toEqual([125, 225]);
+	});
+});
+
+// ─── mapOcrLinesToApi (M5a shared output mapping) ─────────────────────────────
+
+describe('mapOcrLinesToApi', () => {
+	it('maps line boxes through the crop origin and capture scale like the M1 pipeline', () => {
+		const lines: OcrLineRaw[] = [{
+			text: 'Hello', x: 100, y: 200, width: 80, height: 40,
+		}];
+		const mapped = mapOcrLinesToApi(lines, 10, 20, 0.5, 300);
+		// box: ((100+10)*0.5, (200+20)*0.5, 80*0.5, 40*0.5) = (55, 110, 40, 20)
+		expect(mapped.lines).toEqual([{
+			text: 'Hello',
+			coordinate: [75, 120],
+			box: [55, 110, 40, 20],
+		}]);
+		expect(mapped.line_count).toBe(1);
+		expect(mapped.note).toBeUndefined();
+	});
+
+	it('caps at maxLines and reports the dropped lines in the note', () => {
+		const lines: OcrLineRaw[] = [
+			{
+				text: 'a', x: 0, y: 0, width: 10, height: 10,
+			},
+			{
+				text: 'b', x: 0, y: 10, width: 10, height: 10,
+			},
+			{
+				text: 'c', x: 0, y: 20, width: 10, height: 10,
+			},
+		];
+		const mapped = mapOcrLinesToApi(lines, 0, 0, 1, 2);
+		expect(mapped.lines).toHaveLength(2);
+		expect(mapped.lines[0]?.text).toBe('a');
+		expect(mapped.lines[1]?.text).toBe('b');
+		expect(mapped.line_count).toBe(3);
+		expect(mapped.note).toContain('3 lines found');
+		expect(mapped.note).toContain('showing first 2');
+	});
+
+	it('returns an empty result for an empty recognition', () => {
+		const mapped = mapOcrLinesToApi([], 0, 0, 1, 300);
+		expect(mapped.lines).toEqual([]);
+		expect(mapped.line_count).toBe(0);
+		expect(mapped.note).toBeUndefined();
+	});
+
+	it('preserves line order', () => {
+		const lines: OcrLineRaw[] = [
+			{
+				text: 'first', x: 0, y: 0, width: 10, height: 10,
+			},
+			{
+				text: 'second', x: 0, y: 10, width: 10, height: 10,
+			},
+		];
+		const mapped = mapOcrLinesToApi(lines, 0, 0, 1, 300);
+		expect(mapped.lines.map((line) => line.text)).toEqual(['first', 'second']);
 	});
 });
 

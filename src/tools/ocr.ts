@@ -6,10 +6,10 @@ import {join} from 'node:path';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
 import {runPowerShellJson} from '../platform/win/ps.js';
+import {isSidecarTransportFailure, perception} from '../platform/win/perceptionClient.js';
 import {
 	mapRegionApiToCapture,
-	mapBoxCaptureToApi,
-	boxCenter,
+	mapOcrLinesToApi,
 	OCR_PS_SCRIPT,
 	buildOcrScriptArgs,
 	isValidBcp47,
@@ -84,10 +84,46 @@ export function registerOcr(server: McpServer): void {
 				workImage = capturedImage.clone().crop(cx, cy, cw, ch);
 			}
 
-			// Temp PNG dosyasına yaz
+			// PNG bytes bir kez üretilir: sidecar yolunda base64 olarak gider,
+			// PowerShell fallback'inde temp dosyaya yazılır.
+			const pngBuffer = await workImage.getBufferAsync('image/png');
+
+			// M5a: önce yerel sidecar (ocr.recognize) — temp dosya yok.
+			// Taşıma hatasında (spawn/timeout/exit) M1 PowerShell yolu; sidecar
+			// VERİ hatasında (protocol/remote) fallback YOK — not olarak taşınır.
+			const attempt = await perception.tryOcrRecognize({
+				pngBase64: pngBuffer.toString('base64'),
+				language: languageTag !== '' ? languageTag : undefined,
+			});
+
+			if (attempt.ok) {
+				const ocr = attempt.value;
+				const mapped = mapOcrLinesToApi(ocr.lines, cropOriginX, cropOriginY, captureToApi, MAX_LINES);
+
+				auditLog({tool: 'ocr', outcome: 'allowed'});
+
+				return jsonResult({
+					text: ocr.text,
+					line_count: mapped.line_count,
+					lines: mapped.lines,
+					language_used: ocr.language_used,
+					...(mapped.note !== undefined ? {note: mapped.note} : {}),
+				});
+			}
+
+			if (!isSidecarTransportFailure(attempt.error)) {
+				return jsonResult({
+					text: '',
+					lines: [],
+					line_count: 0,
+					language_used: null,
+					note: `OCR failed via the native sidecar (${attempt.error.code}): ${attempt.error.message}. Try using get_screenshot instead to read text visually.`,
+				});
+			}
+
+			// Taşıma hatası — M1 PowerShell yolu (temp dosya + statik betik)
 			const tmpPath = join(tmpdir(), `ocr-${Date.now()}-${Math.random().toString(36).slice(2)}.png`);
 			try {
-				const pngBuffer = await workImage.getBufferAsync('image/png');
 				writeFileSync(tmpPath, pngBuffer);
 
 				// Statik OCR betiği — dinamik değerler CU_ARGS env kanalından gider
@@ -124,34 +160,16 @@ export function registerOcr(server: McpServer): void {
 					});
 				}
 
-				// Satır koordinatlarını API uzayına dönüştür
-				const mappedLines = ocrResult.lines.map((line) => {
-					const captureBox = {
-						x: line.x, y: line.y, width: line.width, height: line.height,
-					};
-					const apiBox = mapBoxCaptureToApi(captureBox, cropOriginX, cropOriginY, captureToApi);
-					const center = boxCenter(apiBox);
-					return {
-						text: line.text,
-						coordinate: center,
-						box: [apiBox.x, apiBox.y, apiBox.width, apiBox.height] as [number, number, number, number],
-					};
-				});
-
-				const totalLines = mappedLines.length;
-				const cappedLines = mappedLines.slice(0, MAX_LINES);
-				const note = totalLines > MAX_LINES
-					? `${totalLines} lines found; showing first ${MAX_LINES}. Full text is in the 'text' field.`
-					: undefined;
+				const mapped = mapOcrLinesToApi(ocrResult.lines, cropOriginX, cropOriginY, captureToApi, MAX_LINES);
 
 				auditLog({tool: 'ocr', outcome: 'allowed'});
 
 				return jsonResult({
 					text: ocrResult.text,
-					line_count: totalLines,
-					lines: cappedLines,
+					line_count: mapped.line_count,
+					lines: mapped.lines,
 					language_used: ocrResult.language_used,
-					...(note ? {note} : {}),
+					...(mapped.note !== undefined ? {note: mapped.note} : {}),
 				});
 			} finally {
 				try {

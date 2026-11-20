@@ -7,8 +7,10 @@ import {
 	anyTitleMatches,
 	mapUiaSearchPayload,
 	pollUntilDeadline,
+	sidecarWaitToPollOutcome,
 	type DeadlineClock,
 } from './waitfor.helpers.js';
+import type {SidecarUiaWaitForResult} from '../platform/win/sidecarClient.js';
 
 describe('clampTimeout', () => {
 	it('returns 10 for undefined', () => {
@@ -155,6 +157,44 @@ describe('mapUiaSearchPayload', () => {
 		expect(mapUiaSearchPayload({
 			Found: true, MatchName: 'Save', Hwnd: 42, Error: 'coerce failed',
 		})).toEqual({found: false, error: 'coerce failed'});
+	});
+});
+
+// ─── sidecarWaitToPollOutcome (M5a) ────────────────────────────────────────────
+
+describe('sidecarWaitToPollOutcome', () => {
+	it('maps a found result with matchName onto the matched poll outcome', () => {
+		const result: SidecarUiaWaitForResult = {found: true, matchName: 'Save', hwnd: 4242};
+		expect(sidecarWaitToPollOutcome(result, 1_250)).toEqual({
+			status: 'matched',
+			value: {matched: true, detail: 'Save'},
+			elapsedMs: 1_250,
+			attempts: 1,
+		});
+	});
+
+	it('maps a found result without matchName without inventing a detail', () => {
+		const result: SidecarUiaWaitForResult = {found: true, matchName: null, hwnd: null};
+		const outcome = sidecarWaitToPollOutcome(result, 0);
+		expect(outcome.status).toBe('matched');
+		if (outcome.status === 'matched') {
+			expect(outcome.value).toEqual({matched: true});
+			expect('detail' in outcome.value).toBe(false);
+		}
+	});
+
+	it('maps a not-found result onto a clean deadline outcome (no error)', () => {
+		const result: SidecarUiaWaitForResult = {found: false, matchName: null, hwnd: null};
+		const outcome = sidecarWaitToPollOutcome(result, 10_000);
+		expect(outcome).toEqual({
+			status: 'deadline',
+			elapsedMs: 10_000,
+			attempts: 1,
+			lastValue: {matched: false},
+		});
+		if (outcome.status === 'deadline') {
+			expect('error' in (outcome.lastValue ?? {})).toBe(false);
+		}
 	});
 });
 

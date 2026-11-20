@@ -26,6 +26,7 @@
  */
 import {PS_JSON_BEGIN, PS_JSON_END} from '../platform/win/ps.js';
 import {desktopToImage, type Frame} from '../core/screenspace.js';
+import type {SidecarUiaElement} from '../platform/win/sidecarClient.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -666,4 +667,35 @@ export function toProcessedElement(
 		? physicalCenterToApiCoordinate(rect, frameOrDpiScale, legacyApiScale ?? 1)
 		: physicalCenterToApiCoordinate(rect, frameOrDpiScale);
 	return processElementCore(el, coordinate);
+}
+
+// ─── Sidecar mapping (M5a) ─────────────────────────────────────────────────────
+
+/**
+ * Map one validated sidecar UIA element (platform/win/sidecarClient) onto
+ * the M1 script's element row ({@link RawUiaElement}), so the shared
+ * filter/convert/frame tail runs byte-identically on both backends. The
+ * sidecar client already normalizes UIA's routine nulls to ''; whatever
+ * prefix form the sidecar's controlType carries ('ControlType.Button' or
+ * 'Button') survives, because every consumer strips the prefix itself.
+ */
+export function sidecarElementToRaw(element: SidecarUiaElement): RawUiaElement {
+	return {
+		Name: element.name,
+		ControlType: element.controlType,
+		LocalizedControlType: element.localizedControlType,
+		BoundingRectangle: {
+			X: element.bounds.x,
+			Y: element.bounds.y,
+			Width: element.bounds.width,
+			Height: element.bounds.height,
+		},
+		IsEnabled: element.enabled,
+		AutomationId: element.automationId,
+	};
+}
+
+/** Map every validated sidecar element onto the M1 row shape, preserving order. */
+export function sidecarElementsToRaw(elements: readonly SidecarUiaElement[]): RawUiaElement[] {
+	return elements.map((element) => sidecarElementToRaw(element));
 }

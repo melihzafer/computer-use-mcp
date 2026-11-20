@@ -64,6 +64,22 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 2_000;
 /** Per-request deadline for `capture`: screenshots outlive input acks. */
 export const DEFAULT_CAPTURE_TIMEOUT_MS = 5_000;
 
+/** Per-request deadline for `uia.snapshot`: tree enumeration outlives input acks (M1 parity: 15 s). */
+export const DEFAULT_UIA_SNAPSHOT_TIMEOUT_MS = 15_000;
+
+/** Per-request deadline for `uia.focused`: a single element lookup. */
+export const DEFAULT_UIA_FOCUSED_TIMEOUT_MS = 5_000;
+
+/** Per-request deadline for `ocr.recognize` (M1 parity: 20 s). */
+export const DEFAULT_OCR_RECOGNIZE_TIMEOUT_MS = 20_000;
+
+/**
+ * Slack added on top of a caller's wait budget when deadlining `uia.waitFor`:
+ * the sidecar may use the whole budget before answering, and the answer
+ * still needs its round-trip.
+ */
+export const UIA_WAIT_FOR_SLACK_MS = 2_000;
+
 /** Watchdog budget: maximum sidecar spawns inside {@link RESPAWN_WINDOW_MS} beyond the first. */
 export const MAX_RESPAWNS_PER_WINDOW = 3;
 
@@ -75,6 +91,16 @@ export const KILL_SETTLE_TIMEOUT_MS = 2_000;
 
 /** The stderr tail kept for crash diagnostics is capped at this many characters. */
 const STDERR_TAIL_LIMIT = 2_000;
+
+/**
+ * Result sanity caps (M5a): a healthy sidecar never approaches these, so
+ * exceeding one is a malformed response, not a memory problem.
+ */
+const MAX_SNAPSHOT_ELEMENTS = 5_000;
+const MAX_UIA_TEXT_LENGTH = 4_096;
+const MAX_OCR_TEXT_LENGTH = 1_000_000;
+const MAX_OCR_LINES = 5_000;
+const MAX_OCR_WORDS_PER_LINE = 2_000;
 
 /** A point in physical screen coordinates. */
 export type SidecarPoint = {x: number; y: number};
@@ -142,6 +168,92 @@ export type SidecarWindowAtPoint =
 
 /** Hotkey handle returned by `hotkey.register`; the same `id` arrives in `hotkey` event lines. */
 export type SidecarHotkeyRegistration = {id: number};
+
+/** Axis-aligned rectangle in physical screen pixels (UIA bounds, OCR boxes). */
+export type SidecarRect = {x: number; y: number; width: number; height: number};
+
+/** One UIA element row from `uia.snapshot` / `uia.focused`; `bounds` are physical screen pixels. */
+export type SidecarUiaElement = {
+	/** UIA RuntimeId (flattened by the sidecar to a number; 0 when unknown). */
+	runtimeId: number;
+	/** Element name ('' when UIA reported none). */
+	name: string;
+	/** Programmatic control type, e.g. 'ControlType.Button' or 'Button'. */
+	controlType: string;
+	/** Localized control-type label ('' when UIA reported none). */
+	localizedControlType: string;
+	/** AutomationId ('' when UIA reported none). */
+	automationId: string;
+	/** BoundingRectangle in physical screen pixels. */
+	bounds: SidecarRect;
+	enabled: boolean;
+	/** Owning top-level window's Win32 hwnd. */
+	hwnd: number;
+};
+
+/** Options accepted by {@link SidecarClient.uiaSnapshot}. */
+export type SidecarUiaSnapshotOptions = {
+	/** Target top-level window by Win32 hwnd; omit to snapshot the foreground window. */
+	hwnd?: number;
+	/** Cap on returned elements; the sidecar applies `controlTypes` before capping. */
+	maxElements?: number;
+	/** Control-type names to keep ('Button', 'Edit', …); empty or omitted keeps every type. */
+	controlTypes?: readonly string[];
+	/** Optional element-name substring filter. */
+	query?: string;
+};
+
+/** Typed `uia.snapshot` result. */
+export type SidecarUiaSnapshotResult = {
+	elements: SidecarUiaElement[];
+	/** The window actually snapshotted (0 when the sidecar could not resolve one). */
+	hwnd: number;
+	/** True when the sidecar stopped at its cap before exhausting the tree. */
+	truncated: boolean;
+};
+
+/** Typed `uia.waitFor` result; `found:false` is an answer, never an error. */
+export type SidecarUiaWaitForResult = {
+	found: boolean;
+	/** Name of the first matching element, when one was found. */
+	matchName: string | null;
+	/** The searched window (foreground hwnd), when the sidecar reported one. */
+	hwnd: number | null;
+};
+
+/** Typed `uia.focused` result: the element that currently holds keyboard focus. */
+export type SidecarUiaFocusedResult = {
+	element: SidecarUiaElement;
+};
+
+/** One OCR word; coordinates are pixels of the PNG passed to `ocr.recognize`. */
+export type SidecarOcrWord = {
+	text: string;
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+};
+
+/** One OCR line; coordinates are pixels of the PNG passed to `ocr.recognize`. */
+export type SidecarOcrLine = {
+	text: string;
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+	words: SidecarOcrWord[];
+};
+
+/** Typed `ocr.recognize` result. */
+export type SidecarOcrResult = {
+	text: string;
+	/** BCP-47 tag of the recognizer actually used; null when the sidecar could not report one. */
+	language_used: string | null;
+	/** Installed OCR language tags (informational). */
+	available_languages: string[];
+	lines: SidecarOcrLine[];
+};
 
 /** One parsed sidecar event line, e.g. `{"event":"hotkey","id":1}`. */
 export type SidecarEventLine = {event: string} & Record<string, unknown>;
@@ -522,6 +634,63 @@ export class SidecarClient extends EventEmitter {
 	/** Remove a previously registered hotkey by id (`hotkey.unregister`). */
 	async unregisterHotkey(id: number): Promise<void> {
 		await this.request('hotkey.unregister', {id});
+	}
+
+	/**
+	 * Enumerate UIA elements of a window (`uia.snapshot`, M5a). Bounds come
+	 * back in physical screen pixels; `controlTypes` filters before
+	 * `maxElements` caps. Uses the longer enumeration deadline.
+	 */
+	async uiaSnapshot(options: SidecarUiaSnapshotOptions = {}): Promise<SidecarUiaSnapshotResult> {
+		const params: Record<string, unknown> = {};
+		if (options.hwnd !== undefined) {
+			params.hwnd = options.hwnd;
+		}
+
+		if (options.maxElements !== undefined) {
+			params.maxElements = options.maxElements;
+		}
+
+		if (options.controlTypes !== undefined) {
+			params.controlTypes = options.controlTypes;
+		}
+
+		if (options.query !== undefined) {
+			params.query = options.query;
+		}
+
+		return this.toUiaSnapshot(await this.request('uia.snapshot', params, {timeoutMs: DEFAULT_UIA_SNAPSHOT_TIMEOUT_MS}));
+	}
+
+	/**
+	 * Wait server-side until an element whose name contains `query` exists in
+	 * the focused window (`uia.waitFor`, M5a). `found:false` after the budget
+	 * is a normal answer; the request deadline adds {@link UIA_WAIT_FOR_SLACK_MS}
+	 * on top of the wait budget so a punctual answer is never cut off.
+	 */
+	async uiaWaitFor(query: string, timeoutMs: number): Promise<SidecarUiaWaitForResult> {
+		return this.toUiaWaitFor(await this.request('uia.waitFor', {query, timeoutMs}, {
+			timeoutMs: Math.max(DEFAULT_REQUEST_TIMEOUT_MS, timeoutMs + UIA_WAIT_FOR_SLACK_MS),
+		}));
+	}
+
+	/** The focused UIA element (`uia.focused`, M5a). */
+	async uiaFocused(): Promise<SidecarUiaFocusedResult> {
+		return this.toUiaFocused(await this.request('uia.focused', {}, {timeoutMs: DEFAULT_UIA_FOCUSED_TIMEOUT_MS}));
+	}
+
+	/**
+	 * OCR a PNG payload (`ocr.recognize`, M5a). Line/word coordinates are
+	 * pixels of the submitted image, matching the M1 temp-file pipeline. An
+	 * empty `language` means the user-profile default engine.
+	 */
+	async ocrRecognize(pngBase64: string, language?: string): Promise<SidecarOcrResult> {
+		const params: Record<string, unknown> = {pngBase64};
+		if (language !== undefined && language !== '') {
+			params.language = language;
+		}
+
+		return this.toOcrResult(await this.request('ocr.recognize', params, {timeoutMs: DEFAULT_OCR_RECOGNIZE_TIMEOUT_MS}));
 	}
 
 	/**
@@ -1004,6 +1173,216 @@ export class SidecarClient extends EventEmitter {
 		}
 
 		return {id: raw.id};
+	}
+
+	/**
+	 * Bounded UIA text field: null/undefined tolerated (UIA nulls are
+	 * routine — the M1 rows already coerce them), wrong types and absurd
+	 * lengths are protocol errors.
+	 */
+	private uiaText(method: string, field: string, value: unknown): string {
+		if (value === null || value === undefined) {
+			return '';
+		}
+
+		if (typeof value !== 'string') {
+			throw this.protocolError(method, `an element ${field} must be a string or null`);
+		}
+
+		if (value.length > MAX_UIA_TEXT_LENGTH) {
+			throw this.protocolError(method, `an element ${field} exceeds ${MAX_UIA_TEXT_LENGTH} characters`);
+		}
+
+		return value;
+	}
+
+	/** Map and validate one UIA element record (shared by snapshot and focused). */
+	private toUiaElement(method: string, raw: unknown): SidecarUiaElement {
+		if (!isRecord(raw)) {
+			throw this.protocolError(method, 'an element record is not an object');
+		}
+
+		const {runtimeId, name, controlType, localizedControlType, automationId, bounds, enabled, hwnd} = raw;
+		if (!isFiniteNumber(runtimeId) || !isFiniteNumber(hwnd)) {
+			throw this.protocolError(method, 'an element record needs numeric runtimeId and hwnd fields');
+		}
+
+		if (!isRecord(bounds) || !isFiniteNumber(bounds.x) || !isFiniteNumber(bounds.y)
+			|| !isFiniteNumber(bounds.width) || !isFiniteNumber(bounds.height)) {
+			throw this.protocolError(method, 'an element bounds record must be {x, y, width, height} numbers');
+		}
+
+		if (typeof enabled !== 'boolean') {
+			throw this.protocolError(method, 'an element enabled field must be a boolean');
+		}
+
+		return {
+			runtimeId,
+			name: this.uiaText(method, 'name', name),
+			controlType: this.uiaText(method, 'controlType', controlType),
+			localizedControlType: this.uiaText(method, 'localizedControlType', localizedControlType),
+			automationId: this.uiaText(method, 'automationId', automationId),
+			bounds: {
+				x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height,
+			},
+			enabled,
+			hwnd,
+		};
+	}
+
+	/** Map and validate a `uia.snapshot` result. */
+	private toUiaSnapshot(raw: unknown): SidecarUiaSnapshotResult {
+		if (!isRecord(raw)) {
+			throw this.protocolError('uia.snapshot', 'expected a snapshot record');
+		}
+
+		if (!Array.isArray(raw.elements)) {
+			throw this.protocolError('uia.snapshot', 'the snapshot record has no elements array');
+		}
+
+		if (raw.elements.length > MAX_SNAPSHOT_ELEMENTS) {
+			throw this.protocolError('uia.snapshot', `the snapshot returned more than ${MAX_SNAPSHOT_ELEMENTS} elements`);
+		}
+
+		if (!isFiniteNumber(raw.hwnd)) {
+			throw this.protocolError('uia.snapshot', 'the snapshot record has no numeric hwnd');
+		}
+
+		if (raw.truncated !== undefined && typeof raw.truncated !== 'boolean') {
+			throw this.protocolError('uia.snapshot', 'the snapshot truncated flag must be a boolean');
+		}
+
+		return {
+			elements: raw.elements.map((entry) => this.toUiaElement('uia.snapshot', entry)),
+			hwnd: raw.hwnd,
+			truncated: raw.truncated === true,
+		};
+	}
+
+	/** Map and validate a `uia.waitFor` result. */
+	private toUiaWaitFor(raw: unknown): SidecarUiaWaitForResult {
+		if (!isRecord(raw) || typeof raw.found !== 'boolean') {
+			throw this.protocolError('uia.waitFor', 'expected a record with a boolean "found"');
+		}
+
+		if (raw.matchName !== undefined && raw.matchName !== null && typeof raw.matchName !== 'string') {
+			throw this.protocolError('uia.waitFor', 'matchName must be a string or null');
+		}
+
+		if (raw.hwnd !== undefined && raw.hwnd !== null && !isFiniteNumber(raw.hwnd)) {
+			throw this.protocolError('uia.waitFor', 'hwnd must be a number or null');
+		}
+
+		return {
+			found: raw.found,
+			matchName: typeof raw.matchName === 'string' ? raw.matchName : null,
+			hwnd: isFiniteNumber(raw.hwnd) ? raw.hwnd : null,
+		};
+	}
+
+	/** Map and validate a `uia.focused` result. */
+	private toUiaFocused(raw: unknown): SidecarUiaFocusedResult {
+		if (!isRecord(raw)) {
+			throw this.protocolError('uia.focused', 'expected a record with an "element"');
+		}
+
+		return {element: this.toUiaElement('uia.focused', raw.element)};
+	}
+
+	/** Map and validate an `ocr.recognize` result; boxes are pixels of the submitted PNG. */
+	private toOcrResult(raw: unknown): SidecarOcrResult {
+		if (!isRecord(raw)) {
+			throw this.protocolError('ocr.recognize', 'expected an OCR record');
+		}
+
+		const {text, language_used, available_languages, lines} = raw;
+		if (typeof text !== 'string') {
+			throw this.protocolError('ocr.recognize', 'the OCR record has no string "text"');
+		}
+
+		if (text.length > MAX_OCR_TEXT_LENGTH) {
+			throw this.protocolError('ocr.recognize', `the OCR text exceeds ${MAX_OCR_TEXT_LENGTH} characters`);
+		}
+
+		if (language_used !== undefined && language_used !== null && typeof language_used !== 'string') {
+			throw this.protocolError('ocr.recognize', 'language_used must be a string or null');
+		}
+
+		if (available_languages !== undefined && !Array.isArray(available_languages)) {
+			throw this.protocolError('ocr.recognize', 'available_languages must be an array of language tags');
+		}
+
+		const languages: string[] = [];
+		if (Array.isArray(available_languages)) {
+			for (const tag of available_languages) {
+				if (typeof tag !== 'string') {
+					throw this.protocolError('ocr.recognize', 'an available_languages entry is not a string');
+				}
+
+				languages.push(tag);
+			}
+		}
+
+		if (!Array.isArray(lines)) {
+			throw this.protocolError('ocr.recognize', 'the OCR record has no lines array');
+		}
+
+		if (lines.length > MAX_OCR_LINES) {
+			throw this.protocolError('ocr.recognize', `the OCR result has more than ${MAX_OCR_LINES} lines`);
+		}
+
+		return {
+			text,
+			language_used: typeof language_used === 'string' ? language_used : null,
+			available_languages: languages,
+			lines: lines.map((line) => this.toOcrLine(line)),
+		};
+	}
+
+	/** Map and validate one OCR line record. */
+	private toOcrLine(raw: unknown): SidecarOcrLine {
+		if (!isRecord(raw)) {
+			throw this.protocolError('ocr.recognize', 'an OCR line is not an object');
+		}
+
+		if (typeof raw.text !== 'string') {
+			throw this.protocolError('ocr.recognize', 'an OCR line has no string "text"');
+		}
+
+		if (!Array.isArray(raw.words)) {
+			throw this.protocolError('ocr.recognize', 'an OCR line has no words array');
+		}
+
+		if (raw.words.length > MAX_OCR_WORDS_PER_LINE) {
+			throw this.protocolError('ocr.recognize', `an OCR line has more than ${MAX_OCR_WORDS_PER_LINE} words`);
+		}
+
+		return {
+			text: raw.text,
+			...this.toOcrBox(raw, 'line'),
+			words: raw.words.map((word) => this.toOcrWord(word)),
+		};
+	}
+
+	/** Validate an {x, y, width, height} pixel box on an OCR line/word record. */
+	private toOcrBox(raw: Record<string, unknown>, kind: 'line' | 'word'): SidecarRect {
+		const {x, y, width, height} = raw;
+		if (!isFiniteNumber(x) || !isFiniteNumber(y) || !isFiniteNumber(width) || !isFiniteNumber(height)) {
+			throw this.protocolError('ocr.recognize', `an OCR ${kind} box must be {x, y, width, height} numbers`);
+		}
+
+		return {
+			x, y, width, height,
+		};
+	}
+
+	/** Map and validate one OCR word record. */
+	private toOcrWord(raw: unknown): SidecarOcrWord {
+		if (!isRecord(raw) || typeof raw.text !== 'string') {
+			throw this.protocolError('ocr.recognize', 'an OCR word must be an object with a string "text"');
+		}
+
+		return {text: raw.text, ...this.toOcrBox(raw, 'word')};
 	}
 
 	private protocolError(method: string, detail: string): SidecarError {

@@ -97,6 +97,66 @@ export function boxCenter(box: OcrBox): [number, number] {
 	];
 }
 
+// ─── Shared output-line mapping (M5a) ─────────────────────────────────────────
+
+/** One output line of the ocr tool: text + center coordinate + box, all in API-image space. */
+export type OcrOutputLine = {
+	text: string;
+	coordinate: [number, number];
+	box: [number, number, number, number];
+};
+
+/** Result of {@link mapOcrLinesToApi}. */
+export type MappedOcrLines = {
+	lines: OcrOutputLine[];
+	/** Total lines recognized, before the cap. */
+	line_count: number;
+	/** Present when the cap dropped lines. */
+	note?: string | undefined;
+};
+
+/**
+ * Map recognized OCR lines (pixels of the OCR input image — the cropped
+ * capture) into API-image space, capping at `maxLines`. Shared by the M1
+ * PowerShell pipeline and the M5a sidecar pipeline so both produce exactly
+ * the same output rows: text, center coordinate, box.
+ */
+export function mapOcrLinesToApi(
+	lines: readonly OcrLineRaw[],
+	originX: number,
+	originY: number,
+	captureToApi: number,
+	maxLines: number,
+): MappedOcrLines {
+	const mapped = lines.map((line) => {
+		const apiBox = mapBoxCaptureToApi(
+			{
+				x: line.x, y: line.y, width: line.width, height: line.height,
+			},
+			originX,
+			originY,
+			captureToApi,
+		);
+		const center = boxCenter(apiBox);
+		return {
+			text: line.text,
+			coordinate: center,
+			box: [apiBox.x, apiBox.y, apiBox.width, apiBox.height] as [number, number, number, number],
+		};
+	});
+
+	const lineCount = mapped.length;
+	if (lineCount > maxLines) {
+		return {
+			lines: mapped.slice(0, maxLines),
+			line_count: lineCount,
+			note: `${lineCount} lines found; showing first ${maxLines}. Full text is in the 'text' field.`,
+		};
+	}
+
+	return {lines: mapped, line_count: lineCount};
+}
+
 // ─── BCP-47 pre-validation ────────────────────────────────────────────────────
 
 const BCP47_PRIMARY_RE = /^[A-Za-z]{2,8}$/;
