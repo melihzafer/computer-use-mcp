@@ -1,3 +1,4 @@
+import {errorMessage} from '../core/errors.js';
 import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {z} from 'zod';
 import {execFileSync, spawn} from 'node:child_process';
@@ -140,7 +141,7 @@ export function registerApps(server: McpServer): void {
 				throw new Error(`Could not open '${app}'. `
 					+ 'Check the name is correct (e.g. \'notepad\', \'chrome\'), try the full path, '
 					+ 'or open it via the Start menu using the computer tool. '
-					+ `Original error: ${err instanceof Error ? err.message : String(err)}`);
+					+ `Original error: ${errorMessage(err)}`);
 			}
 
 			auditLog({tool: 'open_application', outcome: 'allowed'});

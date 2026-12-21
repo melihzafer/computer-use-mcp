@@ -1,3 +1,4 @@
+import {errorMessage} from '../core/errors.js';
 import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {keyboard, Key, getActiveWindow} from '@nut-tree-fork/nut-js';
 import {z} from 'zod';
@@ -117,7 +118,7 @@ export function registerFormTools(server: McpServer): void {
 
 					results.push(fieldOk(i));
 				} catch (err) {
-					const message = err instanceof Error ? err.message : String(err);
+					const message = errorMessage(err);
 					results.push(fieldError(i, message));
 
 					// Hata sonrası dur — kalan alanları atla
@@ -147,7 +148,7 @@ export function registerFormTools(server: McpServer): void {
 						text: 'Return',
 					});
 				} catch (err) {
-					const message = err instanceof Error ? err.message : String(err);
+					const message = errorMessage(err);
 					auditLog({tool: 'fill_form', outcome: 'error', detail: `press_enter_after failed: ${message}`});
 					return jsonResult({
 						ok: false,
@@ -239,7 +240,7 @@ export function registerFormTools(server: McpServer): void {
 						});
 						results.push(fieldOk(i));
 					} catch (err) {
-						const message = err instanceof Error ? err.message : String(err);
+						const message = errorMessage(err);
 						results.push(fieldError(i, message));
 
 						// Hata sonrası dur — modifier finally'de bırakılacak

@@ -6,15 +6,18 @@
  * entirely. This module is the single place that turns any of those into a
  * compact MCP error result — `isError: true` plus a `structuredContent.error`
  * payload with the stable `code` for programmatic clients, and a text block
- * phrased for the model. Unknown failures map to `INTERNAL` with fixed copy:
- * nothing from the thrown value (message, stack, properties) ever reaches
- * the client, so a stray `new Error(...)` cannot leak internals.
+ * phrased for the model. Unknown failures map to `INTERNAL`: the fixed copy
+ * plus, for a thrown `Error`, its message run through the secret redactor
+ * and length-capped, so the model can see WHY a tool failed without a stray
+ * `new Error(...)` leaking credentials. The stack and any other property of
+ * the thrown value never reach the client.
  *
  * Framework-light: imports only SDK types and the frozen contract — no zod,
  * no catalog, no policy.
  */
 
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
+import {redactSecrets} from '../safety/redact.js';
 import type {JsonObject, ToolError, ToolErrorCode} from './types.js';
 
 // One-stop import surface: the frozen shape is re-exported alongside the
@@ -69,6 +72,19 @@ export function toolError(code: ToolErrorCode, message: string, extra?: ToolErro
 	return Object.freeze(error);
 }
 
+/** Message text of any thrown value, including plain ToolError-shaped objects (never "[object Object]"). */
+export function errorMessage(error: unknown): string {
+	if (error instanceof Error) {
+		return error.message;
+	}
+
+	if (typeof error === 'object' && error !== null && typeof (error as {message?: unknown}).message === 'string') {
+		return (error as {message: string}).message;
+	}
+
+	return String(error);
+}
+
 /**
  * Structural test for anything shaped like a `ToolError`: a plain object
  * from {@link toolError}, a class instance thrown by a handler, or data
@@ -89,15 +105,41 @@ export function isToolError(value: unknown): value is ToolError {
 
 /**
  * Fixed copy for unknown failures: a stray `Error`, a rejected promise with
- * a non-ToolError reason, a thrown string. The thrown value is deliberately
- * never consulted — no stack, message or property can leak into a
- * client-visible result.
+ * a non-ToolError reason, a thrown string. Only a thrown `Error`'s message
+ * is ever appended (redacted and capped, see {@link internalFailure}); no
+ * stack or other property can leak into a client-visible result.
  */
-const INTERNAL_FAILURE = toolError(
-	'INTERNAL',
-	'The tool failed with an unexpected internal error.',
-	{hint: 'Retrying once is acceptable; if it keeps failing, ask the user to check the server logs.'},
-);
+const INTERNAL_MESSAGE = 'The tool failed with an unexpected internal error.';
+const INTERNAL_HINT = 'Retrying once is acceptable; if it keeps failing, ask the user to check the server logs.';
+const INTERNAL_FAILURE = toolError('INTERNAL', INTERNAL_MESSAGE, {hint: INTERNAL_HINT});
+
+/** Longest detail (characters) appended to an INTERNAL message. */
+const MAX_INTERNAL_DETAIL = 300;
+
+/** Raw messages are bounded before redaction so a huge message cannot stall the regexes. */
+const MAX_RAW_DETAIL = 4_000;
+
+/**
+ * Build the INTERNAL failure for a non-ToolError throw. A thrown `Error`
+ * with a non-empty message contributes that message as a single-line,
+ * secret-redacted, length-capped detail; anything else keeps the fixed copy.
+ */
+function internalFailure(error: unknown): ToolError {
+	if (!(error instanceof Error) || typeof error.message !== 'string') {
+		return INTERNAL_FAILURE;
+	}
+
+	const oneLine = error.message.slice(0, MAX_RAW_DETAIL).replace(/\s+/gu, ' ').trim();
+	if (oneLine.length === 0) {
+		return INTERNAL_FAILURE;
+	}
+
+	const redacted = redactSecrets(oneLine);
+	const detail = redacted.length > MAX_INTERNAL_DETAIL
+		? `${redacted.slice(0, MAX_INTERNAL_DETAIL)}…`
+		: redacted;
+	return toolError('INTERNAL', `${INTERNAL_MESSAGE} Detail: ${detail}`, {hint: INTERNAL_HINT});
+}
 
 /** One LLM-facing text block: the message, then the hint, then the next step. */
 function describeToolError(error: ToolError): string {
@@ -118,12 +160,13 @@ function describeToolError(error: ToolError): string {
  *
  * - a recognised `ToolError` keeps its own `code`, `hint` and
  *   `suggestedNext`;
- * - everything else becomes the fixed `INTERNAL` copy;
+ * - everything else becomes `INTERNAL`: the fixed copy, plus a thrown
+ *   `Error`'s redacted, length-capped message as `Detail: …`;
  * - the text block is the message plus optional `Hint:` / `Next step:`
  *   lines — never a stack trace.
  */
 export function toToolErrorResult(error: unknown): CallToolResult {
-	const failure = isToolError(error) ? error : INTERNAL_FAILURE;
+	const failure = isToolError(error) ? error : internalFailure(error);
 	const payload: JsonObject = {code: failure.code, message: failure.message};
 	if (failure.hint !== undefined) {
 		payload.hint = failure.hint;

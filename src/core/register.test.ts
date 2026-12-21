@@ -185,18 +185,49 @@ describe('toolError / isToolError / toToolErrorResult', () => {
 		expect(result.content).toEqual([{type: 'text', text: 'shell is disabled\nHint: set the enable flag'}]);
 	});
 
-	it('maps an unknown error to INTERNAL without leaking it', () => {
-		const result = toToolErrorResult(new Error('SECRET detail from src/private.ts:9'));
+	it('maps an unknown error to INTERNAL, surfacing its message but redacting secrets', () => {
+		const result = toToolErrorResult(new Error('spawn failed at src/private.ts:9 password=hunter2hunter2 token: abcd1234efgh'));
 		expect(result.isError).toBe(true);
-		expect(errorPayload(result).code).toBe('INTERNAL');
-		expect(JSON.stringify(result)).not.toContain('SECRET');
-		expect(JSON.stringify(result)).not.toContain('private.ts');
+		const payload = errorPayload(result);
+		expect(payload.code).toBe('INTERNAL');
+		// The real failure reason is now visible to the model…
+		expect(payload.message).toContain('spawn failed');
+		expect(JSON.stringify(result)).toContain('spawn failed');
+		// …but credential-shaped values never are.
+		expect(JSON.stringify(result)).not.toContain('hunter2hunter2');
+		expect(JSON.stringify(result)).not.toContain('abcd1234efgh');
+		expect(JSON.stringify(result)).toContain('[redacted]');
 	});
 
-	it('maps a non-object throw to INTERNAL with no stack leakage', () => {
+	it('caps the surfaced message length of an unknown error', () => {
+		const result = toToolErrorResult(new Error(`boom ${'x'.repeat(2000)}`));
+		const payload = errorPayload(result);
+		expect(payload.code).toBe('INTERNAL');
+		expect(String(payload.message).length).toBeLessThan(600);
+		expect(JSON.stringify(result).length).toBeLessThan(1500);
+		expect(payload.message).toContain('boom');
+	});
+
+	it('keeps the fixed copy when an unknown error has no usable message', () => {
+		for (const thrown of [new Error(''), {weird: true}, 42, null, undefined]) {
+			const result = toToolErrorResult(thrown);
+			expect(errorPayload(result).code).toBe('INTERNAL');
+			expect(errorPayload(result).message).toBe('The tool failed with an unexpected internal error.');
+		}
+	});
+
+	it('does not surface a non-Error throw (string) verbatim, no stack leakage', () => {
 		const result = toToolErrorResult('at Object.<anonymous> (secret.js:1:2)');
 		expect(errorPayload(result).code).toBe('INTERNAL');
 		expect(JSON.stringify(result)).not.toContain('secret.js');
+	});
+
+	it('never surfaces the stack of an unknown error', () => {
+		const error = new Error('plain failure');
+		error.stack = 'Error: plain failure\n    at Object.<anonymous> (D:\\secret\\stack.js:1:2)';
+		const result = toToolErrorResult(error);
+		expect(JSON.stringify(result)).toContain('plain failure');
+		expect(JSON.stringify(result)).not.toContain('stack.js');
 	});
 });
 
@@ -352,10 +383,10 @@ describe('registerCataloguedTool', () => {
 		expect(errorPayload(result).code).toBe('AMBIGUOUS');
 	});
 
-	it('maps an unknown handler error to INTERNAL without leaking it', async () => {
+	it('maps an unknown handler error to INTERNAL, surfacing the message but redacting secrets', async () => {
 		const {server, registrations} = makeFakeServer();
 		registerCataloguedTool(server, catalogEntry('clipboard_read'), () => {
-			throw new Error('SECRET stack fragment from src/private.ts:9');
+			throw new Error('clipboard backend exploded: api_key=SECRETVALUE12345');
 		}, {
 			policy: makePolicy({toolsets: ['core']}),
 			platform: 'win32',
@@ -365,7 +396,9 @@ describe('registerCataloguedTool', () => {
 		const result = await soleRegistration(registrations).handler({}, {});
 		expect(result.isError).toBe(true);
 		expect(errorPayload(result).code).toBe('INTERNAL');
-		expect(JSON.stringify(result)).not.toContain('SECRET');
+		expect(JSON.stringify(result)).toContain('clipboard backend exploded');
+		expect(JSON.stringify(result)).not.toContain('SECRETVALUE12345');
+		expect(JSON.stringify(result)).toContain('[redacted]');
 	});
 
 	it('passes a full CallToolResult through untouched', async () => {

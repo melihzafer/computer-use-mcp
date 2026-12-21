@@ -2,6 +2,7 @@ import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {z} from 'zod';
+import {toolError} from '../core/errors.js';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
 import {isShellEnabled, clampShellTimeout, truncateOutput} from './shell.helpers.js';
@@ -38,9 +39,14 @@ export function registerShell(server: McpServer): void {
 					outcome: 'blocked',
 					detail: 'COMPUTER_USE_ENABLE_SHELL not set',
 				});
-				throw new Error('run_powershell is disabled by default. '
+				// eslint-disable-next-line @typescript-eslint/only-throw-error
+				throw toolError(
+					'POLICY_DENIED',
+					'run_powershell is disabled by default. '
 					+ 'To enable it, set the environment variable COMPUTER_USE_ENABLE_SHELL=1 '
-					+ 'in the MCP server process environment, then restart the server.');
+					+ 'in the MCP server process environment, then restart the server.',
+					{hint: 'Set COMPUTER_USE_ENABLE_SHELL=1 (and a policy profile that allows the shell tier), then restart the server.'},
+				);
 			}
 
 			assertActionAllowed('run_powershell');

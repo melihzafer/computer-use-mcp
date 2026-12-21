@@ -7,6 +7,7 @@ import {
 	join, dirname, basename, resolve,
 } from 'node:path';
 import {z} from 'zod';
+import {toolError, errorMessage} from '../core/errors.js';
 import {assertActionAllowed, auditLog, getAuditLogPath} from '../utils/guard.js';
 import {fencedJsonResult, sanitizeUntrustedText} from '../safety/untrusted.js';
 import {jsonResult} from '../utils/response.js';
@@ -193,9 +194,14 @@ export function registerFileSystem(server: McpServer): void {
 					outcome: 'blocked',
 					detail: 'COMPUTER_USE_ENABLE_FS not set',
 				});
-				throw new Error('file_system is disabled by default. '
+				// eslint-disable-next-line @typescript-eslint/only-throw-error
+				throw toolError(
+					'POLICY_DENIED',
+					'file_system is disabled by default. '
 					+ 'Set COMPUTER_USE_ENABLE_FS=1 in the MCP server environment and restart the server to enable it. '
-					+ 'Note: most MCP clients already provide file-access tools; use those if available.');
+					+ 'Note: most MCP clients already provide file-access tools; use those if available.',
+					{hint: 'Set COMPUTER_USE_ENABLE_FS=1, then restart the server.'},
+				);
 			}
 
 			assertActionAllowed('file_system', action);
@@ -205,7 +211,7 @@ export function registerFileSystem(server: McpServer): void {
 			try {
 				normalizedPath = validateAbsolutePath(path);
 			} catch (err: unknown) {
-				const msg = err instanceof Error ? err.message : String(err);
+				const msg = errorMessage(err);
 				throw new Error(`Invalid path: ${msg}`);
 			}
 
@@ -216,7 +222,7 @@ export function registerFileSystem(server: McpServer): void {
 				try {
 					fsRoot = validateAbsolutePath(fsRootRaw);
 				} catch (err: unknown) {
-					const msg = err instanceof Error ? err.message : String(err);
+					const msg = errorMessage(err);
 					throw new Error(`Invalid COMPUTER_USE_FS_ROOT: ${msg}`);
 				}
 
@@ -240,7 +246,7 @@ export function registerFileSystem(server: McpServer): void {
 					assertRealPathConfined(realTarget, realRoot, normalizedPath);
 				}
 			} catch (err: unknown) {
-				const msg = err instanceof Error ? err.message : String(err);
+				const msg = errorMessage(err);
 				auditLog({
 					tool: 'file_system', action, outcome: 'blocked', detail: `path check failed: ${msg.slice(0, 200)}`,
 				});
@@ -270,7 +276,7 @@ export function registerFileSystem(server: McpServer): void {
 						truncated,
 					}, 'file_system:read');
 				} catch (err: unknown) {
-					const msg = err instanceof Error ? err.message : String(err);
+					const msg = errorMessage(err);
 					throw new Error(`file_system read failed for "${normalizedPath}": ${msg}`);
 				} finally {
 					await fileHandle?.close();
@@ -309,7 +315,7 @@ export function registerFileSystem(server: McpServer): void {
 						path: normalizedPath, entries: result, count: result.length, truncated: entries.length > CAP,
 					});
 				} catch (err: unknown) {
-					const msg = err instanceof Error ? err.message : String(err);
+					const msg = errorMessage(err);
 					throw new Error(`file_system list failed for "${normalizedPath}": ${msg}`);
 				}
 			}
@@ -324,7 +330,7 @@ export function registerFileSystem(server: McpServer): void {
 				try {
 					results = await searchFiles(normalizedPath, pattern, 5, 200, realRoot);
 				} catch (err: unknown) {
-					const msg = err instanceof Error ? err.message : String(err);
+					const msg = errorMessage(err);
 					throw new Error(`file_system search failed under "${normalizedPath}": ${msg}`);
 				}
 
@@ -395,6 +401,7 @@ export function registerFileSystem(server: McpServer): void {
 							await rejectIfSymlink(normalizedPath);
 							await rename(tmp, normalizedPath);
 						} catch (err: unknown) {
+							// eslint-disable-next-line max-depth -- best-effort temp-file cleanup inside the atomic-write error path
 							try {
 								await unlink(tmp);
 							} catch {
@@ -405,7 +412,7 @@ export function registerFileSystem(server: McpServer): void {
 						}
 					}
 				} catch (err: unknown) {
-					const msg = err instanceof Error ? err.message : String(err);
+					const msg = errorMessage(err);
 					throw new Error(`file_system write failed for "${normalizedPath}": ${msg}`);
 				}
 

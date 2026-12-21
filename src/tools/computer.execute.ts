@@ -44,7 +44,7 @@ import sharp from 'sharp';
 import type {Matrix4x4} from 'sharp';
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
 import {z} from 'zod';
-import {toolError} from '../core/errors.js';
+import {toolError, errorMessage} from '../core/errors.js';
 import {computePresetSize, encodeCapture, isLegacyCaptureEnabled} from '../core/imagePipeline.js';
 import {InputLock} from '../core/inputLock.js';
 import {
@@ -770,7 +770,7 @@ export class ComputerExecutor {
 				// eslint-disable-next-line no-await-in-loop
 				at = await pointBackend.windowAtPoint(point.x, point.y);
 			} catch (err) {
-				const message = err instanceof Error ? err.message : String(err);
+				const message = errorMessage(err);
 				auditLog({
 					tool: 'computer',
 					action,
@@ -1322,7 +1322,7 @@ export class ComputerExecutor {
 		try {
 			return nut.imageToJimp(await nut.screen.grab()) as unknown as LegacyImage;
 		} catch (err) {
-			const errMsg = err instanceof Error ? err.message : String(err);
+			const errMsg = errorMessage(err);
 
 			if (this.platform === 'win32') {
 				try {
@@ -1334,7 +1334,7 @@ export class ComputerExecutor {
 
 					return await this.legacyGrabMonitorWin32(jimp, primary.x, primary.y, primary.width, primary.height);
 				} catch (winErr) {
-					const winErrMsg = winErr instanceof Error ? winErr.message : String(winErr);
+					const winErrMsg = errorMessage(winErr);
 					throw new Error(`Failed to capture screen using nut-js and PowerShell fallback. nut-js: ${errMsg}; PowerShell: ${winErrMsg}`);
 				}
 			}
@@ -1685,7 +1685,7 @@ async function productionCapture(nutBackend: InstanceType<typeof import('../plat
 	try {
 		return await nutBackend.capture();
 	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
+		const message = errorMessage(err);
 
 		if (process.platform === 'win32') {
 			// v1 fallback: PS capture of the primary's physical bounds.
@@ -1706,7 +1706,7 @@ async function productionCapture(nutBackend: InstanceType<typeof import('../plat
 					displayId: primary.id,
 				};
 			} catch (winErr) {
-				const winMessage = winErr instanceof Error ? winErr.message : String(winErr);
+				const winMessage = errorMessage(winErr);
 				throw new Error(`Failed to capture screen using nut-js and PowerShell fallback. nut-js: ${message}; PowerShell: ${winMessage}`);
 			}
 		}

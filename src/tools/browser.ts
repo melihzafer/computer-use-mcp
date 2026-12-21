@@ -6,6 +6,7 @@ import {
 } from '../utils/guard.js';
 import {getForegroundProcessExe} from '../utils/foreground.js';
 import {jsonResult} from '../utils/response.js';
+import {toolError, errorMessage} from '../core/errors.js';
 import {fenceUntrusted} from '../safety/untrusted.js';
 import {
 	buildSnapshotScript,
@@ -30,6 +31,8 @@ const CONNECTION_REFUSED_MSG
 	= 'No browser with CDP debugging found on port 9222. '
 		+ 'Launch one first, e.g. use open_application with '
 		+ '`msedge --remote-debugging-port=9222` or `chrome --remote-debugging-port=9222`, then retry.';
+
+const CDP_UNAVAILABLE_HINT = 'Set COMPUTER_USE_CDP_PORT if the browser listens on a different port; browser_snapshot and browser_tabs need a running CDP endpoint.';
 
 type CdpTarget = {
 	id: string;
@@ -145,12 +148,14 @@ async function listPageTargets(): Promise<CdpTarget[]> {
 	try {
 		resp = await fetch(`${cdpBaseUrl()}/json/list`, {signal: AbortSignal.timeout(5_000)});
 	} catch (err: unknown) {
-		const msg = err instanceof Error ? err.message : String(err);
+		const msg = errorMessage(err);
 		if (msg.includes('ECONNREFUSED') || msg.includes('fetch failed') || msg.includes('ENOENT')) {
-			throw new Error(CONNECTION_REFUSED_MSG);
+			// eslint-disable-next-line @typescript-eslint/only-throw-error
+			throw toolError('BACKEND_UNAVAILABLE', CONNECTION_REFUSED_MSG, {hint: CDP_UNAVAILABLE_HINT});
 		}
 
-		throw new Error(`${CONNECTION_REFUSED_MSG} (${msg})`);
+		// eslint-disable-next-line @typescript-eslint/only-throw-error
+		throw toolError('BACKEND_UNAVAILABLE', `${CONNECTION_REFUSED_MSG} (${msg})`, {hint: CDP_UNAVAILABLE_HINT});
 	}
 
 	const all = await resp.json() as CdpTarget[];
@@ -163,7 +168,8 @@ async function listPageTargets(): Promise<CdpTarget[]> {
 async function resolveTarget(tabId?: string): Promise<CdpTarget> {
 	const pages = await listPageTargets();
 	if (pages.length === 0) {
-		throw new Error('No open browser page found. Open a tab first.');
+		// eslint-disable-next-line @typescript-eslint/only-throw-error
+		throw toolError('BACKEND_UNAVAILABLE', 'No open browser page found. Open a tab first.', {hint: CDP_UNAVAILABLE_HINT});
 	}
 
 	if (!tabId) {
@@ -529,10 +535,15 @@ export function registerBrowser(server: McpServer): void {
 			const {expression, tab_id} = args as {expression: string; tab_id?: string};
 			assertActionAllowed('browser_eval');
 
-			if (process.env.COMPUTER_USE_ENABLE_BROWSER_EVAL !== '1') {
+			if (process.env.COMPUTER_USE_ENABLE_BROWSER_EVAL !== '1' && process.env.COMPUTER_USE_ENABLE_BROWSER_EVAL !== 'true') {
 				auditLog({tool: 'browser_eval', outcome: 'blocked', detail: 'COMPUTER_USE_ENABLE_BROWSER_EVAL not set'});
-				throw new Error('browser_eval is disabled. To enable it, set the environment variable '
-					+ 'COMPUTER_USE_ENABLE_BROWSER_EVAL=1 on the MCP server process and restart.');
+				// eslint-disable-next-line @typescript-eslint/only-throw-error
+				throw toolError(
+					'POLICY_DENIED',
+					'browser_eval is disabled. To enable it, set the environment variable '
+					+ 'COMPUTER_USE_ENABLE_BROWSER_EVAL=1 on the MCP server process and restart.',
+					{hint: 'browser_eval also needs a profile that permits browser control (unrestricted).'},
+				);
 			}
 
 			const target = await resolveTarget(tab_id);

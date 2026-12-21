@@ -7,6 +7,7 @@ import {
 	afterEach, beforeEach, describe, expect, it,
 } from 'vitest';
 import {flushAuditLog} from '../audit/writer.js';
+import {isToolError} from '../core/errors.js';
 import {assertActionAllowed, auditLog} from './guard.js';
 
 // Yedeklenen env değerlerini saklayan yardımcı
@@ -387,6 +388,84 @@ describe('assertActionAllowed - creates audit records for allowed actions via di
 		const content = readFileSync(logPath, 'utf8').trim();
 		const record = JSON.parse(content) as Record<string, unknown>;
 		expect(record.outcome).toBe('allowed');
+	});
+});
+
+describe('assertActionAllowed — POLICY_DENIED ToolError', () => {
+	const KEYS = [
+		'COMPUTER_USE_READONLY',
+		'COMPUTER_USE_BLOCKED_ACTIONS',
+		'COMPUTER_USE_POLICY_FILE',
+		'COMPUTER_USE_ENABLE_SHELL',
+		'COMPUTER_USE_ENABLE_FS',
+		'COMPUTER_USE_ENABLE_RECORDING',
+		'COMPUTER_USE_ENABLE_BROWSER_EVAL',
+		'COMPUTER_USE_AUDIT_LOG',
+	] as const;
+	const saved: Record<string, string | undefined> = {};
+
+	beforeEach(() => {
+		for (const key of KEYS) {
+			saved[key] = process.env[key];
+			// eslint-disable-next-line @typescript-eslint/no-dynamic-delete
+			delete process.env[key];
+		}
+	});
+
+	afterEach(() => {
+		for (const key of KEYS) {
+			if (saved[key] === undefined) {
+				// eslint-disable-next-line @typescript-eslint/no-dynamic-delete
+				delete process.env[key];
+			} else {
+				process.env[key] = saved[key];
+			}
+		}
+	});
+
+	function thrownBy(fn: () => void): unknown {
+		try {
+			fn();
+		} catch (error: unknown) {
+			return error;
+		}
+
+		throw new Error('expected the call to throw');
+	}
+
+	it('throws a POLICY_DENIED ToolError for a blocked action', () => {
+		process.env.COMPUTER_USE_BLOCKED_ACTIONS = 'computer:type';
+		const error = thrownBy(() => {
+			assertActionAllowed('computer', 'type');
+		});
+		expect(isToolError(error)).toBe(true);
+		expect(error).toMatchObject({code: 'POLICY_DENIED', message: expect.stringContaining('COMPUTER_USE_BLOCKED_ACTIONS')});
+	});
+
+	it('throws a POLICY_DENIED ToolError in read-only mode', () => {
+		process.env.COMPUTER_USE_READONLY = '1';
+		const error = thrownBy(() => {
+			assertActionAllowed('computer', 'type');
+		});
+		expect(isToolError(error)).toBe(true);
+		expect(error).toMatchObject({code: 'POLICY_DENIED', message: expect.stringContaining('read-only mode')});
+	});
+
+	it.each([
+		['run_powershell', 'run', 'COMPUTER_USE_ENABLE_SHELL=1'],
+		['file_system', 'write', 'COMPUTER_USE_ENABLE_FS=1'],
+		['record_start', 'start', 'COMPUTER_USE_ENABLE_RECORDING=1'],
+		['web_scrape', 'get', '"profile": "power"'],
+		['browser_navigate', 'go', '"profile": "unrestricted"'],
+	])('%s denial is a POLICY_DENIED ToolError naming how to enable it (%s)', (tool, action, needle) => {
+		const error = thrownBy(() => {
+			assertActionAllowed(tool, action);
+		}) as {code?: string; message?: string; hint?: string};
+		expect(isToolError(error)).toBe(true);
+		expect(error.code).toBe('POLICY_DENIED');
+		expect(`${error.message ?? ''} ${error.hint ?? ''}`).toContain(needle);
+		// The wording the regex-based tests pin stays in the message.
+		expect(error.message).toMatch(/disabled under the active policy profile/);
 	});
 });
 

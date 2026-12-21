@@ -44,7 +44,7 @@
 import {TOOL_CATALOG} from '../core/catalog.js';
 import {toolError} from '../core/errors.js';
 import type {ActionTier, PolicyConfig, ToolCatalogEntry} from '../core/types.js';
-import {loadPolicy} from '../policy/engine.js';
+import {POLICY_FILE_ENV, loadPolicy} from '../policy/engine.js';
 import {isActionAllowed} from '../policy/target.js';
 import {appendAuditRecord} from '../audit/writer.js';
 
@@ -288,6 +288,9 @@ function isBlockedByList(policy: PolicyConfig, toolKey: string, actionKey: strin
 	return false;
 }
 
+/** Where the policy file lives, for the enable-it guidance in denial copy. */
+const DEFAULT_POLICY_FILE_HINT = '%APPDATA%/computer-use-mcp/policy.json';
+
 /**
  * How to enable a tier the active profile denies — the actionable half of
  * the capability-denial message (the V2 tier gates that v1 checked only
@@ -301,7 +304,8 @@ function capabilityGuidance(tier: ActionTier, toolKey: string, policy: PolicyCon
 
 	switch (tier) {
 		case 'network':
-			return `Network egress is off under the '${policy.profile}' profile; it is available under power or unrestricted (see the policy file).`;
+			return `Network egress is off under the '${policy.profile}' profile; it is available under power or unrestricted. `
+				+ `Set "profile": "power" (or "unrestricted") in the policy file (path from ${POLICY_FILE_ENV}, default ${DEFAULT_POLICY_FILE_HINT}), then restart the server.`;
 		case 'shell':
 			return 'The shell capability is disabled by default. Set COMPUTER_USE_ENABLE_SHELL=1 in the MCP server process environment '
 				+ '(or enable it in the policy file), then restart the server.';
@@ -313,7 +317,8 @@ function capabilityGuidance(tier: ActionTier, toolKey: string, policy: PolicyCon
 				+ '(or enable it in the policy file), then restart the server.';
 		case 'browser':
 			return 'Browser control is restricted to the unrestricted profile; browser reads (browser_snapshot, browser_tabs '
-				+ 'with action list) remain available.';
+				+ `with action list) remain available. Set "profile": "unrestricted" in the policy file (path from ${POLICY_FILE_ENV}, `
+				+ `default ${DEFAULT_POLICY_FILE_HINT}), then restart the server.`;
 		// Unreachable under the engine's non-observe gates (read/write/
 		// destructive/registry/process are in-surface everywhere else);
 		// listed so the switch stays exhaustive when tiers evolve.
@@ -343,7 +348,12 @@ export function assertActionAllowed(tool: string, action?: string): void {
 		auditLog({
 			tool, action, outcome: 'blocked', detail: 'COMPUTER_USE_BLOCKED_ACTIONS',
 		});
-		throw new Error(`'${key}' is disabled on this server via COMPUTER_USE_BLOCKED_ACTIONS. Do not retry this action; use a different approach or inform the user.`);
+		// eslint-disable-next-line @typescript-eslint/only-throw-error
+		throw toolError(
+			'POLICY_DENIED',
+			`'${key}' is disabled on this server via COMPUTER_USE_BLOCKED_ACTIONS. Do not retry this action; use a different approach or inform the user.`,
+			{hint: `The operator can re-enable it by removing '${key}' from COMPUTER_USE_BLOCKED_ACTIONS (or the policy file's blockedActions) and restarting the server.`},
+		);
 	}
 
 	const entry = CATALOG_BY_TOOL.get(toolKey);
@@ -354,7 +364,12 @@ export function assertActionAllowed(tool: string, action?: string): void {
 		auditLog({
 			tool, action, outcome: 'blocked', detail: 'unknown tool',
 		});
-		throw new Error(`'${key}' is not a known tool on this server. Do not retry this action; use a different approach or inform the user.`);
+		// eslint-disable-next-line @typescript-eslint/only-throw-error
+		throw toolError(
+			'POLICY_DENIED',
+			`'${key}' is not a known tool on this server. Do not retry this action; use a different approach or inform the user.`,
+			{hint: 'Check the tool name against the tools this server lists.'},
+		);
 	}
 
 	const tier = resolveTier(entry, actionKey);
@@ -372,17 +387,27 @@ export function assertActionAllowed(tool: string, action?: string): void {
 		const cause = isReadOnlyEnabled() ? 'COMPUTER_USE_READONLY=1' : 'the active observe profile';
 		const firstError = errors[0];
 		const errorNote = firstError === undefined ? '' : ` (Policy configuration error: ${firstError.message})`;
-		throw new Error(`This server is in read-only mode (${cause}); '${key}' is not permitted. Only read-only operations are available: `
+		// eslint-disable-next-line @typescript-eslint/only-throw-error
+		throw toolError(
+			'POLICY_DENIED',
+			`This server is in read-only mode (${cause}); '${key}' is not permitted. Only read-only operations are available: `
 			+ 'screenshots (plain/annotated), zoom, wait, wait_for, cursor position, window/desktop state and UI element listing, '
 			+ 'OCR, display and macro listing, system info, clipboard reads, and browser reads (browser_snapshot, browser_tabs '
-			+ `with action "list").${errorNote}`);
+			+ `with action "list").${errorNote}`,
+			{hint: 'The operator can leave read-only mode by unsetting COMPUTER_USE_READONLY and choosing a non-observe profile in the policy file, then restarting the server.'},
+		);
 	}
 
 	auditLog({
 		tool, action, outcome: 'blocked', detail: `policy profile '${policy.profile}' (tier '${tier}')`,
 	});
-	throw new Error(`'${key}' is disabled under the active policy profile '${policy.profile}'. ${capabilityGuidance(tier, toolKey, policy)} `
-		+ 'Do not retry this action; use a different approach or inform the user.');
+	// eslint-disable-next-line @typescript-eslint/only-throw-error
+	throw toolError(
+		'POLICY_DENIED',
+		`'${key}' is disabled under the active policy profile '${policy.profile}'. ${capabilityGuidance(tier, toolKey, policy)} `
+		+ 'Do not retry this action; use a different approach or inform the user.',
+		{hint: 'Ask the user to enable it as described and restart the MCP server; until then use a different approach.'},
+	);
 }
 
 // ─── Application allowlist ───────────────────────────────────────────────────
@@ -402,7 +427,9 @@ export function assertActionAllowed(tool: string, action?: string): void {
  */
 export function getAllowedApps(): string[] {
 	const raw = process.env.COMPUTER_USE_ALLOWED_APPS;
-	if (!raw) {
+	// An unresolved MCPB `${user_config.*}` placeholder is not a value (the policy
+	// engine drops it too); treating it as an allowlist entry would block every app.
+	if (!raw || raw.includes('${user_config.')) {
 		return [];
 	}
 
