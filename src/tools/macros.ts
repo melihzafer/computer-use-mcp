@@ -1,3 +1,4 @@
+import {errorMessage, toolError} from '../core/errors.js';
 import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
 import {spawn} from 'node:child_process';
@@ -16,6 +17,7 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import {screen} from '@nut-tree-fork/nut-js';
 import {z} from 'zod';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
+import {loadPolicy} from '../policy/engine.js';
 import {encodePowerShellCommand, PS_ARGS_ENV_VAR, runPowerShellJson} from '../platform/win/ps.js';
 import {jsonResult} from '../utils/response.js';
 import {resolveDpiScale} from './computer.helpers.js';
@@ -33,6 +35,7 @@ import {
 	buildRecorderScript,
 	clampRecordingDurationMs,
 	isRecordingEnabled,
+	resolveForegroundApp,
 	MAX_RECORDING_DURATION_MS,
 	RECORDING_ENABLE_ENV,
 	resolveUniqueMacroName,
@@ -102,6 +105,9 @@ type RecordingState = {
 	active_app: string;
 };
 
+/** İlk çağrıda Add-Type derlemesi yavaş olabilir; varsayılan 10 sn yerine 20 sn. */
+const ACTIVE_APP_TIMEOUT_MS = 20_000;
+
 /**
  * STATIC script — kayıt başlarken ön plandaki pencerenin PID/adi alınır.
  * Bu PID recorder'a geçirilir ve olaylar yalnızca o uygulama öndeyken yakalanır.
@@ -156,6 +162,25 @@ function isProcessAlive(pid: number): boolean {
 	}
 }
 
+/** Kaydedici hazır işaretini yazana (veya süreç ölene / süre dolana) kadar bekler. */
+async function waitForRecorderReady(readyFile: string, pid: number, timeoutMs = 30_000): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (existsSync(readyFile)) {
+			return true;
+		}
+
+		if (pid > 0 && !isProcessAlive(pid)) {
+			return false;
+		}
+
+		// eslint-disable-next-line no-await-in-loop -- sıralı yoklama bilinçli
+		await sleep(100);
+	}
+
+	return false;
+}
+
 function cleanupRecording(state: RecordingState): void {
 	// Sentinel dosyasını oluştur → poller durur
 	try {
@@ -170,7 +195,7 @@ function cleanupRecording(state: RecordingState): void {
 	} catch {/* ignore */}
 
 	// Geçici dosyaları temizle
-	for (const p of [state.eventsFile, state.sentinelFile, getControlFilePath()]) {
+	for (const p of [state.eventsFile, `${state.eventsFile}.ready`, state.sentinelFile, getControlFilePath()]) {
 		try {
 			if (existsSync(p)) {
 				unlinkSync(p);
@@ -372,7 +397,7 @@ export function registerMacros(server: McpServer): void {
 						lastImage = {data: imgContent.data, mimeType: imgContent.mimeType};
 					}
 				} catch (err) {
-					const errorMsg = err instanceof Error ? err.message : String(err);
+					const errorMsg = errorMessage(err);
 					steps.push({
 						index: i, action: step.action, ok: false, error: errorMsg,
 					});
@@ -440,7 +465,7 @@ export function registerMacros(server: McpServer): void {
 		'record_start',
 		{
 			title: 'Start Recording',
-			description: 'Start a KEYSTROKE LOGGER as a macro (Windows, opt-in). Requires COMPUTER_USE_ENABLE_RECORDING=1. '
+			description: 'Start a KEYSTROKE LOGGER as a macro (Windows, opt-in). Requires COMPUTER_USE_ENABLE_RECORDING=1 (or true) / enableRecording in the policy. '
 				+ 'Records mouse clicks and key presses in the application that is focused at start time — NO screenshots are taken. '
 				+ 'Switching to another app pauses capture. A visible desktop notification marks the session, which ends automatically '
 				+ 'after at most 5 minutes. Stop and save with record_stop.',
@@ -467,9 +492,12 @@ export function registerMacros(server: McpServer): void {
 			assertActionAllowed('record_start');
 
 			// Opt-in gate — bu bir keystroke logger'dır; açıkça etkinleştirilmelidir.
-			if (!isRecordingEnabled(process.env[RECORDING_ENABLE_ENV])) {
+			// Politika değeri (env/dosya/profil birleşimi) veya env '1'/'true' kabul
+			// edilir; assertActionAllowed ile aynı sonucu verir.
+			if (!isRecordingEnabled(loadPolicy().policy.enableRecording) && !isRecordingEnabled(process.env[RECORDING_ENABLE_ENV])) {
 				throw new Error('record_start is disabled. It is a keystroke logger (key presses and clicks in the active app; no screenshots) '
-					+ `and must be explicitly enabled by setting ${RECORDING_ENABLE_ENV}=1 in the server environment. `
+					+ `and must be explicitly enabled (${RECORDING_ENABLE_ENV}=1 or true in the server environment, `
+					+ 'or enableRecording in the policy file). '
 					+ 'Use macro_save with an explicit actions list instead.');
 			}
 
@@ -486,25 +514,26 @@ export function registerMacros(server: McpServer): void {
 
 			const sanitized = sanitizeMacroName(name);
 			const durationMs = clampRecordingDurationMs(maxDurationMs);
-			const dir = ensureMacroDir();
-			const controlPath = getControlFilePath();
 
 			// Kayıt yalnızca başlangıçtaki ön plandaki uygulamayla sınırlıdır.
-			// PID alınamazsa fail-closed: global keylogger başlatılmaz.
-			let targetPid = 0;
-			let activeApp = 'unknown app';
-			try {
-				const active = await runPowerShellJson<{pid?: number; name?: string | null}>(ACTIVE_APP_SCRIPT);
-				targetPid = Number(active?.pid ?? 0) || 0;
-				activeApp = (typeof active?.name === 'string' && active.name !== '') ? active.name : 'unknown app';
-			} catch {
-				// Aşağıda fail-closed kontrolü yapılır
-			}
-
-			if (targetPid <= 0) {
-				throw new Error('Could not determine the active application. Refusing to start an unscoped keystroke logger. '
+			// Arama geçici hatalarda (zaman aşımı, odak kısa süreliğine masaüstünde)
+			// yeniden denenir; yine bulunamazsa fail-closed: global (kapsamsız)
+			// keylogger başlatılmaz ve sebep açıkça bildirilir.
+			const foreground = await resolveForegroundApp(async () => runPowerShellJson<{pid?: number; name?: string | null}>(
+				ACTIVE_APP_SCRIPT,
+				undefined,
+				{timeout: ACTIVE_APP_TIMEOUT_MS},
+			));
+			if (!foreground.ok) {
+				throw new Error('Could not determine the active application '
+					+ `(${foreground.reason}). Refusing to start an unscoped keystroke logger. `
 					+ 'Focus an application window and retry.');
 			}
+
+			const targetPid = foreground.pid;
+			const activeApp = foreground.name;
+			const dir = ensureMacroDir();
+			const controlPath = getControlFilePath();
 
 			// Mevcut kaydı kontrol et — bayat/ölü kayıt kurtarma
 			const existing = loadRecordingState();
@@ -532,6 +561,7 @@ export function registerMacros(server: McpServer): void {
 				captureMoves,
 				maxDurationMs: durationMs,
 				targetPid,
+				readyFile: `${eventsFile}.ready`,
 			};
 			const script = buildRecorderScript();
 			const recorderEnv: NodeJS.ProcessEnv = {
@@ -539,13 +569,15 @@ export function registerMacros(server: McpServer): void {
 				[PS_ARGS_ENV_VAR]: Buffer.from(JSON.stringify([config]), 'utf8').toString('base64'),
 			};
 
-			// Ayrılmış arka plan işlemi olarak başlat; spawn hatasını bekle
+			// Arka plan işlemi olarak başlat; spawn hatasını bekle. NOT: detached:true
+			// KULLANMA — Windows'ta konsolsuz (DETACHED_PROCESS) powershell.exe
+			// betiği hiç çalıştırmadan çıkar ve kayıt sessizce boş kalır.
 			const childPid = await new Promise<number>((resolve, reject) => {
 				let settled = false;
 				const child = spawn(
 					'powershell.exe',
 					['-NoProfile', '-NonInteractive', '-EncodedCommand', encodePowerShellCommand(script)],
-					{detached: true, stdio: 'ignore', env: recorderEnv},
+					{stdio: 'ignore', windowsHide: true, env: recorderEnv},
 				);
 				child.once('error', (err: Error) => {
 					if (settled) {
@@ -565,6 +597,39 @@ export function registerMacros(server: McpServer): void {
 					resolve(child.pid ?? 0);
 				});
 			});
+
+			// Add-Type derlemesi saniyeler sürebilir; kayıt gerçekten izlemeye başlayana
+			// kadar bekle, yoksa kullanıcının ilk girdileri kaçar.
+			const recorderReady = await waitForRecorderReady(config.readyFile ?? '', childPid);
+			if (!recorderReady) {
+				// Süreç ölmüş ya da hiç hazır olmamış: "recording:true" demek sessizce
+				// boş kayıt demektir. Temizle ve gerçek sebebi bildir.
+				let detail = '';
+				try {
+					detail = readFileSync(`${eventsFile}.err`, 'utf8').trim().slice(0, 300);
+				} catch {/* hata dosyası yok */}
+
+				try {
+					if (childPid > 0 && isProcessAlive(childPid)) {
+						process.kill(childPid);
+					}
+				} catch {/* ignore */}
+
+				for (const p of [eventsFile, `${eventsFile}.ready`, `${eventsFile}.err`, sentinelFile]) {
+					try {
+						if (existsSync(p)) {
+							unlinkSync(p);
+						}
+					} catch {/* ignore */}
+				}
+
+				// eslint-disable-next-line @typescript-eslint/only-throw-error
+				throw toolError(
+					'BACKEND_UNAVAILABLE',
+					`The recorder process did not start capturing input${detail === '' ? '' : ` (${detail})`}.`,
+					{hint: 'Nothing was recorded. Retry record_start; if it keeps failing, check that powershell.exe can run scripts (execution policy / AV).'},
+				);
+			}
 
 			// Kontrol dosyasını yaz
 			const state: RecordingState = {
@@ -604,6 +669,7 @@ export function registerMacros(server: McpServer): void {
 				recording: true,
 				scope: {process_id: targetPid, application: activeApp},
 				max_duration_ms: durationMs,
+				recorder_ready: recorderReady,
 				notification,
 				hint: 'This is a KEYSTROKE LOGGER: it captures clicks and key presses in the focused app only — NO screenshots. '
 					+ `It stops automatically after ${Math.round(durationMs / 1000)}s. Call record_stop to save. `

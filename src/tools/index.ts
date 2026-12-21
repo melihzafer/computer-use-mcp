@@ -22,6 +22,7 @@ import {registerNotify} from './notify.js';
 import {registerRegistry} from './registry.js';
 import {registerFileSystem} from './fs.js';
 import {registerWebScrape} from './web.js';
+import {makeWorkflowEvaluator} from './workflow.evaluate.js';
 import {registerBrowser} from './browser.js';
 import {registerSnapshot} from './snapshot.js';
 import {registerAct} from './act.js';
@@ -93,7 +94,7 @@ export function makeWorkflowExecutor(handlers: ReadonlyMap<string, CatalogToolHa
 			throw toolError(
 				'INTERNAL',
 				`The '${call.tool}' handler behind this workflow step is unavailable.`,
-				{hint: 'Workflow steps dispatch to the registered v1 tools; save-time validation should have caught this name.'},
+				{hint: `Workflow steps dispatch to the registered v1 tool names (e.g. computer, clipboard_write, clipboard_read, manage_window, list_windows, open_application, system_info, computer_batch), not the consolidated v2 names (window, app, clipboard, system, batch). Use one of those instead of '${call.tool}'.`},
 			);
 		}
 
@@ -235,7 +236,7 @@ export function registerAll(server: McpServer, options?: RegisterAllOptions): vo
 	// recurses).
 	registerWorkflowTools(
 		registrar as unknown as McpServer,
-		{executor: makeWorkflowExecutor(recording.handlers)},
+		{executor: makeWorkflowExecutor(recording.handlers), evaluate: makeWorkflowEvaluator(recording.handlers)},
 	);
 
 	// M8.3: the three win32-only cdp_* tools close the committed order.

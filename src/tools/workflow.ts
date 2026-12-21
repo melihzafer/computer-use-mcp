@@ -72,7 +72,7 @@ import {
 import {homedir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {z} from 'zod';
-import {toolError} from '../core/errors.js';
+import {toolError, errorMessage} from '../core/errors.js';
 import {auditLog} from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
 import {
@@ -90,6 +90,7 @@ import {migrateWorkflowV1} from '../workflows/migrate.js';
 import {
 	runWorkflow,
 	type WorkflowRunError,
+	type WorkflowExpectationPredicate,
 	type WorkflowToolExecutor,
 	type WorkflowTraceEntry,
 	workflowRunError,
@@ -112,6 +113,11 @@ export type WorkflowToolDeps = {
 	 * the same contract the engine itself applies).
 	 */
 	executor?: WorkflowToolExecutor | undefined;
+	/**
+	 * Observation predicate for `expect` / `if` steps (see workflow.evaluate.ts).
+	 * Absent = those steps fail closed with a typed STEP_FAILED.
+	 */
+	evaluate?: WorkflowExpectationPredicate | undefined;
 	/**
 	 * The CURRENT environment's fingerprint, captured by the host wiring —
 	 * this module never observes the environment. Absent = no capture, and
@@ -273,11 +279,6 @@ export function getWorkflowDir(env: NodeJS.ProcessEnv = process.env): string {
 export function getMacroDir(env: NodeJS.ProcessEnv = process.env): string {
 	return env.COMPUTER_USE_MACRO_DIR
 		?? join(homedir(), '.computer-use-mcp', 'macros');
-}
-
-/** Repo-standard error text extraction (runner.ts uses the identical helper). */
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 /**
@@ -538,6 +539,7 @@ export async function runWorkflowRun(input: WorkflowRunInput, deps: WorkflowTool
 
 	const result = await runWorkflow(toRun as WorkflowV2, {
 		executor,
+		...(deps.evaluate !== undefined ? {evaluate: deps.evaluate} : {}),
 		...(input.parameters !== undefined ? {parameters: input.parameters} : {}),
 		...(current !== undefined ? {fingerprint: current} : {}),
 		...(deps.workflows !== undefined ? {workflows: deps.workflows} : {}),

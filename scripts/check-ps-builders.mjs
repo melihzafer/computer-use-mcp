@@ -180,6 +180,7 @@ function scanFile(file) {
 				// Command template continues on following lines; collect those too.
 				for (let k = i + 1; k < lines.length && k <= i + 100; k++) {
 					tokens = tokens.concat(findInterpolations(lines[k]));
+					// eslint-disable-next-line max-depth -- line-by-line template-literal scan needs the nesting
 					if (countChar(lines[k], '`') % 2 === 1) {
 						break;
 					}

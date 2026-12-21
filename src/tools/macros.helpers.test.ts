@@ -1,5 +1,7 @@
 import {readFileSync} from 'node:fs';
-import {describe, it, expect} from 'vitest';
+import {
+	describe, it, expect, vi,
+} from 'vitest';
 import {
 	sanitizeMacroName,
 	parseMacroFile,
@@ -10,6 +12,7 @@ import {
 	eventsToActions,
 	buildRecorderScript,
 	isRecordingEnabled,
+	resolveForegroundApp,
 	RECORDING_ENABLE_ENV,
 	clampRecordingDurationMs,
 	MAX_RECORDING_DURATION_MS,
@@ -569,6 +572,27 @@ describe('buildRecorderScript', () => {
 		expect(script).toContain('Test-TargetFocus');
 	});
 
+	it('detects fast taps via the pressed-since-last-poll bit (programmatic input between polls)', () => {
+		const script = buildRecorderScript();
+		// Her tuş bloğu (özel, harf, rakam, boşluk) için bir $tapped kontrolü olmalı.
+		expect(script.match(/\$tapped\s+= \(\(\$state -band 1\) -ne 0\)/g)).toHaveLength(4);
+		expect(script.match(/\(\$isDown -and -not \$wasDown\) -or \$tapped/g)).toHaveLength(4);
+		expect(script).toContain('Start-Sleep -Milliseconds 15');
+	});
+
+	it('does not die without a console handle (detached, stdio ignored)', () => {
+		const script = buildRecorderScript();
+		expect(script).toContain('try { [Console]::OutputEncoding');
+		expect(script).not.toMatch(/^\[Console\]::OutputEncoding/m);
+	});
+
+	it('signals readiness after Add-Type via readyFile (config, not interpolation)', () => {
+		const script = buildRecorderScript();
+		expect(script).toContain('$readyFile = [string]$cfg.readyFile');
+		expect(script.indexOf('Set-Content -Path $readyFile')).toBeGreaterThan(script.indexOf('Add-Type'));
+		expect(script.indexOf('Set-Content -Path $readyFile')).toBeLessThan(script.indexOf('while ($true)'));
+	});
+
 	it('enforces a maximum duration inside the script', () => {
 		const script = buildRecorderScript();
 		expect(script).toContain('$deadline');
@@ -595,13 +619,66 @@ describe('buildRecorderScript', () => {
 // ─── recording policy ─────────────────────────────────────────────────────────
 
 describe('isRecordingEnabled', () => {
-	it('is enabled only by the exact value "1"', () => {
+	it('accepts the policy boolean and the env spellings "1"/"true" only', () => {
 		expect(RECORDING_ENABLE_ENV).toBe('COMPUTER_USE_ENABLE_RECORDING');
+		// Policy (resolved enableRecording) değeri
+		expect(isRecordingEnabled(true)).toBe(true);
+		expect(isRecordingEnabled(false)).toBe(false);
+		// Env değerleri (manifest boolean'ı "true" olarak gönderir)
 		expect(isRecordingEnabled('1')).toBe(true);
+		expect(isRecordingEnabled('true')).toBe(true);
+		expect(isRecordingEnabled(' TRUE ')).toBe(true);
 		expect(isRecordingEnabled('0')).toBe(false);
-		expect(isRecordingEnabled('true')).toBe(false);
+		expect(isRecordingEnabled('false')).toBe(false);
+		expect(isRecordingEnabled('')).toBe(false);
+		expect(isRecordingEnabled('yes')).toBe(false);
 		expect(isRecordingEnabled(undefined)).toBe(false);
-		expect(isRecordingEnabled(' 1 ')).toBe(false);
+	});
+});
+
+describe('resolveForegroundApp', () => {
+	const noSleep = async () => undefined;
+
+	it('returns pid and name on the first successful lookup', async () => {
+		const lookup = vi.fn(async () => ({pid: 4242, name: 'notepad.exe'}));
+		const result = await resolveForegroundApp(lookup, {sleep: noSleep});
+		expect(result).toEqual({ok: true, pid: 4242, name: 'notepad.exe'});
+		expect(lookup).toHaveBeenCalledTimes(1);
+	});
+
+	it('falls back to "unknown app" when only the name is missing', async () => {
+		const result = await resolveForegroundApp(async () => ({pid: 7, name: null}), {sleep: noSleep});
+		expect(result).toEqual({ok: true, pid: 7, name: 'unknown app'});
+	});
+
+	it('retries after a transient failure (timeout / pid 0) and then succeeds', async () => {
+		const lookup = vi.fn()
+			.mockRejectedValueOnce(new Error('powershell timed out'))
+			.mockResolvedValueOnce({pid: 0, name: null})
+			.mockResolvedValueOnce({pid: 99, name: 'calc.exe'});
+		const result = await resolveForegroundApp(lookup, {sleep: noSleep, attempts: 3});
+		expect(result).toEqual({ok: true, pid: 99, name: 'calc.exe'});
+		expect(lookup).toHaveBeenCalledTimes(3);
+	});
+
+	it('never throws: reports ok:false with the last reason after all attempts fail', async () => {
+		const lookup = vi.fn(async () => {
+			throw new Error('powershell timed out');
+		});
+		const result = await resolveForegroundApp(lookup, {sleep: noSleep, attempts: 2});
+		expect(result.ok).toBe(false);
+		expect(lookup).toHaveBeenCalledTimes(2);
+		if (!result.ok) {
+			expect(result.reason).toContain('powershell timed out');
+		}
+	});
+
+	it('reports a pid-0 foreground (no focused window) as a failure with a reason', async () => {
+		const result = await resolveForegroundApp(async () => ({pid: 0, name: null}), {sleep: noSleep, attempts: 2});
+		expect(result.ok).toBe(false);
+		if (!result.ok) {
+			expect(result.reason).toMatch(/foreground/i);
+		}
 	});
 });
 

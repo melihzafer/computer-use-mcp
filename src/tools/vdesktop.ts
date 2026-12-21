@@ -54,16 +54,19 @@ export function registerVirtualDesktop(server: McpServer): void {
 				return k;
 			});
 
-			// Tüm tuşları basılı tut, sonra ters sırayla bırak (sızıntı olmaz)
-			await keyboard.pressKey(...nutKeys);
+			// Tüm tuşları bas, kısa bekle, sonra bırak. pressKey bile yarıda
+			// hata verirse tuşlar basılı kalmasın diye press de try içindedir.
+			// DİKKAT: libnut bırakma sırasını kendisi tersine çevirir; bu yüzden
+			// releaseKey, pressKey ile AYNI sırada çağrılmalıdır (aksi halde
+			// eylem başarılı olsa da "Invalid key flag" hatası fırlar).
 			try {
+				await keyboard.pressKey(...nutKeys);
 				// Kısa bekleme — Windows'un kısayolu işlemesi için
 				await new Promise<void>((resolve) => {
 					setTimeout(resolve, 150);
 				});
 			} finally {
-				// Tuşlar her zaman ve ters sırayla bırakılır
-				await keyboard.releaseKey(...[...nutKeys].reverse());
+				await keyboard.releaseKey(...nutKeys);
 			}
 
 			auditLog({tool: 'virtual_desktop', action, outcome: 'allowed'});

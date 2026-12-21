@@ -167,11 +167,76 @@ export function macroSummary(macro: Macro): MacroSummary {
 
 // ─── Recording policy (pure, testable) ───────────────────────────────────────
 
-/** record_start yalnızca bu env değeri tam olarak '1' olduğunda açıktır. */
 export const RECORDING_ENABLE_ENV = 'COMPUTER_USE_ENABLE_RECORDING';
 
-export function isRecordingEnabled(value: string | undefined): boolean {
-	return value === '1';
+/**
+ * record_start kapısı. Politika motorunun çözümlenmiş `enableRecording`
+ * değerini (boolean) veya ham env değerini ('1' / 'true', büyük-küçük harf
+ * ve boşluk duyarsız) kabul eder; böylece policy kapısı (assertActionAllowed)
+ * ile bu ikinci kapı aynı sonucu verir. MCPB manifest'i boolean'ı "true"
+ * olarak gönderdiği için yalnızca '1' kabul etmek kullanıcı ayarını yok sayıyordu.
+ */
+export function isRecordingEnabled(value: boolean | string | undefined): boolean {
+	if (typeof value === 'boolean') {
+		return value;
+	}
+
+	if (typeof value !== 'string') {
+		return false;
+	}
+
+	const v = value.trim().toLowerCase();
+	return v === '1' || v === 'true';
+}
+
+// ─── Foreground app lookup (pure, injectable) ────────────────────────────────
+
+export type ForegroundAppResult =
+	| {ok: true; pid: number; name: string}
+	| {ok: false; reason: string};
+
+export type ForegroundAppLookup = () => Promise<{pid?: number; name?: string | null} | null | undefined>;
+
+/**
+ * Ön plandaki uygulamanın PID/adını bulur; geçici hatalarda (PowerShell
+ * zaman aşımı, odağın kısa süreliğine masaüstünde olması) birkaç kez dener.
+ * ASLA fırlatmaz — sonucu {ok:false, reason} olarak döndürür; çağıran
+ * anlaşılır bir hata verir. PID yine de bulunamazsa kapsamsız keylogger
+ * başlatılmaz (fail-closed güvenlik kararı korunur).
+ */
+export async function resolveForegroundApp(
+	lookup: ForegroundAppLookup,
+	options: {attempts?: number; delayMs?: number; sleep?: (ms: number) => Promise<unknown>} = {},
+): Promise<ForegroundAppResult> {
+	const attempts = Math.max(1, options.attempts ?? 3);
+	const delayMs = options.delayMs ?? 300;
+	const sleep = options.sleep ?? (async (ms: number) => new Promise<void>((resolve) => {
+		setTimeout(resolve, ms);
+	}));
+	let reason = 'unknown error';
+
+	for (let attempt = 1; attempt <= attempts; attempt++) {
+		try {
+			// eslint-disable-next-line no-await-in-loop -- sequential retry is intentional
+			const active = await lookup();
+			const pid = Number(active?.pid ?? 0) || 0;
+			if (pid > 0) {
+				const name = typeof active?.name === 'string' && active.name !== '' ? active.name : 'unknown app';
+				return {ok: true, pid, name};
+			}
+
+			reason = 'no foreground window process was reported (focus may be on the desktop or a transient shell window)';
+		} catch (error: unknown) {
+			reason = `foreground lookup failed: ${error instanceof Error ? error.message : String(error)}`;
+		}
+
+		if (attempt < attempts) {
+			// eslint-disable-next-line no-await-in-loop -- sequential retry is intentional
+			await sleep(delayMs);
+		}
+	}
+
+	return {ok: false, reason};
 }
 
 /** Kaydın azami süresi (5 dakika). Daha uzun kayıtlar bu değere kırpılır. */
@@ -387,6 +452,8 @@ export type RecorderConfig = {
 	captureMoves: boolean;
 	maxDurationMs: number;
 	targetPid: number;
+	/** Add-Type derlemesi bitince betiğin yazdığı hazır işareti (opsiyonel). */
+	readyFile?: string;
 };
 
 /**
@@ -403,7 +470,9 @@ export type RecorderConfig = {
  */
 export function buildRecorderScript(): string {
 	return `
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+# stdio:ignore işlemde konsol handle'ı olmayabilir; atama "handle is invalid"
+# ile betiği başlamadan öldürürdü. Başarısız olursa yut.
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { $null = $_ }
 $cuArgs = @()
 if ($env:CU_ARGS) {
     $parsed = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($env:CU_ARGS)) | ConvertFrom-Json
@@ -415,6 +484,7 @@ $sentinelFile = [string]$cfg.sentinelFile
 $captureMoves = [bool]$cfg.captureMoves
 $maxMs = [int]$cfg.maxDurationMs
 $targetPid = [int]$cfg.targetPid
+$readyFile = [string]$cfg.readyFile
 
 Add-Type -TypeDefinition @'
 using System;
@@ -441,6 +511,9 @@ function Test-TargetFocus {
     [Win32Input]::GetWindowThreadProcessId($hwnd, [ref]$foregroundPid) | Out-Null
     return ([int]$foregroundPid -eq $targetPid)
 }
+
+# Add-Type derlemesi bitti: sunucuya "artık girdiyi izliyorum" de.
+if ($readyFile) { Set-Content -Path $readyFile -Value 'ready' -Encoding ASCII }
 
 $startTime = Get-Date
 $deadline = $startTime.AddMilliseconds($maxMs)
@@ -512,7 +585,8 @@ try {
             $state = [Win32Input]::GetAsyncKeyState($vk)
             $wasDown = $prevKeys[$vk]
             $isDown  = ($state -band 0x8000) -ne 0
-            if ($isDown -and -not $wasDown) {
+            $tapped  = (($state -band 1) -ne 0) -and (-not $isDown) -and (-not $wasDown)
+            if (($isDown -and -not $wasDown) -or $tapped) {
                 Write-Event @{ type='keydown'; key=$specialKeys[$vk]; ts=$ts }
             }
             if (-not $isDown -and $wasDown) {
@@ -527,7 +601,8 @@ try {
             $state = [Win32Input]::GetAsyncKeyState($vk)
             $wasDown = $prevKeys[$vk]
             $isDown  = ($state -band 0x8000) -ne 0
-            if ($isDown -and -not $wasDown) {
+            $tapped  = (($state -band 1) -ne 0) -and (-not $isDown) -and (-not $wasDown)
+            if (($isDown -and -not $wasDown) -or $tapped) {
                 $ch = [char]$vk
                 if (-not $shift) { $ch = [char]::ToLower($ch) }
                 Write-Event @{ type='keydown'; key=[string]$ch; ts=$ts }
@@ -542,7 +617,8 @@ try {
             $state = [Win32Input]::GetAsyncKeyState($vk)
             $wasDown = $prevKeys[$vk]
             $isDown  = ($state -band 0x8000) -ne 0
-            if ($isDown -and -not $wasDown) {
+            $tapped  = (($state -band 1) -ne 0) -and (-not $isDown) -and (-not $wasDown)
+            if (($isDown -and -not $wasDown) -or $tapped) {
                 $ch = [char]($vk - 0x30 + [int][char]'0')
                 Write-Event @{ type='keydown'; key=[string]$ch; ts=$ts }
             }
@@ -555,7 +631,8 @@ try {
         $state = [Win32Input]::GetAsyncKeyState(0x20)
         $wasDown = $prevKeys[0x20]
         $isDown  = ($state -band 0x8000) -ne 0
-        if ($isDown -and -not $wasDown) {
+        $tapped  = (($state -band 1) -ne 0) -and (-not $isDown) -and (-not $wasDown)
+        if (($isDown -and -not $wasDown) -or $tapped) {
             Write-Event @{ type='keydown'; key=' '; ts=$ts }
         }
         if (-not $isDown -and $wasDown) {
@@ -563,10 +640,11 @@ try {
         }
         $prevKeys[0x20] = $isDown
 
-        Start-Sleep -Milliseconds 50
+        Start-Sleep -Milliseconds 15
     }
 } catch {
-    # Hata durumunda sessizce çık
+    # Hata durumunda çık; teşhis için hatayı <eventsFile>.err dosyasına bırak.
+    try { Add-Content -Path ($eventsFile + '.err') -Value ($_ | Out-String) -Encoding UTF8 } catch { $null = $_ }
 }
 `.trim();
 }
