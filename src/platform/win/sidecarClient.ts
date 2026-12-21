@@ -98,7 +98,10 @@ export const DEFAULT_OCR_RECOGNIZE_TIMEOUT_MS = 20_000;
  * the sidecar may use the whole budget before answering, and the answer
  * still needs its round-trip.
  */
-export const UIA_WAIT_FOR_SLACK_MS = 2_000;
+export const UIA_WAIT_FOR_SLACK_MS = 4_000;
+
+/** Win32 wheel delta per notch (`WHEEL_DELTA`); the native `scroll` takes raw deltas. */
+const WHEEL_DELTA_PER_NOTCH = 120;
 
 /** Watchdog budget: maximum sidecar spawns inside {@link RESPAWN_WINDOW_MS} beyond the first. */
 export const MAX_RESPAWNS_PER_WINDOW = 3;
@@ -159,12 +162,20 @@ export type SidecarCaptureResult = {
 	displayId: number;
 };
 
-/** One window from `windows.list`; `id` is the Win32 hwnd. */
+/**
+ * One window from `windows.list`. The native record is `{hwnd,title,pid,exe}`
+ * (Windows.cs); the client maps it onto this shape: `id` is the Win32 hwnd,
+ * `process` the exe file name, `exe` the full image path.
+ */
 export type SidecarWindowInfo = {
 	id: number;
 	title: string;
-	/** Owning process name, when the sidecar reports one. */
+	/** Owning process name (exe file name), when the sidecar reports one. */
 	process?: string;
+	/** Owning process id. */
+	pid?: number;
+	/** Full process image path; absent when unreadable (e.g. elevated). */
+	exe?: string;
 };
 
 /**
@@ -198,9 +209,10 @@ export type SidecarUiaElement = {
 	 * UIA RuntimeId exactly as the sidecar reports it: a non-empty array of
 	 * integers, e.g. `[42,2363836]`. The same array is what the act methods
 	 * (`uia.invoke`, `uia.setValue`, `uia.getProperty`, `uia.focus`) take
-	 * back to address the element.
+	 * back to address the element. `null` when UIA could not report one
+	 * (Uia.cs emits null): such an element cannot be addressed.
 	 */
-	runtimeId: number[];
+	runtimeId: number[] | null;
 	/** Element name ('' when UIA reported none). */
 	name: string;
 	/** Programmatic control type, e.g. 'ControlType.Button' or 'Button'. */
@@ -209,8 +221,8 @@ export type SidecarUiaElement = {
 	localizedControlType: string;
 	/** AutomationId ('' when UIA reported none). */
 	automationId: string;
-	/** BoundingRectangle in physical screen pixels. */
-	bounds: SidecarRect;
+	/** BoundingRectangle in physical screen pixels; `null` for empty/off-screen/unreadable rects. */
+	bounds: SidecarRect | null;
 	enabled: boolean;
 	/** Owning top-level window's Win32 hwnd. */
 	hwnd: number;
@@ -243,8 +255,12 @@ export type SidecarUiaSnapshotOptions = {
 	maxElements?: number;
 	/** Control-type names to keep ('Button', 'Edit', …); empty or omitted keeps every type. */
 	controlTypes?: readonly string[];
-	/** Optional element-name substring filter. */
-	query?: string;
+	/**
+	 * Optional element filter. A string is the case-insensitive element-name
+	 * substring (sent as `{nameContains}`); an object goes through as the
+	 * native structured query.
+	 */
+	query?: string | SidecarUiaQuery;
 };
 
 /** Typed `uia.snapshot` result. */
@@ -254,6 +270,15 @@ export type SidecarUiaSnapshotResult = {
 	hwnd: number;
 	/** True when the sidecar stopped at its cap before exhausting the tree. */
 	truncated: boolean;
+};
+
+/** Options accepted by {@link SidecarClient.uiaWaitFor}. */
+export type SidecarUiaWaitForOptions = {
+	/**
+	 * Scope the wait to one top-level window (Win32 hwnd). Without it the
+	 * native side searches the whole desktop, which can outlast any budget.
+	 */
+	hwnd?: number;
 };
 
 /** Typed `uia.waitFor` result; `found:false` is an answer, never an error. */
@@ -267,7 +292,8 @@ export type SidecarUiaWaitForResult = {
 
 /** Typed `uia.focused` result: the element that currently holds keyboard focus. */
 export type SidecarUiaFocusedResult = {
-	element: SidecarUiaElement;
+	/** `null` when nothing holds keyboard focus (`{found:false}`). */
+	element: SidecarUiaElement | null;
 };
 
 /** UIA act patterns accepted by {@link SidecarClient.uiaInvoke}. */
@@ -537,6 +563,9 @@ function normalizePinnedDigest(raw: string | undefined): string | null {
 	return value;
 }
 
+/** Modifier names that cannot be the registered key of a global hotkey. */
+const HOTKEY_MODIFIER_NAMES: ReadonlySet<string> = new Set(['ctrl', 'control', 'alt', 'shift', 'win', 'super', 'meta', 'cmd']);
+
 export class SidecarClient extends EventEmitter {
 	private readonly env: NodeJS.ProcessEnv;
 	private readonly platform: NodeJS.Platform;
@@ -671,9 +700,41 @@ export class SidecarClient extends EventEmitter {
 		await this.request('up', {button});
 	}
 
-	/** Scroll in a direction by `amount` ticks (`scroll`). */
+	/**
+	 * Scroll in a direction by `amount` notches (`scroll`). The native side
+	 * takes wheel deltas `{dx, dy}`: 120 per notch, `dy > 0` scrolls up,
+	 * `dx > 0` scrolls right (Input.cs).
+	 */
 	async scroll(direction: ScrollDirection, amount: number): Promise<void> {
-		await this.request('scroll', {direction, amount});
+		if (!Number.isFinite(amount) || amount <= 0) {
+			throw new SidecarError('remote', 'INVALID_PARAMS', `scroll amount must be a positive number of notches; received ${String(amount)}.`);
+		}
+
+		const delta = Math.max(1, Math.round(amount)) * WHEEL_DELTA_PER_NOTCH;
+		let params: {dx: number; dy: number};
+		switch (direction) {
+			case 'up': {
+				params = {dx: 0, dy: delta};
+				break;
+			}
+
+			case 'down': {
+				params = {dx: 0, dy: -delta};
+				break;
+			}
+
+			case 'right': {
+				params = {dx: delta, dy: 0};
+				break;
+			}
+
+			case 'left': {
+				params = {dx: -delta, dy: 0};
+				break;
+			}
+		}
+
+		await this.request('scroll', params);
 	}
 
 	/** Type literal text (`type`). */
@@ -681,9 +742,46 @@ export class SidecarClient extends EventEmitter {
 		await this.request('type', {text});
 	}
 
-	/** Press a key chord, e.g. `['ctrl', 's']` (`key`). */
+	/**
+	 * Press a key chord, e.g. `['ctrl', 's']`. The native `key` method takes
+	 * ONE key plus an action (`press` | `down` | `up`), so a chord is sent as
+	 * down(every modifier, in order) -> press(last key) -> up(modifiers,
+	 * reversed). A failed step still releases every modifier already held,
+	 * so a modifier never stays stuck down.
+	 */
 	async pressKey(keys: readonly string[]): Promise<void> {
-		await this.request('key', {keys});
+		const last = keys.at(-1);
+		if (last === undefined) {
+			throw new Error('pressKey needs at least one key.');
+		}
+
+		const held: string[] = [];
+		let failure: unknown;
+		try {
+			for (const modifier of keys.slice(0, -1)) {
+				// eslint-disable-next-line no-await-in-loop
+				await this.request('key', {key: modifier, action: 'down'});
+				held.push(modifier);
+			}
+
+			await this.request('key', {key: last, action: 'press'});
+		} catch (error) {
+			failure = error;
+		}
+
+		for (const modifier of held.reverse()) {
+			try {
+				// eslint-disable-next-line no-await-in-loop
+				await this.request('key', {key: modifier, action: 'up'});
+			} catch (error) {
+				failure ??= error;
+			}
+		}
+
+		if (failure !== undefined) {
+			// eslint-disable-next-line @typescript-eslint/only-throw-error
+			throw failure;
+		}
 	}
 
 	/** Open top-level windows (`windows.list`); ids are Win32 hwnds. */
@@ -693,12 +791,22 @@ export class SidecarClient extends EventEmitter {
 
 	/** Bring a window to the foreground by hwnd (`windows.focus`). */
 	async focusWindow(id: number): Promise<void> {
-		await this.request('windows.focus', {id});
+		await this.request('windows.focus', {hwnd: id});
 	}
 
 	/** Close a window by hwnd, WM_CLOSE semantics (`windows.close`). */
 	async closeWindow(id: number): Promise<void> {
-		await this.request('windows.close', {id});
+		await this.request('windows.close', {hwnd: id});
+	}
+
+	/** Minimize a window by hwnd (`windows.minimize`, ShowWindow SW_MINIMIZE). */
+	async minimizeWindow(id: number): Promise<void> {
+		await this.request('windows.minimize', {hwnd: id});
+	}
+
+	/** Restore a minimized/maximized window by hwnd (`windows.restore`, ShowWindow SW_RESTORE). */
+	async restoreWindow(id: number): Promise<void> {
+		await this.request('windows.restore', {hwnd: id});
 	}
 
 	/**
@@ -718,7 +826,22 @@ export class SidecarClient extends EventEmitter {
 	 * sidecar echoes back in `hotkey` event lines.
 	 */
 	async registerHotkey(keys: string): Promise<SidecarHotkeyRegistration> {
-		return this.toHotkeyRegistration(await this.request('hotkey.register', {keys}));
+		// Native contract (Hotkey.cs): {modifiers: "ctrl+alt" | string[] | bitmask, key: string}; the
+		// last '+'-separated part is the key, the rest are modifiers.
+		const parts = keys.split('+').map((part) => part.trim().toLowerCase()).filter((part) => part !== '');
+		const key = parts.at(-1);
+		if (key === undefined) {
+			throw new SidecarError('remote', 'INVALID_PARAMS', `a hotkey needs a key, e.g. "ctrl+alt+q"; received ${JSON.stringify(keys)}.`);
+		}
+
+		// A bare modifier (e.g. "ctrl+", "alt") must never be registered as the global key.
+		if (HOTKEY_MODIFIER_NAMES.has(key) || keys.trim().endsWith('+')) {
+			throw new SidecarError('remote', 'INVALID_PARAMS', `a hotkey needs a non-modifier key after the modifiers, e.g. "ctrl+alt+q"; received ${JSON.stringify(keys)}.`);
+		}
+
+		// `modifiers` goes out as the "ctrl+alt" string form: the native side
+		// accepts it on every build (array form needs the ArrayList fix).
+		return this.toHotkeyRegistration(await this.request('hotkey.register', {modifiers: parts.slice(0, -1).join('+'), key}));
 	}
 
 	/** Remove a previously registered hotkey by id (`hotkey.unregister`). */
@@ -746,7 +869,9 @@ export class SidecarClient extends EventEmitter {
 		}
 
 		if (options.query !== undefined) {
-			params.query = options.query;
+			// Native `query` is an OBJECT (Rpc.GetDict drops a bare string
+			// silently): the string shorthand is the name-substring filter.
+			params.query = typeof options.query === 'string' ? {nameContains: options.query} : options.query;
 		}
 
 		return this.toUiaSnapshot(await this.request('uia.snapshot', params, {timeoutMs: DEFAULT_UIA_SNAPSHOT_TIMEOUT_MS}));
@@ -762,9 +887,14 @@ export class SidecarClient extends EventEmitter {
 	 * adds {@link UIA_WAIT_FOR_SLACK_MS} on top of the wait budget so a
 	 * punctual answer is never cut off.
 	 */
-	async uiaWaitFor(query: string | SidecarUiaQuery, timeoutMs: number): Promise<SidecarUiaWaitForResult> {
+	async uiaWaitFor(query: string | SidecarUiaQuery, timeoutMs: number, options: SidecarUiaWaitForOptions = {}): Promise<SidecarUiaWaitForResult> {
 		const nativeQuery: SidecarUiaQuery = typeof query === 'string' ? {name: query} : query;
-		return this.toUiaWaitFor(await this.request('uia.waitFor', {query: nativeQuery, timeoutMs}, {
+		const params: Record<string, unknown> = {query: nativeQuery, timeoutMs};
+		if (options.hwnd !== undefined) {
+			params.hwnd = options.hwnd;
+		}
+
+		return this.toUiaWaitFor(await this.request('uia.waitFor', params, {
 			timeoutMs: Math.max(DEFAULT_REQUEST_TIMEOUT_MS, timeoutMs + UIA_WAIT_FOR_SLACK_MS),
 		}));
 	}
@@ -1270,13 +1400,19 @@ export class SidecarClient extends EventEmitter {
 		}
 
 		return raw.map((entry) => {
-			if (!isRecord(entry) || !isFiniteNumber(entry.id) || typeof entry.title !== 'string') {
-				throw this.protocolError('windows.list', 'a window record must have a numeric id and a string title');
+			if (!isRecord(entry) || !isFiniteNumber(entry.hwnd) || typeof entry.title !== 'string') {
+				throw this.protocolError('windows.list', 'a window record must have a numeric hwnd and a string title');
 			}
 
-			const info: SidecarWindowInfo = {id: entry.id, title: entry.title};
-			if (typeof entry.process === 'string') {
-				info.process = entry.process;
+			// Native record: {hwnd, title, pid, exe|null}.
+			const info: SidecarWindowInfo = {id: entry.hwnd, title: entry.title};
+			if (isFiniteNumber(entry.pid)) {
+				info.pid = entry.pid;
+			}
+
+			if (typeof entry.exe === 'string' && entry.exe !== '') {
+				info.exe = entry.exe;
+				info.process = entry.exe.split(/[\\/]/u).at(-1) ?? entry.exe;
 			}
 
 			return info;
@@ -1373,14 +1509,23 @@ export class SidecarClient extends EventEmitter {
 		}
 
 		const {runtimeId, name, controlType, localizedControlType, automationId, bounds, enabled, hwnd} = raw;
-		const validatedRuntimeId = this.toRuntimeIdArray(method, runtimeId);
+		// Uia.cs emits `runtimeId:null` when UIA cannot report one and
+		// `bounds:null` for empty/unreadable rects; both are valid rows.
+		const validatedRuntimeId = runtimeId === null ? null : this.toRuntimeIdArray(method, runtimeId);
 		if (!isFiniteNumber(hwnd)) {
 			throw this.protocolError(method, 'an element record needs a numeric hwnd field');
 		}
 
-		if (!isRecord(bounds) || !isFiniteNumber(bounds.x) || !isFiniteNumber(bounds.y)
-			|| !isFiniteNumber(bounds.width) || !isFiniteNumber(bounds.height)) {
-			throw this.protocolError(method, 'an element bounds record must be {x, y, width, height} numbers');
+		let validatedBounds: SidecarRect | null = null;
+		if (bounds !== null) {
+			if (!isRecord(bounds) || !isFiniteNumber(bounds.x) || !isFiniteNumber(bounds.y)
+				|| !isFiniteNumber(bounds.width) || !isFiniteNumber(bounds.height)) {
+				throw this.protocolError(method, 'an element bounds record must be {x, y, width, height} numbers or null');
+			}
+
+			validatedBounds = {
+				x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height,
+			};
 		}
 
 		if (typeof enabled !== 'boolean') {
@@ -1393,9 +1538,7 @@ export class SidecarClient extends EventEmitter {
 			controlType: this.uiaText(method, 'controlType', controlType),
 			localizedControlType: this.uiaText(method, 'localizedControlType', localizedControlType),
 			automationId: this.uiaText(method, 'automationId', automationId),
-			bounds: {
-				x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height,
-			},
+			bounds: validatedBounds,
 			enabled,
 			hwnd,
 		};
@@ -1415,8 +1558,11 @@ export class SidecarClient extends EventEmitter {
 			throw this.protocolError('uia.snapshot', `the snapshot returned more than ${MAX_SNAPSHOT_ELEMENTS} elements`);
 		}
 
-		if (!isFiniteNumber(raw.hwnd)) {
-			throw this.protocolError('uia.snapshot', 'the snapshot record has no numeric hwnd');
+		// Uia.cs reports the snapshotted window as `root.hwnd`; a top-level
+		// `hwnd` is the pre-contract shape and stays accepted as a fallback.
+		const hwnd = isRecord(raw.root) && isFiniteNumber(raw.root.hwnd) ? raw.root.hwnd : raw.hwnd;
+		if (!isFiniteNumber(hwnd)) {
+			throw this.protocolError('uia.snapshot', 'the snapshot record has no numeric root.hwnd');
 		}
 
 		if (raw.truncated !== undefined && typeof raw.truncated !== 'boolean') {
@@ -1425,7 +1571,7 @@ export class SidecarClient extends EventEmitter {
 
 		return {
 			elements: raw.elements.map((entry) => this.toUiaElement('uia.snapshot', entry)),
-			hwnd: raw.hwnd,
+			hwnd,
 			truncated: raw.truncated === true,
 		};
 	}
@@ -1455,6 +1601,11 @@ export class SidecarClient extends EventEmitter {
 	private toUiaFocused(raw: unknown): SidecarUiaFocusedResult {
 		if (!isRecord(raw)) {
 			throw this.protocolError('uia.focused', 'expected a record with an "element"');
+		}
+
+		// `{found:false, element:null}` is a normal "nothing focused" answer.
+		if (raw.element === null || (raw.element === undefined && raw.found === false)) {
+			return {element: null};
 		}
 
 		return {element: this.toUiaElement('uia.focused', raw.element)};

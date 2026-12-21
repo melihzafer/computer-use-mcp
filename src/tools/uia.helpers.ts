@@ -104,7 +104,6 @@ export const INTERACTIVE_CONTROL_TYPES = [
 	'listitem',
 	'tabitem',
 	'slider',
-	'link',
 	'custom',
 ] as const;
 
@@ -694,16 +693,20 @@ export function sidecarElementToRaw(element: SidecarUiaElement): RawUiaElement {
 		Name: element.name,
 		ControlType: element.controlType,
 		LocalizedControlType: element.localizedControlType,
-		BoundingRectangle: {
-			X: element.bounds.x,
-			Y: element.bounds.y,
-			Width: element.bounds.width,
-			Height: element.bounds.height,
-		},
+		// bounds:null (empty/off-screen/unreadable rect) -> null: isRectVisible drops the row.
+		BoundingRectangle: element.bounds === null
+			? null
+			: {
+				X: element.bounds.x,
+				Y: element.bounds.y,
+				Width: element.bounds.width,
+				Height: element.bounds.height,
+			},
 		IsEnabled: element.enabled,
 		AutomationId: element.automationId,
 		// Kimlik aynen taşınır: kopya dizi, kaynak sonradan değişse bile satır kararlı.
-		RuntimeId: [...element.runtimeId],
+		// runtimeId:null -> alan hiç set edilmez (M1 script satırlarıyla aynı).
+		...(element.runtimeId === null ? {} : {RuntimeId: [...element.runtimeId]}),
 	};
 }
 

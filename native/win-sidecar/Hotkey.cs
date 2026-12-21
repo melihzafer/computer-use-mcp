@@ -281,7 +281,9 @@ namespace WinSidecar
             {
                 return 0;
             }
-            object[] arr = v as object[];
+            // JavaScriptSerializer hands arrays back as ArrayList, not object[],
+            // so enumerate any IEnumerable except strings.
+            System.Collections.IEnumerable arr = (v is string) ? null : v as System.Collections.IEnumerable;
             if (arr != null)
             {
                 uint m = 0;

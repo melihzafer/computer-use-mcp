@@ -70,6 +70,9 @@ export type M5bSidecarClient = Pick<SidecarClient,
 	| 'uiaSetValue'
 	| 'uiaGetProperty'
 	| 'uiaFocus'
+	| 'listWindows'
+	| 'minimizeWindow'
+	| 'restoreWindow'
 	| 'move'
 	| 'click'
 	| 'typeText'
@@ -106,7 +109,18 @@ export const DEFAULT_SNAPSHOT_MAX_ELEMENTS = 200;
  * a defensive copy — the caller's array is never handed on directly.
  */
 export function toPerceptionElements(elements: readonly SidecarUiaElement[]): PerceptionElement[] {
-	return elements.map((element): PerceptionElement => ({...element}));
+	// The sidecar emits `runtimeId:null` / `bounds:null` for elements UIA cannot
+	// identify or place; normalise them to the perception core's "unknown"
+	// sentinels (`[]` never matches, a zero rect is never a real rect).
+	return elements.map((element): PerceptionElement => ({
+		...element,
+		runtimeId: element.runtimeId === null ? [] : [...element.runtimeId],
+		bounds: element.bounds === null
+			? {
+				x: 0, y: 0, width: 0, height: 0,
+			}
+			: {...element.bounds},
+	}));
 }
 
 /** Options accepted by {@link sidecarFailureToToolError}. */
@@ -221,6 +235,8 @@ export type SnapshotToolResult = CallToolResult & {
 		snapshot_id: string;
 		count: number;
 		truncated: boolean;
+		/** The fenced element listing (same text as `content`), for clients that only surface structuredContent. */
+		listing: string;
 	};
 };
 
@@ -306,15 +322,19 @@ export async function runSnapshot(input: SnapshotToolInput, deps: SnapshotToolDe
 	});
 
 	auditLog({tool: 'snapshot', outcome: 'allowed'});
+	// Listing structuredContent'te de döner (aynı fence'li metin): yalnızca
+	// structuredContent gösteren istemciler de ref'leri görebilsin.
+	const fenced = fenceUntrusted(text, 'snapshot');
 	// M6: listing ekranı kontrol eden uygulamanın yazdığı metindir — render
 	// sonrası TEK bir untrusted fence'e sarılır; structuredContent yalnızca
 	// sunucu üretimli metadata taşır (snapshot_id/count/truncated).
 	return {
-		content: [{type: 'text', text: fenceUntrusted(text, 'snapshot')}],
+		content: [{type: 'text', text: fenced}],
 		structuredContent: {
 			snapshot_id: assignment.snapshotId,
 			count: total,
 			truncated,
+			listing: fenced,
 		},
 	};
 }

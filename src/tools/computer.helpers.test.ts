@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- one cohesive helper suite; splitting would duplicate fixtures */
 import {
 	afterEach,
 	beforeEach,

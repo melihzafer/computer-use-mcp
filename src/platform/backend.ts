@@ -78,6 +78,10 @@ export type PlatformBackend = {
 	pressKey(keys: string[]): Promise<void>;
 	focusWindow?(title: string): Promise<void>;
 	closeWindow?(title: string): Promise<void>;
+	/** Minimize a window by title (backends with real window handles also accept an id). */
+	minimizeWindow?(title: string): Promise<void>;
+	/** Restore a minimized/maximized window by title (backends with real window handles also accept an id). */
+	restoreWindow?(title: string): Promise<void>;
 };
 
 /**
@@ -107,7 +111,7 @@ export function isPlatformBackend(value: unknown): value is PlatformBackend {
 		}
 	}
 
-	for (const method of ['focusWindow', 'closeWindow'] as const) {
+	for (const method of ['focusWindow', 'closeWindow', 'minimizeWindow', 'restoreWindow'] as const) {
 		const optional = candidate[method];
 		if (optional !== undefined && typeof optional !== 'function') {
 			return false;

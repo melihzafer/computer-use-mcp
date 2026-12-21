@@ -104,6 +104,8 @@ All output is pure ASCII: non-ASCII characters in titles etc. are JSON-escaped
 | `windows.list`     | —                                        | `[{hwnd,title,pid,exe}]`                                   |
 | `windows.focus`    | `hwnd`                                   | `{hwnd,focused:true}`                                      |
 | `windows.close`    | `hwnd`                                   | `{hwnd,posted:true}`                                       |
+| `windows.minimize` | `hwnd`                                   | `{hwnd,minimized}` (ShowWindow SW_MINIMIZE)                |
+| `windows.restore`  | `hwnd`                                   | `{hwnd,restored}` (ShowWindow SW_RESTORE, no focus change) |
 | `windowAtPoint`    | `x`,`y`                                  | `{found,hwnd,title,pid,exe}`                               |
 | `hotkey.register`  | `modifiers`, `key`                       | `{id}`                                                     |
 | `hotkey.unregister`| `id`                                     | `{id,unregistered:true}`                                   |
@@ -167,13 +169,16 @@ Notes per method:
   — every given term must match, `nameContains` is a case-insensitive
   substring, unknown fields are rejected. `timeoutMs` (default 15000,
   clamped 1 s–120 s) is a hard budget → `UIA_TIMEOUT`.
-- **`uia.waitFor`** — polls every 250 ms until `query` matches, desktop-wide
-  (or inside `hwnd` when given). Exact terms become one UIA `FindFirst`;
+- **`uia.waitFor`** — polls every 250 ms until `query` matches inside `hwnd`
+  when given, else inside the foreground window (a desktop-wide walk would
+  outlast any budget). Exact terms become one UIA `FindFirst`;
   `nameContains` scans `FindAll` results, which is heavier per poll.
   `timeoutMs` (default 10000) is the deadline; expiry returns
   `{found:false}` — **not** an error. The deadline is checked between polls,
   so one in-flight poll can overshoot it; a worker stuck past
-  `timeoutMs` + 2 s returns `UIA_TIMEOUT`.
+  `timeoutMs` + 2 s is abandoned and ALSO answers `{found:false}` (never
+  `UIA_TIMEOUT`), so the host's request deadline must stay above
+  `timeoutMs` + 2 s.
 - **`uia.focused`** — the focused element as one snapshot-shaped record under
   `element` (same fields as snapshot elements).
 - **`uia.invoke`** (M5b) — drives one element: `pattern` is `Invoke`

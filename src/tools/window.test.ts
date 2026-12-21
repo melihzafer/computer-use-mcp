@@ -6,7 +6,10 @@ import {
 	windowRegionToImageRect,
 	imagePointToDesktopPoint,
 	imageSizeToDesktopSize,
+	showWindowViaSidecar,
+	type WindowShowSidecar,
 } from './window.helpers.js';
+import {SidecarError} from '../platform/win/sidecarClient.js';
 
 /** A logical screenshot frame at an explicit apiScale (deterministic geometry). */
 function frameAt(apiScale: number) {
@@ -202,5 +205,71 @@ describe('window.ts frame wiring (M3.6)', () => {
 		expect(source).toContain('windowRegionToImageRect(');
 		expect(source).toContain('imagePointToDesktopPoint(');
 		expect(source).toContain('imageSizeToDesktopSize(');
+	});
+});
+
+// ─── minimize / restore via the sidecar (ShowWindow) ───────────────────────────
+
+/** Fake sidecar: a fixed window list plus recorded ShowWindow calls. */
+function fakeShowSidecar(windows: {id: number; title: string}[], failures: {list?: Error; minimize?: Error} = {}) {
+	const calls: string[] = [];
+	const client: WindowShowSidecar = {
+		async listWindows() {
+			if (failures.list !== undefined) {
+				throw failures.list;
+			}
+
+			return windows;
+		},
+		async minimizeWindow(id: number) {
+			if (failures.minimize !== undefined) {
+				throw failures.minimize;
+			}
+
+			calls.push(`minimize:${id}`);
+		},
+		async restoreWindow(id: number) {
+			calls.push(`restore:${id}`);
+		},
+	};
+	return {client, calls};
+}
+
+describe('showWindowViaSidecar', () => {
+	it('minimizes / restores the window whose title matches case-insensitively', async () => {
+		const {client, calls} = fakeShowSidecar([{id: 7, title: 'Untitled - Notepad'}, {id: 8, title: 'Terminal'}]);
+		expect(await showWindowViaSidecar(client, 'minimize', 'untitled - notepad')).toBe('done');
+		expect(await showWindowViaSidecar(client, 'restore', 'Terminal')).toBe('done');
+		expect(calls).toEqual(['minimize:7', 'restore:8']);
+	});
+
+	it('refuses an ambiguous exact title instead of guessing a window', async () => {
+		const {client, calls} = fakeShowSidecar([{id: 7, title: 'Doc'}, {id: 8, title: 'doc'}]);
+		await expect(showWindowViaSidecar(client, 'minimize', 'Doc')).rejects.toThrow(/2 windows/u);
+		expect(calls).toEqual([]);
+	});
+
+	it('reports "unavailable" (libnut fallback) when the title is not in the sidecar list or the sidecar is down', async () => {
+		const missing = fakeShowSidecar([{id: 8, title: 'Terminal'}]);
+		expect(await showWindowViaSidecar(missing.client, 'minimize', 'Notepad')).toBe('unavailable');
+		const down = fakeShowSidecar([], {list: new SidecarError('spawn', 'BACKEND_UNAVAILABLE', 'no sidecar binary')});
+		expect(await showWindowViaSidecar(down.client, 'restore', 'Notepad')).toBe('unavailable');
+		const unsupported = fakeShowSidecar([], {list: new SidecarError('platform', 'PLATFORM_UNSUPPORTED', 'not windows')});
+		expect(await showWindowViaSidecar(unsupported.client, 'restore', 'Notepad')).toBe('unavailable');
+	});
+
+	it('rethrows a real sidecar answer (e.g. WINDOW_NOT_FOUND) instead of masking it with the libnut fallback', async () => {
+		const {client} = fakeShowSidecar([{id: 7, title: 'Notepad'}], {minimize: new SidecarError('remote', 'WINDOW_NOT_FOUND', 'invalid hwnd 7')});
+		await expect(showWindowViaSidecar(client, 'minimize', 'Notepad')).rejects.toThrow(/invalid hwnd 7/u);
+	});
+});
+
+describe('window.ts minimize/restore wiring', () => {
+	const source = readFileSync(new URL('./window.ts', import.meta.url), 'utf8');
+
+	it('uses the sidecar ShowWindow path on win32 and keeps libnut as the fallback', () => {
+		expect(source).toContain('showWindowViaSidecar(');
+		expect(source).toContain('win.minimize()');
+		expect(source).toContain('win.restore()');
 	});
 });

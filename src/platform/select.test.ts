@@ -74,6 +74,8 @@ function probeClient(overrides: {ping?: () => Promise<void>} = {}): SidecarClien
 		listWindows: vi.fn(),
 		focusWindow: vi.fn(),
 		closeWindow: vi.fn(),
+		minimizeWindow: vi.fn(),
+		restoreWindow: vi.fn(),
 		windowAtPoint: vi.fn(async () => ({found: false as const})),
 	};
 }

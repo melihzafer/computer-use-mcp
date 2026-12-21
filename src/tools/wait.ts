@@ -39,7 +39,7 @@ import {
 import {pollUntilDeadline, type DeadlineClock, type PollOutcome} from './waitfor.helpers.js';
 
 /** The sidecar surface the wait tool consumes. */
-export type WaitSidecarClient = Pick<M5bSidecarClient, 'uiaSnapshot' | 'uiaWaitFor'>;
+export type WaitSidecarClient = Pick<M5bSidecarClient, 'uiaSnapshot' | 'uiaWaitFor'> & Partial<Pick<M5bSidecarClient, 'listWindows'>>;
 
 /** Conditions the wait tool can await. */
 export type WaitCondition = 'exists' | 'name' | 'value';
@@ -225,6 +225,8 @@ export async function runWait(input: WaitToolInput, deps: WaitToolDeps): Promise
 		// nameContains alanı; düz string {name} (tam eşleşme) olurdu.
 		let waited: SidecarUiaWaitForResult;
 		try {
+			// hwnd verilmez: sidecar her yoklamada GERÇEK ön plan penceresini izler
+			// (Z sırası/always-on-top tahmini yok; yeni açılan diyaloglar da bulunur).
 			waited = await deps.client.uiaWaitFor({nameContains: wait.value}, timeoutMs);
 		} catch (error) {
 			// eslint-disable-next-line @typescript-eslint/only-throw-error

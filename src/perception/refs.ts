@@ -51,7 +51,9 @@ import type {SidecarRect, SidecarUiaElement} from '../platform/win/sidecarClient
  * `IsPassword` payload field, mirroring UIA's `IsPasswordProperty`, for
  * enumerations that serialise property names verbatim.
  */
-export type PerceptionElement = Omit<SidecarUiaElement, 'runtimeId'> & {
+export type PerceptionElement = Omit<SidecarUiaElement, 'runtimeId' | 'bounds'> & {
+	/** Screen rect; the all-zero rect (never a real rect, see hasRealRect) when the sidecar reported `bounds:null`. */
+	bounds: SidecarRect;
 	/** UIA RuntimeId as the sidecar emits it — an array of numbers (e.g. `[42, 2363836]`); `[]` when unknown. */
 	runtimeId: number[];
 	/** UIA `IsPasswordProperty` — true for password/secret text fields. */

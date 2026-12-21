@@ -79,6 +79,8 @@ export type SidecarClientLike = Pick<SidecarClient,
 	| 'listWindows'
 	| 'focusWindow'
 	| 'closeWindow'
+	| 'minimizeWindow'
+	| 'restoreWindow'
 	| 'windowAtPoint'
 >;
 
@@ -236,6 +238,32 @@ export class SidecarBackend implements PlatformBackend {
 			? target
 			: (await this.requireUniqueWindowByTitle(target)).id;
 		await this.client.closeWindow(hwnd);
+	}
+
+	/**
+	 * Minimize a window (ShowWindow SW_MINIMIZE). Accepts an hwnd or a
+	 * unique case-insensitive title, like {@link closeWindow}. No
+	 * foreground verification: a minimized window is by definition not
+	 * the foreground window.
+	 */
+	async minimizeWindow(target: string | number): Promise<void> {
+		await this.client.minimizeWindow(await this.resolveHwnd(target));
+	}
+
+	/**
+	 * Restore a minimized or maximized window (ShowWindow SW_RESTORE).
+	 * Accepts an hwnd or a unique case-insensitive title. Does not steal
+	 * the foreground; call {@link focusWindow} to activate it afterwards.
+	 */
+	async restoreWindow(target: string | number): Promise<void> {
+		await this.client.restoreWindow(await this.resolveHwnd(target));
+	}
+
+	/** A bare hwnd passes straight through (the sidecar reports stale handles); a title resolves to its unique hwnd. */
+	private async resolveHwnd(target: string | number): Promise<number> {
+		return typeof target === 'number'
+			? target
+			: (await this.requireUniqueWindowByTitle(target)).id;
 	}
 
 	/**

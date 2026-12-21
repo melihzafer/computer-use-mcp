@@ -489,7 +489,9 @@ describe('snapshot — fenced rendered listing with injected deps', () => {
 		expect(payload).toContain('［e1］'); // renderer neutralises the ref-token lookalike
 		expect(payload).toContain('＜/untrusted>'); // fence neutralises the fence-tag lookalike
 		expect(payload).not.toContain('</untrusted>');
-		expect(Object.keys(result.structuredContent).sort()).toEqual(['count', 'snapshot_id', 'truncated']);
+		// listing mirrors the fenced content text verbatim (clients that show only structuredContent), never a raw copy.
+		expect(Object.keys(result.structuredContent).sort()).toEqual(['count', 'listing', 'snapshot_id', 'truncated']);
+		expect(result.structuredContent.listing).toBe(textOf(result));
 		expect(result.structuredContent.count).toBe(1);
 		expect(store.latestSnapshotId).toBe(result.structuredContent.snapshot_id);
 	});

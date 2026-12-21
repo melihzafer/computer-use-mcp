@@ -1,5 +1,5 @@
 // Window enumeration (Z order, visible, non-cloaked, with a title), focus,
-// graceful close (PostMessage WM_CLOSE) and the point lookup (WindowFromPoint
+// minimize/restore (ShowWindow), graceful close (PostMessage WM_CLOSE) and the point lookup (WindowFromPoint
 // climbed to its GA_ROOT owner). exe comes from QueryFullProcessImageNameW so
 // it works for elevated processes too.
 
@@ -15,6 +15,7 @@ namespace WinSidecar
         private const uint WmClose = 0x0010;
         private const uint ProcessQueryLimitedInformation = 0x1000;
         private const int DwmwaCloaked = 14;
+        private const int SwMinimize = 6;
         private const int SwRestore = 9;
         private const uint GaRoot = 2;
 
@@ -162,6 +163,34 @@ namespace WinSidecar
             return r;
         }
 
+        // Minimize via ShowWindow(SW_MINIMIZE). Does not touch focus; the
+        // result echoes the requested state so the host can tell it worked.
+        public static Dictionary<string, object> Minimize(Dictionary<string, object> p)
+        {
+            long h = Rpc.RequireLong(p, "hwnd");
+            IntPtr hwnd = RequireWindow(h);
+            // ShowWindow's return value is the PREVIOUS visibility, not success,
+            // so verify the outcome instead of trusting it.
+            ShowWindow(hwnd, SwMinimize);
+            Dictionary<string, object> r = new Dictionary<string, object>();
+            r["hwnd"] = h;
+            r["minimized"] = IsIconic(hwnd);
+            return r;
+        }
+
+        // Restore a minimized or maximized window via ShowWindow(SW_RESTORE).
+        // Like Minimize it never steals the foreground (use windows.focus).
+        public static Dictionary<string, object> Restore(Dictionary<string, object> p)
+        {
+            long h = Rpc.RequireLong(p, "hwnd");
+            IntPtr hwnd = RequireWindow(h);
+            ShowWindow(hwnd, SwRestore);
+            Dictionary<string, object> r = new Dictionary<string, object>();
+            r["hwnd"] = h;
+            r["restored"] = !IsIconic(hwnd);
+            return r;
+        }
+
         // The top-level window under a physical screen point (M4.4).
         // WindowFromPoint hits the immediate child window, so climb to the
         // GA_ROOT owner and attribute the point to the application window;
@@ -203,6 +232,16 @@ namespace WinSidecar
         }
 
         // ---- internals -------------------------------------------------------
+
+        private static IntPtr RequireWindow(long h)
+        {
+            IntPtr hwnd = new IntPtr(h);
+            if (!IsWindow(hwnd))
+            {
+                throw new SidecarException("WINDOW_NOT_FOUND", "invalid hwnd " + h);
+            }
+            return hwnd;
+        }
 
         private static Dictionary<string, object> PointNotFound()
         {

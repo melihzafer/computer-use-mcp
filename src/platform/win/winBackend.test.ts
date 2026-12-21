@@ -152,6 +152,16 @@ class FakeSidecarClient implements SidecarClientLike {
 		this.record('closeWindow', [id]);
 	}
 
+	async minimizeWindow(id: number): Promise<void> {
+		this.maybeFail('minimizeWindow');
+		this.record('minimizeWindow', [id]);
+	}
+
+	async restoreWindow(id: number): Promise<void> {
+		this.maybeFail('restoreWindow');
+		this.record('restoreWindow', [id]);
+	}
+
 	async windowAtPoint(x: number, y: number): Promise<SidecarWindowAtPoint> {
 		this.maybeFail('windowAtPoint');
 		this.record('windowAtPoint', [x, y]);
@@ -598,5 +608,31 @@ describe('typed failure passthrough', () => {
 		const error = await rejectionOf(backend.focusWindow(4242));
 		expect(error).toBeInstanceOf(SidecarError);
 		expect((error as SidecarError).code).toBe('BACKEND_UNAVAILABLE');
+	});
+});
+
+describe('minimizeWindow / restoreWindow', () => {
+	it('minimizes and restores by hwnd without verifying the foreground (a minimized window is not foreground)', async () => {
+		const {backend, client} = createHarness({windows: [{id: 4242, title: 'Untitled - Notepad'}, {id: 505, title: 'Terminal'}]});
+		await backend.minimizeWindow(4242);
+		await backend.restoreWindow(505);
+		expect(client.calls.filter((call) => call.method !== 'listWindows')).toEqual([
+			{method: 'minimizeWindow', args: [4242]},
+			{method: 'restoreWindow', args: [505]},
+		]);
+	});
+
+	it('resolves a unique case-insensitive title to its hwnd first', async () => {
+		const {backend, client} = createHarness({windows: [{id: 4242, title: 'Untitled - Notepad'}, {id: 505, title: 'Terminal'}]});
+		await backend.minimizeWindow('untitled - notepad');
+		expect(client.calls.filter((call) => call.method === 'minimizeWindow')).toEqual([{method: 'minimizeWindow', args: [4242]}]);
+	});
+
+	it('fails with a typed WINDOW_NOT_FOUND for an unknown title', async () => {
+		const {backend, client} = createHarness({windows: [{id: 505, title: 'Terminal'}]});
+		const error = await rejectionOf(backend.restoreWindow('Nope'));
+		expect(error).toBeInstanceOf(WinBackendError);
+		expect((error as WinBackendError).code).toBe('WINDOW_NOT_FOUND');
+		expect(client.calls.some((call) => call.method === 'restoreWindow')).toBe(false);
 	});
 });

@@ -17,13 +17,16 @@ import {
 	isAppAllowed,
 } from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
+import {toolError} from '../core/errors.js';
 import type {Frame} from '../core/screenspace.js';
 import {logicalScreenshotFrame} from './screenspace.helpers.js';
 import {
 	imagePointToDesktopPoint,
 	imageSizeToDesktopSize,
+	showWindowViaSidecar,
 	windowRegionToImageRect,
 } from './window.helpers.js';
+import {getSharedM5bSidecar} from './snapshot.js';
 
 /**
  * The screenshot-space frame for the primary display (M3.6): ties the
@@ -121,9 +124,23 @@ async function verifyFocused(matchedTitle: string): Promise<void> {
 	} catch {/* foreground could not be determined — fail closed below */}
 
 	if (activeTitle === null || activeTitle.toLowerCase() !== matchedTitle.toLowerCase()) {
-		throw new Error(`Could not verify that '${matchedTitle}' is focused (foreground window: ${activeTitle ?? 'unknown'}). `
+		// eslint-disable-next-line @typescript-eslint/only-throw-error
+		throw toolError('BACKEND_UNAVAILABLE', `Could not verify that '${matchedTitle}' is focused (foreground window: ${activeTitle ?? 'unknown'}). `
 			+ 'The window may have refused focus. Take a screenshot, or click the window or its taskbar entry with the computer tool, then retry.');
 	}
+}
+
+/**
+ * Windows minimize/restore through the shared sidecar (ShowWindow). Resolves
+ * true when the sidecar did it; false on other platforms or when the sidecar
+ * is unavailable, so the caller keeps the libnut path as the fallback.
+ */
+async function showViaSidecar(action: 'minimize' | 'restore', title: string): Promise<boolean> {
+	if (process.platform !== 'win32') {
+		return false;
+	}
+
+	return await showWindowViaSidecar(getSharedM5bSidecar(), action, title) === 'done';
 }
 
 export function registerWindowTools(server: McpServer): void {
@@ -212,17 +229,20 @@ export function registerWindowTools(server: McpServer): void {
 				match = exactMatches[0]!;
 			} else if (exactMatches.length > 1) {
 				// WS1.4: even an exact match must be unique before acting on it.
-				throw new Error(`Found ${exactMatches.length} windows with the exact title '${title}'. `
+				// eslint-disable-next-line @typescript-eslint/only-throw-error
+				throw toolError('AMBIGUOUS', `Found ${exactMatches.length} windows with the exact title '${title}'. `
 					+ 'Titles are not unique; close or move the duplicates (e.g. with the computer tool), then retry.');
 			} else if (subMatches.length === 0) {
 				const available = titled.slice(0, 15).map((t) => t.winTitle);
-				throw new Error(`No window found matching '${title}'. `
+				// eslint-disable-next-line @typescript-eslint/only-throw-error
+				throw toolError('INVALID_INPUT', `No window found matching '${title}'. `
 					+ `Call list_windows to see all open windows, or use one of these titles: ${JSON.stringify(available)}`);
 			} else if (subMatches.length > 1) {
 				// WS1.4: previously the first substring match silently won and the
 				// action could hit the wrong window. Require disambiguation.
 				const candidates = subMatches.slice(0, 10).map((t) => t.winTitle);
-				throw new Error(`'${title}' matches ${subMatches.length} windows, so the target is ambiguous: ${JSON.stringify(candidates)}. `
+				// eslint-disable-next-line @typescript-eslint/only-throw-error
+				throw toolError('AMBIGUOUS', `'${title}' matches ${subMatches.length} windows, so the target is ambiguous: ${JSON.stringify(candidates)}. `
 					+ 'Provide the full exact title of one window (from list_windows).');
 			} else {
 				match = subMatches[0]!;
@@ -237,7 +257,8 @@ export function registerWindowTools(server: McpServer): void {
 				auditLog({
 					tool: 'manage_window', action, outcome: 'blocked', detail: `app not allowed: ${matchedTitle}`,
 				});
-				throw new Error(`manage_window is restricted to specific applications (COMPUTER_USE_ALLOWED_APPS=${allowedApps.join(',')}). `
+				// eslint-disable-next-line @typescript-eslint/only-throw-error
+				throw toolError('POLICY_DENIED', `manage_window is restricted to specific applications (COMPUTER_USE_ALLOWED_APPS=${allowedApps.join(',')}). `
 					+ `'${matchedTitle}' does not match the allowlist, so '${action}' was refused. `
 					+ 'Only windows whose titles match the allowlist can be managed while this restriction is active.');
 			}
@@ -252,18 +273,27 @@ export function registerWindowTools(server: McpServer): void {
 				}
 
 				case 'minimize': {
-					await win.minimize();
+					// Windows: libnut'un minimize()'ı "Method not implemented" fırlatır;
+					// sidecar ShowWindow(SW_MINIMIZE) kullanılır. libnut yolu yedek.
+					if (!await showViaSidecar('minimize', matchedTitle)) {
+						await win.minimize();
+					}
+
 					break;
 				}
 
 				case 'restore': {
-					await win.restore();
+					if (!await showViaSidecar('restore', matchedTitle)) {
+						await win.restore();
+					}
+
 					break;
 				}
 
 				case 'move': {
 					if (!coordinate) {
-						throw new Error('coordinate [x, y] is required for the move action.');
+						// eslint-disable-next-line @typescript-eslint/only-throw-error
+						throw toolError('INVALID_INPUT', 'coordinate [x, y] is required for the move action.');
 					}
 
 					// Ekran görüntüsü pikseli → masaüstü (nut-js) noktası: frame üzerinden
@@ -276,7 +306,8 @@ export function registerWindowTools(server: McpServer): void {
 
 				case 'resize': {
 					if (!size) {
-						throw new Error('size [width, height] is required for the resize action.');
+						// eslint-disable-next-line @typescript-eslint/only-throw-error
+						throw toolError('INVALID_INPUT', 'size [width, height] is required for the resize action.');
 					}
 
 					// Ekran görüntüsü piksel boyutu → masaüstü (nut-js) boyutu: frame üzerinden
@@ -288,7 +319,8 @@ export function registerWindowTools(server: McpServer): void {
 
 				case 'maximize': {
 					if (process.platform === 'darwin') {
-						throw new Error('macOS has no standard keyboard shortcut for maximize. '
+						// eslint-disable-next-line @typescript-eslint/only-throw-error
+						throw toolError('PLATFORM_UNSUPPORTED', 'macOS has no standard keyboard shortcut for maximize. '
 							+ 'Use the resize action with the screen dimensions from system_info, '
 							+ 'and move action to position at [0, 0] to fill the screen.');
 					}

@@ -98,8 +98,26 @@ namespace WinSidecar
             int timeoutMs = ClampTimeout(Rpc.GetInt(p, "timeoutMs", DefaultWaitTimeoutMs), 100, 600000);
 
             Dictionary<string, object> result = new Dictionary<string, object>();
-            RunOnMta("uia.waitFor", "UIA_TIMEOUT", "UIA_ERROR", timeoutMs + WaitGraceMs,
-                delegate { DoWaitFor(hwndParam, q, timeoutMs, result); });
+            try
+            {
+                RunOnMta("uia.waitFor", "UIA_TIMEOUT", "UIA_ERROR", timeoutMs + WaitGraceMs,
+                    delegate { DoWaitFor(hwndParam, q, timeoutMs, result); });
+            }
+            catch (SidecarException ex)
+            {
+                if (ex.Code != "UIA_TIMEOUT")
+                {
+                    throw;
+                }
+                // A poll (FindAll over a big or frozen tree) overran the whole
+                // budget plus grace. The wait's contract is "found:false after
+                // the budget", not an error, so answer it as one; the stuck
+                // worker is a background thread and dies on its own.
+                Rpc.Log("uia.waitFor: worker overran the deadline; answering found:false");
+                Dictionary<string, object> notFound = new Dictionary<string, object>();
+                NotFound(notFound);
+                return notFound;
+            }
             return result;
         }
 
@@ -711,6 +729,12 @@ namespace WinSidecar
             Stopwatch sw = Stopwatch.StartNew();
             while (true)
             {
+                // No explicit hwnd: follow the foreground window on every poll so a
+                // dialog/popup/new app that takes focus mid-wait is searched too.
+                if (!hwndParam.HasValue)
+                {
+                    root = WaitForRoot(null);
+                }
                 try
                 {
                     if (!scan)
@@ -739,6 +763,14 @@ namespace WinSidecar
                             }
                         }
                     }
+                    // No explicit hwnd: a window that just opened may not have taken
+                    // focus (launched from a background process, focus-stealing
+                    // prevention). Check the desktop's TOP-LEVEL windows too — one
+                    // cheap level, not a whole-desktop subtree walk.
+                    if (!hwndParam.HasValue && TopLevelMatch(q, cond, scan, result))
+                    {
+                        return;
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -753,6 +785,43 @@ namespace WinSidecar
                 Thread.Sleep((int)Math.Min(PollIntervalMs, remaining));
             }
             NotFound(result);
+        }
+
+        // One-level search of the desktop's top-level windows (see DoWaitFor).
+        private static bool TopLevelMatch(QuerySpec q, Condition cond, bool scan, Dictionary<string, object> result)
+        {
+            AutomationElement desktop = AutomationElement.RootElement;
+            if (!scan)
+            {
+                AutomationElement hit = desktop.FindFirst(TreeScope.Children, cond);
+                if (hit == null)
+                {
+                    return false;
+                }
+                Found(result, hit.Current.Name, hit.Current.NativeWindowHandle);
+                return true;
+            }
+            AutomationElementCollection wins = desktop.FindAll(TreeScope.Children, Condition.TrueCondition);
+            foreach (AutomationElement w in wins)
+            {
+                string n;
+                int h;
+                try
+                {
+                    n = w.Current.Name;
+                    h = w.Current.NativeWindowHandle;
+                }
+                catch (Exception)
+                {
+                    continue; // window closed between enumeration and read
+                }
+                if (n != null && n.IndexOf(q.NameContains, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    Found(result, n, h);
+                    return true;
+                }
+            }
+            return false;
         }
 
         private static AutomationElement WaitForRoot(long? hwndParam)
@@ -772,7 +841,18 @@ namespace WinSidecar
                 }
                 return el;
             }
-            return AutomationElement.RootElement;
+            // No hwnd: scope to the foreground window like uia.snapshot does.
+            // A desktop-wide FindAll(TrueCondition) walks every window of
+            // every app and blows any realistic deadline; the desktop root is
+            // only the last resort when there is no usable foreground window.
+            IntPtr fg = GetForegroundWindow();
+            AutomationElement fgEl = null;
+            if (fg != IntPtr.Zero)
+            {
+                try { fgEl = AutomationElement.FromHandle(fg); }
+                catch (Exception) { }
+            }
+            return fgEl != null ? fgEl : AutomationElement.RootElement;
         }
 
         private static void Found(Dictionary<string, object> result, string name, int nativeWindowHandle)
@@ -1078,7 +1158,12 @@ namespace WinSidecar
             d["controlType"] = TypeNameById(info.ControlType.Id);
             d["localizedControlType"] = info.LocalizedControlType == null ? "" : info.LocalizedControlType;
             d["automationId"] = info.AutomationId == null ? "" : info.AutomationId;
-            System.Windows.Rect rect = info.BoundingRectangle;
+            // Some UIA proxies (e.g. the Win32 title bar of Notepad) throw
+            // InvalidOperationException from BoundingRectangle; that must cost
+            // one element its bounds, not the whole snapshot.
+            System.Windows.Rect rect = System.Windows.Rect.Empty;
+            try { rect = info.BoundingRectangle; }
+            catch (Exception) { }
             if (rect.IsEmpty)
             {
                 d["bounds"] = null;
@@ -1135,7 +1220,7 @@ namespace WinSidecar
             Thread t = new Thread((ThreadStart)delegate
             {
                 try { job(); }
-                catch (Exception ex) { captured[0] = ex; }
+                catch (Exception ex) { captured[0] = ex; Rpc.Log(what + ": worker failed: " + ex); }
             });
             t.IsBackground = true;
             t.Name = "win-sidecar " + what;

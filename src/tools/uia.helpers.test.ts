@@ -167,7 +167,7 @@ describe('canonical control type lists', () => {
 	});
 
 	it('INTERACTIVE_CONTROL_TYPES covers the clickable core', () => {
-		for (const t of ['button', 'edit', 'hyperlink', 'menuitem', 'checkbox', 'radiobutton', 'combobox', 'listitem', 'tabitem', 'slider', 'link', 'custom']) {
+		for (const t of ['button', 'edit', 'hyperlink', 'menuitem', 'checkbox', 'radiobutton', 'combobox', 'listitem', 'tabitem', 'slider', 'custom']) {
 			expect(INTERACTIVE_CONTROL_TYPES).toContain(t);
 		}
 	});
@@ -918,8 +918,14 @@ describe('sidecarElementToRaw', () => {
 	it('carries the runtimeId array without losing identity (copied, never aliased)', () => {
 		const element: SidecarUiaElement = {...SIDECAR_ELEMENT, runtimeId: [42, 1234]};
 		const raw = sidecarElementToRaw(element);
-		element.runtimeId.push(9_999);
+		element.runtimeId!.push(9_999);
 		expect(raw.RuntimeId).toEqual([42, 1234]);
+	});
+
+	it('maps the sidecar bounds:null / runtimeId:null rows to a null rect and no RuntimeId', () => {
+		const raw = sidecarElementToRaw({...SIDECAR_ELEMENT, bounds: null, runtimeId: null});
+		expect(raw.BoundingRectangle).toBeNull();
+		expect('RuntimeId' in raw).toBe(false);
 	});
 
 	it('maps empty strings (normalized sidecar nulls) without inventing values', () => {

@@ -77,6 +77,8 @@ namespace WinSidecar
             if (method == "windows.list") { return Windows.ListJson(); }
             if (method == "windows.focus") { return Windows.Focus(p); }
             if (method == "windows.close") { return Windows.Close(p); }
+            if (method == "windows.minimize") { return Windows.Minimize(p); }
+            if (method == "windows.restore") { return Windows.Restore(p); }
             if (method == "windowAtPoint") { return Windows.AtPoint(p); }
             if (method == "uia.snapshot") { return Uia.Snapshot(p); }
             if (method == "uia.waitFor") { return Uia.WaitFor(p); }

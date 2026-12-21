@@ -362,7 +362,7 @@ async function typeIntoElement(deps: ActToolDeps, element: PerceptionElement, te
 		await deps.client.move(center.x, center.y);
 		await deps.client.click();
 		const focused = await deps.client.uiaFocused();
-		if (runtimeIdKey(focused.element.runtimeId) !== runtimeIdKey(element.runtimeId)) {
+		if (runtimeIdKey(focused.element?.runtimeId ?? []) !== runtimeIdKey(element.runtimeId)) {
 			// eslint-disable-next-line @typescript-eslint/only-throw-error
 			throw toolError(
 				'INVALID_INPUT',

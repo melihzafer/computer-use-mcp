@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- one cohesive suite for the sidecar wire contract; splitting would duplicate the fake-child harness */
 /**
  * Unit tests for the Windows sidecar client (M4.2 / WS4.2).
  *
@@ -803,15 +804,24 @@ describe('typed method wrappers', () => {
 		await roundTrip(harness, 'click', {button: 'right'}, {}, async () => client.click('right'));
 		await roundTrip(harness, 'down', {button: 'left'}, {}, async () => client.down());
 		await roundTrip(harness, 'up', {button: 'left'}, {}, async () => client.up());
-		await roundTrip(harness, 'scroll', {direction: 'down', amount: 3}, {}, async () => client.scroll('down', 3));
+		// Wire shapes below are the C# sidecar's truth (Input.cs / Windows.cs / Hotkey.cs):
+		// scroll {dx,dy} (120 per notch, dy>0 up), key {key,action}, windows.* {hwnd}, hotkey {modifiers,key}.
+		await roundTrip(harness, 'scroll', {dx: 0, dy: -360}, {dx: 0, dy: -360}, async () => client.scroll('down', 3));
 		await roundTrip(harness, 'type', {text: 'ğüşiöç 🚀'}, {}, async () => client.typeText('ğüşiöç 🚀'));
-		await roundTrip(harness, 'key', {keys: ['ctrl', 's']}, {}, async () => client.pressKey(['ctrl', 's']));
+		await roundTrip(harness, 'key', {key: 'enter', action: 'press'}, {key: 'enter', action: 'press'}, async () => client.pressKey(['enter']));
 
-		const window = {id: 4242, title: 'Notepad', process: 'notepad.exe'};
-		expect(await roundTrip(harness, 'windows.list', {}, [window], async () => client.listWindows())).toEqual([window]);
-		await roundTrip(harness, 'windows.focus', {id: 4242}, {}, async () => client.focusWindow(4242));
-		await roundTrip(harness, 'windows.close', {id: 4242}, {}, async () => client.closeWindow(4242));
-		expect(await roundTrip(harness, 'hotkey.register', {keys: 'ctrl+alt+q'}, {id: 9}, async () => client.registerHotkey('ctrl+alt+q'))).toEqual({id: 9});
+		// windows.list wire records are {hwnd,title,pid,exe}; the client maps hwnd->id, exe->process/exe.
+		const wire = {
+			hwnd: 4242, title: 'Notepad', pid: 1234, exe: String.raw`C:\Windows\System32\notepad.exe`,
+		};
+		expect(await roundTrip(harness, 'windows.list', {}, [wire], async () => client.listWindows())).toEqual([{
+			id: 4242, title: 'Notepad', pid: 1234, exe: String.raw`C:\Windows\System32\notepad.exe`, process: 'notepad.exe',
+		}]);
+		await roundTrip(harness, 'windows.focus', {hwnd: 4242}, {hwnd: 4242, focused: true}, async () => client.focusWindow(4242));
+		await roundTrip(harness, 'windows.close', {hwnd: 4242}, {hwnd: 4242, posted: true}, async () => client.closeWindow(4242));
+		await roundTrip(harness, 'windows.minimize', {hwnd: 4242}, {hwnd: 4242, minimized: true}, async () => client.minimizeWindow(4242));
+		await roundTrip(harness, 'windows.restore', {hwnd: 4242}, {hwnd: 4242, restored: true}, async () => client.restoreWindow(4242));
+		expect(await roundTrip(harness, 'hotkey.register', {modifiers: 'ctrl+alt', key: 'q'}, {id: 9}, async () => client.registerHotkey('ctrl+alt+q'))).toEqual({id: 9});
 		await roundTrip(harness, 'hotkey.unregister', {id: 9}, {}, async () => client.unregisterHotkey(9));
 	});
 });
@@ -922,12 +932,56 @@ describe('uia.snapshot', () => {
 			hwnd: 4242,
 			maxElements: 50,
 			controlTypes: ['Button', 'Edit'],
-		}, {elements: [ELEMENT], hwnd: 4242, truncated: true}, async () => client.uiaSnapshot({
+		}, {
+			root: {
+				hwnd: 4242, title: 'Notepad', name: 'Notepad', pid: 1234,
+			},
+			elements: [ELEMENT],
+			count: 1,
+			matched: 3,
+			truncated: true,
+			elapsedMs: 12,
+		}, async () => client.uiaSnapshot({
 			hwnd: 4242,
 			maxElements: 50,
 			controlTypes: ['Button', 'Edit'],
 		}));
 		expect(result).toEqual({elements: [ELEMENT], hwnd: 4242, truncated: true});
+	});
+
+	it('reads the window hwnd from root.hwnd (the C# shape) and falls back to a top-level hwnd', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const nested = await roundTrip(harness, 'uia.snapshot', {}, {
+			root: {
+				hwnd: 987_904, title: 'x', name: 'x', pid: 1,
+			}, elements: [], count: 0, matched: 0, truncated: false,
+		}, async () => client.uiaSnapshot());
+		expect(nested).toEqual({elements: [], hwnd: 987_904, truncated: false});
+
+		const legacy = await roundTrip(harness, 'uia.snapshot', {}, {elements: [], hwnd: 55}, async () => client.uiaSnapshot());
+		expect(legacy.hwnd).toBe(55);
+	});
+
+	it('accepts the null bounds and null runtimeId the sidecar emits for off-screen / unidentifiable elements', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const result = await roundTrip(harness, 'uia.snapshot', {}, {
+			root: {hwnd: 7},
+			elements: [{...ELEMENT, bounds: null}, {...ELEMENT, runtimeId: null}],
+		}, async () => client.uiaSnapshot());
+		expect(result.elements[0]?.bounds).toBeNull();
+		expect(result.elements[0]?.runtimeId).toEqual([42, 1234]);
+		expect(result.elements[1]?.runtimeId).toBeNull();
+		expect(result.elements[1]?.bounds).toEqual(ELEMENT.bounds);
+	});
+
+	it('sends a string query as the native {nameContains} object (a bare string is silently dropped by Rpc.GetDict)', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		await roundTrip(harness, 'uia.snapshot', {query: {nameContains: 'save'}}, {root: {hwnd: 1}, elements: []}, async () => client.uiaSnapshot({query: 'save'}));
+		const structured: SidecarUiaQuery = {automationId: 'btnSave', controlType: 'Button'};
+		await roundTrip(harness, 'uia.snapshot', {query: structured}, {root: {hwnd: 1}, elements: []}, async () => client.uiaSnapshot({query: structured}));
 	});
 
 	it('sends only the params that were given and defaults truncated to false', async () => {
@@ -1471,5 +1525,213 @@ describe('ocr.recognize', () => {
 			'BACKEND_UNAVAILABLE',
 		);
 		expect(badLanguageUsed.message).toContain('language_used');
+	});
+});
+
+describe('input wire shapes (Input.cs / Hotkey.cs are the contract)', () => {
+	/** Answer the next `count` request lines (after `before`) with `{}` and return them. */
+	async function collectRequests(harness: FakeSpawnHarness, before: number, count: number): Promise<ParsedRequest[]> {
+		const proc = harness.processes[0]!;
+		const seen: ParsedRequest[] = [];
+		for (let index = 0; index < count; index += 1) {
+			// eslint-disable-next-line no-await-in-loop
+			await until(() => proc.requests.length === before + index + 1, `request line ${index + 1}`);
+			const request = proc.requests[before + index]!;
+			seen.push(request);
+			proc.respond(request.id, {});
+		}
+
+		return seen;
+	}
+
+	it('maps scroll directions onto the dx/dy wheel deltas (120 per notch, dy>0 scrolls up, dx>0 right)', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		await roundTrip(harness, 'scroll', {dx: 0, dy: 240}, {}, async () => client.scroll('up', 2));
+		await roundTrip(harness, 'scroll', {dx: 0, dy: -120}, {}, async () => client.scroll('down', 1));
+		await roundTrip(harness, 'scroll', {dx: 360, dy: 0}, {}, async () => client.scroll('right', 3));
+		await roundTrip(harness, 'scroll', {dx: -120, dy: 0}, {}, async () => client.scroll('left', 1));
+	});
+
+	it('sends a single key as one press request', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		await roundTrip(harness, 'key', {key: 's', action: 'press'}, {}, async () => client.pressKey(['s']));
+	});
+
+	it('sends a chord as down(modifiers) -> press(last) -> up(modifiers reversed)', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const proc = harness.processes[0]!;
+		const before = proc.requests.length;
+		const done = client.pressKey(['ctrl', 'shift', 's']);
+		const seen = await collectRequests(harness, before, 5);
+		await done;
+		expect(seen.map((request) => [request.method, request.params])).toEqual([
+			['key', {key: 'ctrl', action: 'down'}],
+			['key', {key: 'shift', action: 'down'}],
+			['key', {key: 's', action: 'press'}],
+			['key', {key: 'shift', action: 'up'}],
+			['key', {key: 'ctrl', action: 'up'}],
+		]);
+	});
+
+	it('releases already-held modifiers when a later chord step fails', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const proc = harness.processes[0]!;
+		const before = proc.requests.length;
+		const failure = client.pressKey(['ctrl', 'nosuchkey']).then(() => 'resolved', (error: unknown) => error);
+		await until(() => proc.requests.length === before + 1, 'ctrl down');
+		proc.respond(proc.requests[before]!.id, {});
+		await until(() => proc.requests.length === before + 2, 'nosuchkey press');
+		proc.respondError(proc.requests[before + 1]!.id, 'INVALID_PARAMS', 'unknown key "nosuchkey"');
+		await until(() => proc.requests.length === before + 3, 'ctrl release');
+		expect(proc.requests[before + 2]).toMatchObject({method: 'key', params: {key: 'ctrl', action: 'up'}});
+		proc.respond(proc.requests[before + 2]!.id, {});
+		expect(await failure).toBeInstanceOf(SidecarError);
+	});
+
+	it('rejects an empty key list before touching the sidecar', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const proc = harness.processes[0]!;
+		const before = proc.requests.length;
+		await expect(client.pressKey([])).rejects.toThrow(/at least one key/u);
+		expect(proc.requests).toHaveLength(before);
+	});
+
+	it('splits an xdotool-style hotkey string into {modifiers, key}', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		await roundTrip(harness, 'hotkey.register', {modifiers: 'ctrl+alt', key: 'q'}, {id: 3}, async () => client.registerHotkey('Ctrl+Alt+Q'));
+		await roundTrip(harness, 'hotkey.register', {modifiers: '', key: 'f9'}, {id: 4}, async () => client.registerHotkey('f9'));
+		await expect(client.registerHotkey('')).rejects.toThrow(/key/u);
+	});
+});
+
+describe('windows.* wire shapes', () => {
+	it('maps the C# {hwnd,title,pid,exe} record, tolerating a null exe', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const list = await roundTrip(harness, 'windows.list', {}, [
+			{
+				hwnd: 988_208, title: 'paste.txt - Comet', pid: 17_300, exe: 'C:\\Program Files\\Perplexity\\Comet\\Application\\comet.exe',
+			},
+			{
+				hwnd: 12, title: 'Elevated', pid: 4, exe: null,
+			},
+		], async () => client.listWindows());
+		expect(list).toEqual([
+			{
+				id: 988_208, title: 'paste.txt - Comet', pid: 17_300, exe: 'C:\\Program Files\\Perplexity\\Comet\\Application\\comet.exe', process: 'comet.exe',
+			},
+			{id: 12, title: 'Elevated', pid: 4},
+		]);
+	});
+
+	it('registerHotkey rejects modifier-only / trailing-plus specs instead of registering a bare modifier', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		for (const spec of ['ctrl+', 'ctrl+alt++', 'alt', 'shift+ctrl']) {
+			// eslint-disable-next-line no-await-in-loop
+			await expect(client.registerHotkey(spec), spec).rejects.toMatchObject({code: 'INVALID_PARAMS'});
+		}
+	});
+
+	it('scroll rejects non-positive / non-finite amounts and never rounds a positive one to zero', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		await expect(client.scroll('down', -3)).rejects.toMatchObject({code: 'INVALID_PARAMS'});
+		await expect(client.scroll('down', Number.NaN)).rejects.toMatchObject({code: 'INVALID_PARAMS'});
+		await roundTrip(harness, 'scroll', {dx: 0, dy: -120}, {}, async () => client.scroll('down', 0.4));
+	});
+
+	it('rejects a record without a numeric hwnd as a protocol error', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const error = await expectSidecarError(
+			roundTrip(harness, 'windows.list', {}, [{id: 1, title: 'old shape'}], async () => client.listWindows()),
+			'protocol',
+			'BACKEND_UNAVAILABLE',
+		);
+		expect(error.message).toContain('hwnd');
+	});
+});
+
+describe('uia.waitFor deadlines', () => {
+	it('keeps the host deadline strictly above the native join grace (2000 ms) so found:false always wins the race', () => {
+		expect(UIA_WAIT_FOR_SLACK_MS).toBeGreaterThan(2_000);
+	});
+
+	it('forwards an optional hwnd so the native wait is scoped to one window', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		await roundTrip(harness, 'uia.waitFor', {query: {nameContains: 'x'}, timeoutMs: 100, hwnd: 987_904}, {found: false, matchName: null, hwnd: null}, async () => client.uiaWaitFor({nameContains: 'x'}, 100, {hwnd: 987_904}));
+	});
+});
+
+describe('uia.focused nothing-focused answer', () => {
+	it('maps {found:false, element:null} to a null element instead of a protocol error', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const result = await roundTrip(harness, 'uia.focused', {}, {found: false, element: null}, async () => client.uiaFocused());
+		expect(result).toEqual({element: null});
+	});
+});
+
+describe('real sidecar output replay (captured from native/win-sidecar/sidecar.exe)', () => {
+	// Verbatim shapes captured from the built sidecar: nested root.hwnd, a
+	// null-bounds pane, runtimeId arrays of varying length, a hwnd-0 focused element.
+	const REAL_SNAPSHOT = {
+		root: {
+			hwnd: 987_904, title: 'Untitled - Notepad', name: 'Untitled - Notepad', pid: 4508,
+		},
+		elements: [
+			{
+				runtimeId: [42, 987_904], name: 'Untitled - Notepad', controlType: 'Window', localizedControlType: 'window', automationId: '', bounds: {
+					x: -8, y: -8, width: 1936, height: 1048,
+				}, enabled: true, hwnd: 987_904,
+			},
+			{
+				runtimeId: [42, 3_215_760], name: '', controlType: 'Pane', localizedControlType: 'pane', automationId: '', bounds: null, enabled: true, hwnd: 3_215_760,
+			},
+		],
+		count: 2,
+		matched: 10,
+		truncated: true,
+		elapsedMs: 96,
+	};
+
+	it('decodes a real uia.snapshot result', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const result = await roundTrip(harness, 'uia.snapshot', {hwnd: 987_904, maxElements: 5}, REAL_SNAPSHOT, async () => client.uiaSnapshot({hwnd: 987_904, maxElements: 5}));
+		expect(result.hwnd).toBe(987_904);
+		expect(result.truncated).toBe(true);
+		expect(result.elements).toHaveLength(2);
+		expect(result.elements[1]?.bounds).toBeNull();
+	});
+
+	it('decodes a real not-found uia.waitFor result', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const result = await roundTrip(harness, 'uia.waitFor', {query: {nameContains: 'zzz'}, timeoutMs: 1_500}, {found: false, matchName: null, hwnd: null}, async () => client.uiaWaitFor({nameContains: 'zzz'}, 1_500));
+		expect(result).toEqual({found: false, matchName: null, hwnd: null});
+	});
+
+	it('decodes a real uia.focused result for a hwnd-less terminal text element', async () => {
+		const {client, harness} = createClient();
+		await primeClient(harness, client);
+		const real = {
+			found: true,
+			element: {
+				runtimeId: [42, 6_558_326, 4, 2], name: 'Windows PowerShell', controlType: 'Text', localizedControlType: 'terminal', automationId: '', bounds: {
+					x: 0, y: 31, width: 1920, height: 1001,
+				}, enabled: true, hwnd: 0,
+			},
+		};
+		const result = await roundTrip(harness, 'uia.focused', {}, real, async () => client.uiaFocused());
+		expect(result.element?.runtimeId).toEqual([42, 6_558_326, 4, 2]);
 	});
 });

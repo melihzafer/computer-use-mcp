@@ -25,6 +25,7 @@ import {
 	SNAPSHOT_ENUMERATION_CAP,
 	runSnapshot,
 	registerSnapshot,
+	toPerceptionElements,
 	type SnapshotToolResult,
 } from './snapshot.js';
 
@@ -362,5 +363,28 @@ describe('registerSnapshot', () => {
 		const result = await tools[0]?.handler({}) as SnapshotToolResult;
 		expect(result.structuredContent.count).toBe(2);
 		expect(store.latestSnapshotId).toBe(result.structuredContent.snapshot_id);
+	});
+});
+
+describe('toPerceptionElements null normalisation', () => {
+	it('maps sidecar bounds:null / runtimeId:null to the perception "unknown" sentinels', () => {
+		const [element] = toPerceptionElements([uia({bounds: null, runtimeId: null})]);
+		expect(element?.runtimeId).toEqual([]);
+		expect(element?.bounds).toEqual({
+			x: 0, y: 0, width: 0, height: 0,
+		});
+	});
+
+	it('copies real runtimeId/bounds so later mutation of the sidecar row cannot leak in', () => {
+		const row = uia({runtimeId: [42, 7]});
+		const [element] = toPerceptionElements([row]);
+		row.runtimeId!.push(99);
+		expect(element?.runtimeId).toEqual([42, 7]);
+	});
+
+	it('lists a null-bounds element in a snapshot (refs still minted) instead of failing the whole call', async () => {
+		const {client} = makeFakeSidecar({elements: [uia({name: 'Visible'}), uia({runtimeId: [42, 2], name: 'Offscreen', bounds: null})]});
+		const result = await runSnapshot({}, {client, store: new SnapshotStore()});
+		expect(result.structuredContent.count).toBe(2);
 	});
 });

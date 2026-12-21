@@ -3,6 +3,7 @@ import {z} from 'zod';
 import {screen} from '@nut-tree-fork/nut-js';
 import {assertActionAllowed, auditLog} from '../utils/guard.js';
 import {jsonResult} from '../utils/response.js';
+import {sidecarFailureToToolError} from './snapshot.js';
 import {fencedJsonResult, sanitizeUntrustedField} from '../safety/untrusted.js';
 import {deriveDpiScale, physicalScreenshotFrame} from './screenspace.helpers.js';
 import {PowerShellError, runPowerShellJson} from '../platform/win/ps.js';
@@ -148,7 +149,8 @@ export function registerUia(server: McpServer): void {
 
 			// Sidecar VERİ hatası: PS fallback yok.
 			if (!attempt.ok && !isSidecarTransportFailure(attempt.error)) {
-				throw new Error(`The native Windows sidecar failed to enumerate UI elements (${attempt.error.code}): ${attempt.error.message}. Use get_screenshot from the computer tool to see the current screen.`);
+				// eslint-disable-next-line @typescript-eslint/only-throw-error
+				throw sidecarFailureToToolError(attempt.error, 'UI element enumeration');
 			}
 
 			// Taşıma hatası — mevcut PowerShell yolu (değişmedi).

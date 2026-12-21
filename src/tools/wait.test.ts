@@ -60,6 +60,9 @@ type FakeConfig = {
 	snapshotPlan?: SidecarUiaElement[][];
 	snapshotFailure?: Error;
 	waitFor?: (query: string | SidecarUiaQuery, timeoutMs: number) => Promise<SidecarUiaWaitForResult>;
+	/** Foreground-first window list; `null` removes listWindows from the fake entirely (older clients). */
+	windows?: {id: number; title: string}[] | null;
+	windowsFailure?: Error;
 };
 
 /** Fake sidecar client: records calls, reads `config` at call time so tests can mutate it. */
@@ -82,15 +85,27 @@ function makeFakeSidecar(config: FakeConfig = {}) {
 
 			return {elements: config.elements ?? [], hwnd: 4242, truncated: false};
 		},
-		async uiaWaitFor(query: string | SidecarUiaQuery, timeoutMs: number): Promise<SidecarUiaWaitForResult> {
-			calls.push({method: 'uiaWaitFor', args: [query, timeoutMs]});
+		async uiaWaitFor(query: string | SidecarUiaQuery, timeoutMs: number, options?: {hwnd?: number}): Promise<SidecarUiaWaitForResult> {
+			calls.push({method: 'uiaWaitFor', args: options === undefined ? [query, timeoutMs] : [query, timeoutMs, options]});
 			if (config.waitFor !== undefined) {
 				return config.waitFor(query, timeoutMs);
 			}
 
 			return {found: false, matchName: null, hwnd: null};
 		},
+		async listWindows(): Promise<{id: number; title: string}[]> {
+			calls.push({method: 'listWindows', args: []});
+			if (config.windowsFailure !== undefined) {
+				throw config.windowsFailure;
+			}
+
+			return config.windows ?? [{id: 4242, title: 'Untitled - Notepad'}, {id: 505, title: 'Terminal'}];
+		},
 	};
+	if (config.windows === null) {
+		delete (client as {listWindows?: unknown}).listWindows;
+	}
+
 	return {client: client as unknown as WaitSidecarClient, calls, config};
 }
 
@@ -228,10 +243,17 @@ describe('runWait name condition', () => {
 		const result = await runWait({value: 'Save', timeout_ms: 5_000}, {client, store, clock: makeFakeClock().clock});
 
 		expect(result.structuredContent).toEqual({found: true, matched: 'Save dialog'});
-		// 'name containing value' → native nameContains sorgusu gider.
+		// 'name containing value' → native nameContains sorgusu gider; hwnd VERİLMEZ:
+		// sidecar her yoklamada gerçek ön plan penceresini + üst düzey pencereleri izler.
 		expect(callsFor(calls, 'uiaWaitFor')).toEqual([{method: 'uiaWaitFor', args: [{nameContains: 'Save'}, 5_000]}]);
 		// Koşul sunucu taraflı bekler: kurulum dışında hiçbir sayım yok.
 		expect(callsFor(calls, 'uiaSnapshot')).toHaveLength(1);
+	});
+
+	it('leaves hwnd unset so the sidecar follows the real foreground window on every poll', async () => {
+		const {client, store, calls} = await setupWait([save], {windows: [{id: 987_904, title: 'Always on top overlay'}]});
+		await runWait({condition: 'name', value: 'Save', timeout_ms: 1_000}, {client, store, clock: makeFakeClock().clock});
+		expect(callsFor(calls, 'uiaWaitFor')).toEqual([{method: 'uiaWaitFor', args: [{nameContains: 'Save'}, 1_000]}]);
 	});
 
 	it('returns found:false with a hint when the name never appears', async () => {
