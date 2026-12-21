@@ -132,3 +132,10 @@ __pycache__/
 # Native sidecar build artifacts
 native/win-sidecar/*.exe
 native/win-sidecar/*.pdb
+
+# Local Claude Code MCP config
+.mcp.json
+
+# Local files that never belong in the repository
+*.bak
+/*.pdf

@@ -56,6 +56,45 @@ describe('loadPolicy — precedence', () => {
 		expect(policy.cdpPort).toBe(9333);
 	});
 
+	it('COMPUTER_USE_PROFILE selects the profile (manifest enum values)', () => {
+		for (const profile of ['observe', 'standard', 'power', 'unrestricted'] as const) {
+			resetPolicyCache();
+			const {policy} = loadPolicy(appdataEnv({COMPUTER_USE_PROFILE: profile}));
+			expect(policy.profile, profile).toBe(profile);
+		}
+	});
+
+	it('an unknown COMPUTER_USE_PROFILE is ignored with a warning (standard applies)', () => {
+		const {policy} = loadPolicy(appdataEnv({COMPUTER_USE_PROFILE: 'root'}));
+		expect(policy.profile).toBe('standard');
+		expect(policy.warnings.map((w) => w.code)).toContain('UNRECOGNISED_PROFILE');
+	});
+
+	it('READONLY beats COMPUTER_USE_PROFILE; the policy file beats both', () => {
+		const ro = loadPolicy(appdataEnv({COMPUTER_USE_PROFILE: 'unrestricted', COMPUTER_USE_READONLY: '1'}));
+		expect(ro.policy.profile).toBe('observe');
+	});
+
+	/* eslint-disable no-template-curly-in-string -- literal MCPB placeholders are the point of this test */
+	it('ignores unresolved ${user_config.*} placeholders the MCPB host may leave in env', () => {
+		const clean = loadPolicy(appdataEnv({}));
+		resetPolicyCache();
+		const placeholder = '${user_config.COMPUTER_USE_ALLOWED_APPS}';
+		const dirty = loadPolicy(appdataEnv({COMPUTER_USE_ALLOWED_APPS: placeholder, COMPUTER_USE_PROFILE: '${user_config.COMPUTER_USE_PROFILE}'}));
+		expect(dirty.policy.allowedApps).toEqual(clean.policy.allowedApps);
+		expect(dirty.policy.profile).toBe('standard');
+		expect(dirty.policy.warnings.map((w) => w.code)).not.toContain('UNRECOGNISED_PROFILE');
+	});
+
+	/* eslint-enable no-template-curly-in-string */
+
+	it('a COMPUTER_USE_PROFILE change is not served from the memoized policy', () => {
+		const a = loadPolicy(appdataEnv({}));
+		const b = loadPolicy(appdataEnv({COMPUTER_USE_PROFILE: 'power'}));
+		expect(a.policy.profile).toBe('standard');
+		expect(b.policy.profile).toBe('power');
+	});
+
 	it('READONLY maps to the observe profile', () => {
 		const {policy, errors} = loadPolicy(appdataEnv({COMPUTER_USE_READONLY: '1'}));
 		expect(errors).toEqual([]);

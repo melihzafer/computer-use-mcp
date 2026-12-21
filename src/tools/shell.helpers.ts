@@ -5,7 +5,7 @@
 
 /** COMPUTER_USE_ENABLE_SHELL=1 olup olmadığını kontrol eder. */
 export function isShellEnabled(env: Record<string, string | undefined>): boolean {
-	return env.COMPUTER_USE_ENABLE_SHELL === '1';
+	return env.COMPUTER_USE_ENABLE_SHELL === '1' || env.COMPUTER_USE_ENABLE_SHELL === 'true';
 }
 
 /** timeout_s değerini 1–120 aralığına sıkıştırır. */

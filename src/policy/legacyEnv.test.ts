@@ -75,7 +75,7 @@ describe('ENABLE_* hard gates — v1 `=== \'1\'` parity', () => {
 			});
 
 			it('anything else fails closed with an UNRECOGNISED_FLAG warning (v1 silently kept these off)', () => {
-				for (const raw of ['true', 'yes', 'on', ' 1', 'JUNK']) {
+				for (const raw of ['yes', 'on', ' 1', 'TRUE', 'JUNK']) {
 					const result = readLegacyEnv({[envName]: raw});
 					expect(result.overrides[key], raw).toBe(false);
 					expect(result.warnings, raw).toHaveLength(1);
@@ -130,6 +130,12 @@ describe('COMPUTER_USE_ALLOWED_APPS — guard.getAllowedApps parity', () => {
 			expect(result.warnings).toEqual([]);
 		});
 	}
+
+	it('getAllowedApps ignores an unresolved MCPB placeholder (matches the policy engine)', () => {
+		/* eslint-disable-next-line no-template-curly-in-string -- literal MCPB placeholder is the point */
+		process.env.COMPUTER_USE_ALLOWED_APPS = '${user_config.COMPUTER_USE_ALLOWED_APPS}';
+		expect(getAllowedApps()).toEqual([]);
+	});
 });
 
 describe('raw passthrough vars', () => {

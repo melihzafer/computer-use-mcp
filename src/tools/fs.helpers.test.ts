@@ -48,8 +48,12 @@ describe('isFsEnabled', () => {
 		expect(isFsEnabled({COMPUTER_USE_ENABLE_FS: '0'})).toBe(false);
 	});
 
-	it('returns false when "true"', () => {
-		expect(isFsEnabled({COMPUTER_USE_ENABLE_FS: 'true'})).toBe(false);
+	it('returns true when "true" (MCPB manifest checkbox value)', () => {
+		expect(isFsEnabled({COMPUTER_USE_ENABLE_FS: 'true'})).toBe(true);
+	});
+
+	it('returns false for other spellings like "yes"', () => {
+		expect(isFsEnabled({COMPUTER_USE_ENABLE_FS: 'yes'})).toBe(false);
 	});
 });
 

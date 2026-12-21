@@ -9,7 +9,7 @@ import {isAbsolute, join, normalize} from 'node:path';
  * COMPUTER_USE_ENABLE_FS=1 olup olmadığını kontrol eder.
  */
 export function isFsEnabled(env: Record<string, string | undefined>): boolean {
-	return env.COMPUTER_USE_ENABLE_FS === '1';
+	return env.COMPUTER_USE_ENABLE_FS === '1' || env.COMPUTER_USE_ENABLE_FS === 'true';
 }
 
 /**

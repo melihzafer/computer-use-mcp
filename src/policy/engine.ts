@@ -48,6 +48,7 @@ export const POLICY_FILE_ENV = 'COMPUTER_USE_POLICY_FILE';
 const HASH_VARS: readonly string[] = [
 	...LEGACY_ENV_VARS,
 	POLICY_FILE_ENV,
+	'COMPUTER_USE_PROFILE',
 	'APPDATA',
 	'XDG_CONFIG_HOME',
 ].sort();
@@ -177,8 +178,9 @@ function computePolicyInner(env: PolicyEnv): PolicyLoadResult {
 	// Precedence: file profile → READONLY=observe → standard. A failed file
 	// PINS observe (fail closed): an unreadable/malformed config must never
 	// silently fall back to a permissive surface.
+	const envProfile = readEnvProfile(env, warnings);
 	const profile: PolicyProfile = fileProfile
-		?? (fileFailed || envResult.readonlyProfile ? 'observe' : 'standard');
+		?? (fileFailed || envResult.readonlyProfile ? 'observe' : (envProfile ?? 'standard'));
 
 	// Visibility, not a veto: precedence says the file wins over READONLY.
 	// Surface that loudly instead of silently dropping a safety intent.
@@ -232,13 +234,54 @@ function computePolicy(env: PolicyEnv): PolicyLoadResult {
 	}
 }
 
+/** COMPUTER_USE_PROFILE (the manifest's profile selector); unknown values warn and are ignored. */
+const ENV_PROFILES: readonly PolicyProfile[] = ['observe', 'standard', 'power', 'unrestricted'];
+function readEnvProfile(env: PolicyEnv, warnings: PolicyWarning[]): PolicyProfile | undefined {
+	const raw = env.COMPUTER_USE_PROFILE?.trim().toLowerCase();
+	if (raw === undefined || raw === '') {
+		return undefined;
+	}
+
+	const match = ENV_PROFILES.find((p) => p === raw);
+	if (match === undefined) {
+		warnings.push({
+			code: 'UNRECOGNISED_PROFILE',
+			message: `COMPUTER_USE_PROFILE has an unrecognised value ${JSON.stringify(env.COMPUTER_USE_PROFILE)}; the standard profile applies.`,
+			source: 'env',
+			hint: `Use one of: ${ENV_PROFILES.join(', ')}.`,
+		});
+	}
+
+	return match;
+}
+
+/**
+ * The MCPB host substitutes `${user_config.X}`; if an optional value is unset it
+ * may leave the literal placeholder behind. A placeholder is never a real value
+ * (it would become e.g. a one-entry allowlist that blocks every input), so
+ * drop those entries before anything reads them.
+ */
+/** Literal left behind by an unresolved MCPB `user_config` substitution. */
+
+const PLACEHOLDER_MARKER = '${user_config.';
+
+function stripUnresolvedPlaceholders(env: PolicyEnv): PolicyEnv {
+	const isPlaceholder = (value: string | undefined): boolean => typeof value === 'string' && value.includes(PLACEHOLDER_MARKER);
+	if (!Object.values(env).some((value) => isPlaceholder(value))) {
+		return env;
+	}
+
+	return Object.fromEntries(Object.entries(env).filter(([, value]) => !isPlaceholder(value)));
+}
+
 /**
  * Load the effective policy. Memoized on an env hash: two calls with the
  * same relevant env return the same result object, so treat it as
  * immutable (the type is readonly throughout). Never throws — failures
  * come back as PolicyErrors with a fail-closed observe fallback.
  */
-export function loadPolicy(env: PolicyEnv = process.env): PolicyLoadResult {
+export function loadPolicy(rawEnv: PolicyEnv = process.env): PolicyLoadResult {
+	const env = stripUnresolvedPlaceholders(rawEnv);
 	const hash = envHash(env);
 	if (cache?.hash === hash) {
 		return cache.result;

@@ -14,8 +14,12 @@ describe('isShellEnabled', () => {
 		expect(isShellEnabled({COMPUTER_USE_ENABLE_SHELL: '0'})).toBe(false);
 	});
 
-	it('returns false when variable is "true"', () => {
-		expect(isShellEnabled({COMPUTER_USE_ENABLE_SHELL: 'true'})).toBe(false);
+	it('returns true when variable is "true" (MCPB manifest checkbox value)', () => {
+		expect(isShellEnabled({COMPUTER_USE_ENABLE_SHELL: 'true'})).toBe(true);
+	});
+
+	it('returns false for other spellings like "yes"', () => {
+		expect(isShellEnabled({COMPUTER_USE_ENABLE_SHELL: 'yes'})).toBe(false);
 	});
 });
 

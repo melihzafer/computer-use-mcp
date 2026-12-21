@@ -102,7 +102,7 @@ type EnableFlagResult = {enabled: boolean; warning?: PolicyWarning};
  * READONLY vocabulary.
  */
 function parseLegacyEnableFlag(raw: string | undefined, name: string): EnableFlagResult {
-	if (raw === '1') {
+	if (raw === '1' || raw === 'true') {
 		return {enabled: true};
 	}
 
@@ -114,7 +114,7 @@ function parseLegacyEnableFlag(raw: string | undefined, name: string): EnableFla
 		enabled: false,
 		warning: {
 			code: 'UNRECOGNISED_FLAG',
-			message: `${name} has an unrecognised value ${JSON.stringify(raw)}. The legacy hard gates accept exactly '1' to enable, or '0'/'false'/'no'/'off'/empty to disable.`,
+			message: `${name} has an unrecognised value ${JSON.stringify(raw)}. The legacy hard gates accept '1' (or 'true', as sent by the MCPB manifest checkboxes) to enable, or '0'/'false'/'no'/'off'/empty to disable.`,
 			source: 'env',
 			hint: `Set ${name}=1 and restart the server if you want this capability enabled.`,
 		},
