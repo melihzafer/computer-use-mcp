@@ -3,7 +3,9 @@
 💻 An model context protocol server for Claude to control your computer. This is very similar to [computer use](https://docs.anthropic.com/en/docs/build-with-claude/computer-use), but easy to set up and use locally.
 
 > [!NOTE]
-> This is the **Windows-first V2 fork** of [domdomegg/computer-use-mcp](https://github.com/domdomegg/computer-use-mcp), maintained by [Melih Zafer Hyusein](https://github.com/melihzafer) and published to npm as `@melihzafer/computer-use-mcp`. If you're switching over from the upstream package, see [MIGRATION.md](MIGRATION.md).
+> This is the **Windows-first V2 fork** of [domdomegg/computer-use-mcp](https://github.com/domdomegg/computer-use-mcp), maintained by [Melih Zafer Hyusein](https://github.com/melihzafer) packaged as `@melihzafer/computer-use-mcp`. If you're switching over from the upstream package, see [MIGRATION.md](MIGRATION.md).
+>
+> **npm release pending.** Until it is published, the `npx` commands below do not work yet: clone this repository, run `npm install && npm run build`, and use `node /path/to/computer-use-mcp/dist/main.js` as the command.
 
 Here's Claude Haiku 4.5 changing my desktop background (4x speed):
 

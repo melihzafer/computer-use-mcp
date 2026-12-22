@@ -1,6 +1,6 @@
 # computer-use-mcp V2 Plan
 
-> Status: **proposal, nothing implemented**. Produced by a multi-agent review: 5 code audits + external landscape research + 3 independent V2 designs + a judge + a completeness critic that spot-checked 19 file:line claims.
+> Status: **historical design document**, written before the 2.0.0 work. The problems listed below describe the earlier v1 code; see the [changelog](../CHANGELOG.md) for what was released. Produced by a multi-agent review: 5 code audits + external landscape research + 3 independent V2 designs + a judge + a completeness critic that spot-checked 19 file:line claims.
 > Decisions locked with the user: all four focus areas · Windows-first (mac/Linux keep basic mouse/keyboard/screenshot) · breaking changes allowed with v1 alias shims · published as its own package (fork, not upstream-mergeable).
 
 ## Context
