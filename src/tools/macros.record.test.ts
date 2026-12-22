@@ -108,6 +108,14 @@ describe('record_start gate and foreground lookup', () => {
 });
 
 describe('record_start when the recorder never becomes ready', () => {
+	beforeEach(() => {
+		Object.defineProperty(process, 'platform', {value: 'win32', configurable: true});
+	});
+
+	afterEach(() => {
+		Object.defineProperty(process, 'platform', realPlatform!);
+	});
+
 	it('fails with BACKEND_UNAVAILABLE and leaves no control file instead of reporting recording:true', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'cu-rec-'));
 		const prevDir = process.env.COMPUTER_USE_MACRO_DIR;

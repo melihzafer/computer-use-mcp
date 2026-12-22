@@ -103,6 +103,16 @@ describe('browser tools — CDP unavailable', () => {
 });
 
 describe('list_ui_elements — sidecar data failure', () => {
+	const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+
+	beforeEach(() => {
+		Object.defineProperty(process, 'platform', {value: 'win32', configurable: true});
+	});
+
+	afterEach(() => {
+		Object.defineProperty(process, 'platform', realPlatform);
+	});
+
 	it('maps a remote sidecar failure to BACKEND_UNAVAILABLE carrying the sidecar code', async () => {
 		mocks.tryWindowSnapshot.mockResolvedValue({
 			ok: false,

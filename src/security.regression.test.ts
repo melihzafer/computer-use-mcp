@@ -61,6 +61,9 @@ afterEach(() => {
 // ────────────────────────────────────────────────────────────────────────────
 // 1. READONLY — strict shared parser, fail-closed on unknown values
 // ────────────────────────────────────────────────────────────────────────────
+/** Drive letters and backslashes only have meaning in Windows path rules. */
+const onWindows = process.platform === 'win32';
+
 describe('READONLY policy', () => {
 	const TRUE_CASES: [string, boolean][] = [
 		['1', true],
@@ -178,7 +181,7 @@ describe('path escape protections', () => {
 		}).toThrow(/Alternate Data Stream/i);
 	});
 
-	it('does not mistake the drive-letter colon for an ADS', () => {
+	it.runIf(onWindows)('does not mistake the drive-letter colon for an ADS', () => {
 		expect(hasAdsSegment('C:\\Users\\file.txt')).toBe(false);
 		expect(() => {
 			validateAbsolutePath('C:\\Users\\file.txt');
@@ -194,14 +197,44 @@ describe('path escape protections', () => {
 		}).toThrow(/absolute/i);
 	});
 
-	it('rejects .. traversal that leaves the allowed root', () => {
+	it.skipIf(onWindows)('rejects .. traversal that leaves the allowed root (POSIX)', () => {
+		expect(isWithinRoot('/data/sub/../../etc/passwd', '/data')).toBe(false);
+		expect(isWithinRoot('/data/../secrets.txt', '/data')).toBe(false);
+		expect(isWithinRoot('/database/file.txt', '/data')).toBe(false);
+		expect(isWithinRoot('/data/sub/../keep.txt', '/data')).toBe(true);
+	});
+
+	it.runIf(onWindows)('rejects .. traversal that leaves the allowed root', () => {
 		expect(isWithinRoot('C:\\data\\sub\\..\\..\\windows\\win.ini', 'C:\\data')).toBe(false);
 		expect(isWithinRoot('C:\\data\\..\\secrets.txt', 'C:\\data')).toBe(false);
 		expect(isWithinRoot('C:\\data\\sub\\..\\keep.txt', 'C:\\data')).toBe(true);
 	});
 });
 
-describe('write denylist', () => {
+describe.skipIf(onWindows)('write denylist (POSIX)', () => {
+	const DENYLIST = getWriteDenylist({COMPUTER_USE_AUDIT_LOG: '/var/log/cu/audit.jsonl'}, '/home/test', 'linux', '/srv/app');
+
+	it.each([
+		'/var/log/cu/audit.jsonl',
+		'/home/test/.computer-use-mcp/macros/m1.json',
+		'/home/test/.claude/settings.json',
+		'/home/test/.claude.json',
+		'/home/test/.cursor/mcp.json',
+		'/srv/app/.mcp.json',
+		'/home/test/.config/autostart/evil.desktop',
+		'/home/test/.config/systemd/user/evil.service',
+		'/etc/systemd/system/evil.service',
+		'/home/test/Documents/../.claude/settings.json',
+	])('blocks writes to %s', (target) => {
+		expect(isWriteDenied(target, DENYLIST)).toBe(true);
+	});
+
+	it('does not deny an ordinary user document', () => {
+		expect(isWriteDenied('/home/test/Documents/notes.txt', DENYLIST)).toBe(false);
+	});
+});
+
+describe.runIf(onWindows)('write denylist', () => {
 	const HOME = 'C:\\Users\\test';
 	const CWD = 'D:\\Projects\\app';
 	const ENV = {

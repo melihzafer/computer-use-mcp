@@ -171,7 +171,8 @@ function fail(message) {
 
 function readRequired(path, label) {
 	try {
-		return readFileSync(path, 'utf8');
+		// Windows checkouts may use CRLF; compare content, not line endings.
+		return readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
 	} catch (err) {
 		fail(`cannot read ${label}: ${err.message}`);
 	}

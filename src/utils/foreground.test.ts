@@ -12,7 +12,7 @@
  *   payload, non-win32 platform) — the guard then fails closed.
  */
 import {
-	beforeEach, describe, expect, it, vi,
+	afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
 import type * as PowerShellModule from '../platform/win/ps.js';
 import {PS_JSON_BEGIN, PS_JSON_END} from '../platform/win/ps.js';
@@ -118,6 +118,16 @@ describe('coerceForegroundInfo', () => {
 // ─── getForegroundProcessExe ──────────────────────────────────────────────────
 
 describe('getForegroundProcessExe', () => {
+	const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+
+	beforeEach(() => {
+		Object.defineProperty(process, 'platform', {value: 'win32', configurable: true});
+	});
+
+	afterEach(() => {
+		Object.defineProperty(process, 'platform', realPlatform);
+	});
+
 	beforeEach(() => {
 		runPowerShellJsonMock.mockReset();
 	});

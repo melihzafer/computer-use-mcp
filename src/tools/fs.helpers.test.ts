@@ -3,6 +3,9 @@ import {
 	isFsEnabled, validateAbsolutePath, clampMaxBytes, isWithinRoot,
 } from './fs.helpers.js';
 
+/** Drive letters and backslashes only have meaning in Windows path rules. */
+const onWindows = process.platform === 'win32';
+
 describe('isWithinRoot', () => {
 	it('accepts the root itself and children', () => {
 		expect(isWithinRoot('C:\\data', 'C:\\data')).toBe(true);
@@ -22,7 +25,7 @@ describe('isWithinRoot', () => {
 		expect(isWithinRoot('C:\\', 'C:\\data')).toBe(false);
 	});
 
-	it('normalizes .. segments before comparing', () => {
+	it.runIf(onWindows)('normalizes .. segments before comparing', () => {
 		expect(isWithinRoot('C:\\data\\sub\\..\\..\\windows', 'C:\\data')).toBe(false);
 	});
 
@@ -58,7 +61,7 @@ describe('isFsEnabled', () => {
 });
 
 describe('validateAbsolutePath', () => {
-	it('accepts an absolute Windows path', () => {
+	it.runIf(onWindows)('accepts an absolute Windows path', () => {
 		const result = validateAbsolutePath('C:\\Users\\test\\file.txt');
 		expect(result).toBeTruthy();
 	});
@@ -80,10 +83,11 @@ describe('validateAbsolutePath', () => {
 		expect(() => validateAbsolutePath('C:\\Users\x00evil')).toThrow(/null bytes/i);
 	});
 
-	it('normalizes path separators', () => {
-		// normalize should clean up redundant separators
-		const result = validateAbsolutePath('C:\\Users\\..\\Users\\test');
-		expect(result).toBeTruthy();
+	it('normalizes .. segments', () => {
+		const [input, expected] = onWindows
+			? ['C:\\Users\\..\\Users\\test', 'C:\\Users\\test']
+			: ['/home/../home/test', '/home/test'];
+		expect(validateAbsolutePath(input)).toBe(expected);
 	});
 });
 

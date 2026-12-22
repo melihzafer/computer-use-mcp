@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Checked byte for byte by scripts/gen-catalog.mjs
+manifest.json text eol=lf
+README.md text eol=lf
