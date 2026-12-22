@@ -6,12 +6,14 @@
   "author": "Melih Zafer Hyusein",
   "repository": {
     "type": "git",
-    "url": "https://github.com/melihzafer/computer-use-mcp.git"
+    "url": "git+https://github.com/melihzafer/computer-use-mcp.git"
   },
   "type": "module",
   "main": "dist/main.js",
   "types": "dist/index.d.ts",
-  "bin": "dist/main.js",
+  "bin": {
+    "computer-use-mcp": "dist/main.js"
+  },
   "files": [
     "dist"
   ],
