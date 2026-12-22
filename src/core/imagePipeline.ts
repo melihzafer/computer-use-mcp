@@ -28,7 +28,7 @@
  */
 
 import sharp from 'sharp';
-import type {Matrix3x3, Matrix4x4} from 'sharp';
+import type {Matrix3x3, Matrix4x4, Sharp} from 'sharp';
 
 // ─── PNG encode contract ──────────────────────────────────────────────────────
 
@@ -318,7 +318,7 @@ export async function encodeCapture(
 		: {width: meta.width, height: meta.height};
 	const needsResize = outputSize.width !== meta.width || outputSize.height !== meta.height;
 
-	let pipeline: sharp.Sharp = sharp(raw, {raw: {width: meta.width, height: meta.height, channels}});
+	let pipeline: Sharp = sharp(raw, {raw: {width: meta.width, height: meta.height, channels}});
 
 	// Band swap handed to libvips (no per-pixel JavaScript loop).
 	if (layout === 'bgra') {

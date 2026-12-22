@@ -4,6 +4,19 @@ Notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-22
+
+First release on npm.
+
+- Window control: minimize and restore, plus an extended native sidecar for UI Automation.
+- Errors are typed and say what to do next. Unexpected errors include their message with secrets redacted and the length capped.
+- Workflows: `expect` and `if` steps are evaluated against the active window title, the clipboard or on-screen text.
+- MCPB settings (profile, toolsets, allowed apps, feature switches) now reach the server, and unresolved placeholders are ignored.
+- The stdio server and its sidecar now stop when the client closes. Before, they stayed running in the background.
+- Updated dependencies with known vulnerabilities, including the MCP SDK and sharp.
+- Fixed virtual desktop shortcuts that reported an error after succeeding.
+- CI: Windows path rules are tested on Windows, with matching POSIX tests on Linux.
+
 ## [2.0.0] - 2026-11-20
 
 - 34-tool v1 expansion baseline: window/process/registry tools, OCR, annotated screenshots, macros, form-fill and multi-select, browser CDP tools, and a fail-closed env-var security layer (read-only mode, blocked actions, allowed apps, audit log) with an optional HTTP transport.

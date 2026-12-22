@@ -263,6 +263,41 @@ export function armServeEstop(deps: ServeEstopDeps = {}): Estop {
 	return armed;
 }
 
+/** Cleanup that hangs must not keep an orphaned server alive. */
+const SHUTDOWN_GRACE_MS = 2000;
+
+/**
+ * Stops the stdio server when its client goes away. The SDK transport does not
+ * watch for the end of stdin, and the sidecar and e-stop timers keep the event
+ * loop busy, so without this every closed client would leave a server running.
+ */
+export function exitWhenClientLeaves(
+	stdin: NodeJS.ReadableStream,
+	cleanup: () => Promise<void>,
+	exit: (code: number) => void = (code) => {
+		process.exit(code);
+	},
+): void {
+	let stopping = false;
+	const stop = (): void => {
+		if (stopping) {
+			return;
+		}
+
+		stopping = true;
+		const timer = setTimeout(() => {
+			exit(0);
+		}, SHUTDOWN_GRACE_MS);
+		void cleanup().catch(() => undefined).finally(() => {
+			clearTimeout(timer);
+			exit(0);
+		});
+	};
+
+	stdin.once('end', stop);
+	stdin.once('close', stop);
+}
+
 function setupSignalHandlers(cleanup: () => Promise<void>): void {
 	process.on('SIGINT', async () => {
 		await cleanup();
@@ -301,13 +336,16 @@ async function serve(): Promise<void> {
 
 	if (transport === 'stdio') {
 		const server = createServer();
-		setupSignalHandlers(async () => {
+		const cleanup = async (): Promise<void> => {
 			estop.close();
 			await server.close();
-		});
+		};
+
+		setupSignalHandlers(cleanup);
 
 		const stdioTransport = new StdioServerTransport();
 		await server.connect(stdioTransport);
+		exitWhenClientLeaves(process.stdin, cleanup);
 		console.error('Computer Use MCP server running on stdio');
 	} else if (transport === 'http') {
 		const app = express();
